@@ -367,6 +367,12 @@ function events.accept()
 	return on_accept() == ""
 end
 
+---Partially accept current completion/prediction if available.
+---@return boolean accepted
+function events.partial_accept()
+	return on_partial_accept() == ""
+end
+
 ---Check if cursortab is mid-completion (for other plugins to suppress their menus).
 ---@return boolean
 function events.is_completing()

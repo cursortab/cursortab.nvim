@@ -2,6 +2,7 @@ package cassette
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -36,7 +37,9 @@ var DefaultSensitiveHeaders = map[string]bool{
 
 // Recorder is an http.RoundTripper that captures the requests of one run
 // passing through the wrapped transport, keyed by the run and their order.
-// Call Cassette() to retrieve the recording.
+// Call Cassette() to retrieve the recording, after Err() reports that every
+// request succeeded: providers turn a failed request into no completion,
+// which a recording would keep as the answer.
 type Recorder struct {
 	Inner            http.RoundTripper
 	AllowedHeaders   map[string]bool
@@ -46,6 +49,7 @@ type Recorder struct {
 	mu               sync.Mutex
 	steps            int
 	interactions     []Interaction
+	err              error
 }
 
 // NewRecorder records the requests of run through inner (use
@@ -116,9 +120,20 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	r.mu.Lock()
 	r.interactions = append(r.interactions, rec)
+	if r.err == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
+		r.err = fmt.Errorf("cassette: %s answered HTTP %d: %s", key, resp.StatusCode, excerpt(string(respBody), 0))
+	}
 	r.mu.Unlock()
 
 	return resp, nil
+}
+
+// Err returns the first request answered with a status other than 2xx, nil
+// when there is none.
+func (r *Recorder) Err() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
 }
 
 // Cassette returns a snapshot of everything recorded so far, tagged with the

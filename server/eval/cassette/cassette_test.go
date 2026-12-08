@@ -102,3 +102,31 @@ func TestParseRejectsInvalidCassettes(t *testing.T) {
 	_, err := Parse(strings.NewReader(meta + request(0, key)))
 	assert.NoError(t, err, "valid cassette")
 }
+
+func TestRecorderReportsTheFirstFailedRequest(t *testing.T) {
+	status := http.StatusOK
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"error":"invalid key"}`)
+	}))
+	defer upstream.Close()
+	rec := NewRecorder(http.DefaultTransport, greet)
+	client := &http.Client{Transport: rec}
+	post := func() {
+		resp, err := client.Post(upstream.URL, "application/json", strings.NewReader(`{}`))
+		assert.NoError(t, err, "post")
+		resp.Body.Close()
+	}
+
+	post()
+	assert.NoError(t, rec.Err(), "after a 200")
+	status = http.StatusUnauthorized
+	post()
+	status = http.StatusInternalServerError
+	post()
+
+	err := rec.Err()
+	assert.Error(t, err, "after a 401")
+	assert.Contains(t, err.Error(), "HTTP 401", "first failure")
+	assert.Contains(t, err.Error(), "invalid key", "response body")
+}

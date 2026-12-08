@@ -294,6 +294,9 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 	if recorder != nil {
 		to.Cassette = recorder.Cassette(t.Type, t.Model)
 		to.TotalLatencyMs = to.Cassette.TotalDurationMs()
+		if err := recorder.Err(); err != nil {
+			to.Error = err
+		}
 	} else {
 		to.TotalLatencyMs = replayer.TotalDurationMs()
 		// A request the cassette does not answer explains the rest of the

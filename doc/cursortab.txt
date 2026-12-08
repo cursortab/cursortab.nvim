@@ -561,8 +561,10 @@ API key and environment ~
     `:let $MY_API_KEY = '...'`, then run |:CursortabRestart|.
 
 Server errors ~
-    A server that fails to start or exits shows the error once. Fix the
-    cause, then run |:CursortabRestart|. If the plugin and the binary speak
+    A server that fails to start shows the error once. Fix the cause, then
+    run |:CursortabRestart|. A server that exits on its own shows why, and
+    starts again after a short delay. If it stops 4 times within a minute,
+    it stays stopped until |:CursortabRestart|. If the plugin and the binary speak
     different protocols, the error says so: restart Neovim if the plugin was
     updated, or rebuild the server (`cd server && go build`).
 

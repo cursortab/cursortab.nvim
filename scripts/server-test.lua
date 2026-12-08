@@ -69,22 +69,45 @@ test("a restart drops the old session at once and starts a new one", function()
 	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
 end)
 
-test("a crash is reported once with the log, and the next restart recovers", function()
-	vim.uv.kill(session_pid(), "sigkill")
-	wait_for("the exit", function()
-		return not server.status().running
+test("a crash is reported, and the server starts again on its own", function()
+	local old = session_pid()
+	vim.uv.kill(old, "sigkill")
+	wait_for("the new session", function()
+		return session_pid() and session_pid() ~= old
 	end)
 	assert(#notes == 1, "notifications: " .. vim.inspect(notes))
 	assert(notes[1]:find("killed by signal 9", 1, true), notes[1])
 	assert(notes[1]:find(server.log_path(), 1, true), notes[1])
-	assert(server.status().exit_error, "exit error")
+	assert(notes[1]:find("Starting it again", 1, true), notes[1])
+	assert(server.status().exit_error == nil, "exit error once started again")
+	notes = {}
+end)
+
+test("crashes in a row leave the server stopped until a restart", function()
+	for _ = 1, 3 do
+		local old = session_pid()
+		vim.uv.kill(old, "sigkill")
+		wait_for("the exit", function()
+			return session_pid() ~= old
+		end)
+		wait_for("a new session or the end of restarts", function()
+			local exit_error = server.status().exit_error
+			return session_pid() ~= nil or (exit_error ~= nil and exit_error:find("not started again", 1, true) ~= nil)
+		end)
+	end
+	assert(#notes == 3, "notifications: " .. vim.inspect(notes))
+	assert(notes[3]:find(":CursortabRestart", 1, true), notes[3])
+	vim.wait(3000, function()
+		return server.status().running
+	end, 50)
+	assert(not server.status().running, "running after too many crashes")
 	notes = {}
 
 	local done = false
 	server.restart(function()
 		done = true
 	end)
-	wait_for("the session after the crash", function()
+	wait_for("the session after the restart", function()
 		return done
 	end)
 	assert(server.status().exit_error == nil, "exit error after the restart")

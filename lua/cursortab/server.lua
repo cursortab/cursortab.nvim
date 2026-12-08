@@ -165,9 +165,45 @@ end
 
 local start
 
+-- A server that exits on its own is started again after a delay that doubles
+-- with each exit within crash_window_ms, up to max_crash_restarts times.
+-- After that, it stays stopped until :CursortabRestart.
+local max_crash_restarts = 3
+local crash_window_ms = 60000
+local crash_restart_delay_ms = 500
+
+-- Times of the exits restarted within the window.
+---@type integer[]
+local crash_times = {}
+
+-- Changes when :CursortabRestart starts the server, which cancels a pending
+-- crash restart.
+local crash_restart_id = 0
+
+-- Schedule the start of a server after an exit nobody asked for. Returns
+-- false when too many exits came within the window.
+---@return boolean scheduled
+local function schedule_crash_restart()
+	local now = vim.uv.now()
+	crash_times = vim.tbl_filter(function(t)
+		return now - t < crash_window_ms
+	end, crash_times)
+	if #crash_times >= max_crash_restarts then
+		return false
+	end
+	table.insert(crash_times, now)
+	local id = crash_restart_id
+	vim.defer_fn(function()
+		if id == crash_restart_id and not chan then
+			start()
+		end
+	end, crash_restart_delay_ms * math.pow(2, #crash_times - 1))
+	return true
+end
+
 -- Handle the exit of a server: start the next one on a restart, and report
--- an exit that nobody asked for once. A server whose init failed already
--- reported why.
+-- an exit that nobody asked for, which starts a new server unless exits come
+-- too often. A server whose init failed already reported why.
 ---@param code integer
 ---@param stderr string[]
 local function on_server_exit(code, stderr)
@@ -189,12 +225,23 @@ local function on_server_exit(code, stderr)
 		return
 	end
 	local tail = vim.trim(table.concat(stderr, "\n"))
+	local message = "the server "
+		.. exit_reason(code)
+		.. (tail ~= "" and (":\n" .. tail) or "")
+		.. "\nSee the log: "
+		.. server.log_path()
+	if schedule_crash_restart() then
+		exit_error = message
+		vim.notify("cursortab: " .. message .. "\nStarting it again", vim.log.levels.WARN)
+		return
+	end
 	fail(
-		"the server "
-			.. exit_reason(code)
-			.. (tail ~= "" and (":\n" .. tail) or "")
-			.. "\nSee the log: "
-			.. server.log_path()
+		message
+			.. "\nIt is not started again: it stopped "
+			.. (max_crash_restarts + 1)
+			.. " times within "
+			.. (crash_window_ms / 1000)
+			.. "s"
 	)
 end
 
@@ -387,6 +434,8 @@ end
 ---@param done fun()
 function server.restart(done)
 	on_started = done
+	crash_restart_id = crash_restart_id + 1
+	crash_times = {}
 	if not chan then
 		start()
 		return

@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,27 +13,52 @@ import (
 )
 
 // loadOrCreateDeviceID reads a persistent device ID from stateDir/device_id,
-// or generates and stores a new UUID if the file doesn't exist.
+// or generates and stores a new UUID if the file doesn't exist. The file is
+// linked into place complete, and only when absent: of servers starting
+// together, all get the ID of the first.
 func loadOrCreateDeviceID(stateDir string) string {
 	if stateDir == "" {
 		return newUUID4()
 	}
-
 	path := filepath.Join(stateDir, "device_id")
-
-	data, err := os.ReadFile(path)
-	if err == nil {
-		id := strings.TrimSpace(string(data))
-		if id != "" {
-			return id
-		}
+	if id := readDeviceID(path); id != "" {
+		return id
 	}
 
 	id := newUUID4()
-	if err := os.WriteFile(path, []byte(id), 0644); err != nil {
+	tmp, err := os.CreateTemp(stateDir, "device_id-*")
+	if err != nil {
+		logger.Warn("failed to write device_id: %v", err)
+		return id
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(id)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Link(tmp.Name(), path)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		if stored := readDeviceID(path); stored != "" {
+			return stored
+		}
+		// An empty file holds no ID: replace it.
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
 		logger.Warn("failed to write device_id: %v", err)
 	}
 	return id
+}
+
+// readDeviceID returns the device ID stored at path, "" when there is none.
+func readDeviceID(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // newUUID4 generates an RFC 4122 version 4 UUID from 128 bits of

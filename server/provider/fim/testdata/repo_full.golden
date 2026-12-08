@@ -1,0 +1,24 @@
+<|repo_name|>myproject
+<|file_sep|>utils.go
+package main
+
+func helper() string { return "hi" }
+<|file_sep|>context/diagnostics
+line 4: [ERROR] undefined: fmt (source: gopls)
+<|file_sep|>context/treesitter
+Enclosing scope: func main()
+Sibling: func helper() string
+Import: "fmt"
+<|file_sep|>utils.go.diff
+@@ -1,1 +1,1 @@
+-func helper() {}
++func helper() string { return "hi" }
+<|file_sep|>context/staged_diff
+diff --git a/utils.go b/utils.go
++func helper() string { return "hi" }
+<|file_sep|>main.go
+<PRE>package main
+
+func main() {
+	fmt.Println(<SUF>helper())
+}<MID>

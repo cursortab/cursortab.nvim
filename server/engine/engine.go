@@ -7,7 +7,9 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,7 +17,6 @@ import (
 	"cursortab/history"
 	"cursortab/logger"
 	"cursortab/metrics"
-	"cursortab/text"
 	"cursortab/types"
 )
 
@@ -72,9 +73,6 @@ type Engine struct {
 	cancel context.CancelFunc
 	// events carries editor, timer, and request events to the engine goroutine.
 	events chan Event
-	// queue holds events raised while an event is handled. They run right
-	// after it, so the engine never blocks sending to its own channel.
-	queue []Event
 	// settleWaiters receive a snapshot once the engine settled.
 	settleWaiters []chan<- Snapshot
 
@@ -83,21 +81,35 @@ type Engine struct {
 	closed    bool
 	done      chan struct{}
 
-	state        state
-	inInsertMode bool
+	state state
+	// mode is the editor mode the last editor event reported, as
+	// nvim_get_mode() does.
+	mode string
 
-	idleTimer       Timer
-	textChangeTimer Timer
+	idleTimer       engineTimer
+	textChangeTimer engineTimer
+	lastTimerID     uint64
 
-	completionRequestID uint64
-	currentCancel       context.CancelFunc
-	prefetchRequestID   uint64
-	prefetch            prefetchSlot
-	stream              *activeStream
+	// In-flight work. A request lives only in the PendingCompletion and
+	// StreamingCompletion states, with its stream in the latter: leaving
+	// them answers or cancels it, except that Tab during streaming hands
+	// the stream over to the prefetch. A prefetch outlives state changes
+	// until it is shown or user input makes it stale.
+	lastRequestID uint64
+	request       *request
+	stream        *activeStream
+	prefetch      *prefetch
+	// lastStream is the progress of the stream of the last request, once
+	// it streamed to its end.
+	lastStream StreamProgress
 
-	display          displayedCompletion
-	cursorTarget     *types.CursorPredictionTarget
-	stagedCompletion *text.StagedCompletion
+	// origin is how the completion in progress came to be: set when its
+	// request starts or a prefetch is shown, and reset back in Idle.
+	origin        origin
+	display       displayedCompletion
+	lastDisplayID int
+	cursorTarget  *types.CursorPredictionTarget
+	staged        *stagedCompletion
 
 	rejectedCompletions map[string][]*rejectedCompletion
 
@@ -109,6 +121,7 @@ type Engine struct {
 	// Metrics tracking (engine owns state, provider implements Sender)
 	metricSender           metrics.Sender
 	metricsCh              chan metrics.Event
+	metricsDone            chan struct{} // Closed once the metrics worker delivered the queue
 	currentMetrics         metrics.CompletionInfo
 	currentSnapshot        *metrics.Snapshot
 	lastCompletionSource   types.CompletionSource
@@ -152,6 +165,7 @@ func New(deps Deps, config Config) *Engine {
 	}
 	if e.metricSender != nil {
 		e.metricsCh = make(chan metrics.Event, 64)
+		e.metricsDone = make(chan struct{})
 	}
 	return e
 }
@@ -192,8 +206,9 @@ func (e *Engine) Run() {
 }
 
 // Close stops the engine: it cancels all requests and timers. It leaves the
-// UI to the editor, which may already be gone. It waits for Run to return
-// when Run is active.
+// UI to the editor, which may already be gone. When Run is active, it waits
+// for Run to return and for the queued metrics to be delivered, at most
+// metricsDrainTimeout, as the process may exit right after.
 func (e *Engine) Close() {
 	e.cancel()
 	e.lifecycle.Lock()
@@ -201,44 +216,69 @@ func (e *Engine) Close() {
 	alreadyClosed := e.closed
 	e.closed = true
 	e.lifecycle.Unlock()
-	if running {
-		<-e.done
-	} else if !alreadyClosed {
-		e.shutdown()
+	if !running {
+		if !alreadyClosed {
+			e.shutdown()
+		}
+		return
+	}
+	<-e.done
+	if e.metricsDone != nil {
+		select {
+		case <-e.metricsDone:
+		case <-time.After(metricsDrainTimeout):
+			logger.Warn("metrics: stopped before the queue was delivered")
+		}
 	}
 }
 
-// safely runs f and recovers from a panic by dropping the in-progress
-// completion, so one bad event cannot stop the session.
-func (e *Engine) safely(what string, f func()) {
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Error("engine panic while handling %s: %v\n%s", what, r, debug.Stack())
-			e.queue = nil
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("engine panic while recovering: %v", r)
-					}
-				}()
-				e.reject()
-				e.notifyStateChange(false)
-			}()
+// recoverPanic, deferred, stops a panic of the calling goroutine and logs it
+// with its stack, then calls cleanup. Every goroutine of the engine defers
+// it: a panic would end the session.
+func recoverPanic(what string, cleanup func()) {
+	if r := recover(); r != nil {
+		logger.Error("engine panic in %s: %v\n%s", what, r, debug.Stack())
+		if cleanup != nil {
+			cleanup()
 		}
-	}()
+	}
+}
+
+// safely runs f on the engine goroutine. A panic drops the in-progress
+// completion, so one bad event cannot stop the session, and answers the
+// Settle calls that wait.
+func (e *Engine) safely(what string, f func()) {
+	defer recoverPanic(what, func() {
+		defer recoverPanic("recovery", nil)
+		e.reject(metrics.EventDiscarded)
+		e.notifyStateChange(false)
+		e.releaseSettled()
+	})
 	f()
+}
+
+// spawn runs work on its own goroutine and sends the event it returns to the
+// engine. A panic in work sends failed instead, with the panic as its error,
+// so a provider bug ends one request rather than the session.
+func (e *Engine) spawn(what string, failed Event, work func() Event) {
+	go func() {
+		event := failed
+		defer func() { e.send(event) }()
+		defer recoverPanic(what, func() { event.Err = fmt.Errorf("panic in %s", what) })
+		event = work()
+	}()
 }
 
 func (e *Engine) shutdown() {
 	logger.Info("stopping engine...")
-	e.cancelInFlight()
+	e.cancelRequest()
 	e.cancelPrefetch()
-	e.stopIdleTimer()
-	e.stopTextChangeTimer()
-	e.state = stateIdle
-	e.cursorTarget = nil
-	e.stagedCompletion = nil
-	e.resetCompletionFields()
+	e.idleTimer.stop()
+	e.textChangeTimer.stop()
+	// The editor may be gone, so the UI is left to it; the outcome of a
+	// shown completion still goes out before the queue closes.
+	e.sendMetric(metrics.EventIgnored)
+	e.resetCompletion()
 	e.notifyStateChange(false)
 	if e.metricsCh != nil {
 		close(e.metricsCh)
@@ -246,12 +286,12 @@ func (e *Engine) shutdown() {
 	logger.Info("engine stopped")
 }
 
-// HandleEditorEvent queues a known editor event with the cursor and buffer
-// size at the time the editor sent it. Safe to call from any goroutine;
-// events after Close are dropped.
-func (e *Engine) HandleEditorEvent(event string, pos buffer.Position) {
+// HandleEditorEvent queues a known editor event with the state of the editor
+// when it sent it. Safe to call from any goroutine; events after Close are
+// dropped.
+func (e *Engine) HandleEditorEvent(event string, editor buffer.EditorState) {
 	if eventType := EventTypeFromString(event); eventType != "" {
-		e.send(Event{Type: eventType, Position: pos})
+		e.send(Event{Type: eventType, Editor: editor})
 	}
 }
 
@@ -263,11 +303,6 @@ func (e *Engine) send(event Event) {
 	}
 }
 
-// post queues an event raised on the engine goroutine.
-func (e *Engine) post(event Event) {
-	e.queue = append(e.queue, event)
-}
-
 // notifyStateChange publishes a coherent status snapshot after an event,
 // rather than intermediate states during cancellation, replacement, or
 // acceptance. force publishes even an unchanged status.
@@ -277,7 +312,7 @@ func (e *Engine) notifyStateChange(force bool) {
 	}
 	status := types.EngineStatus{
 		State:   e.state.String(),
-		Pending: e.currentCancel != nil || e.stream != nil || e.hasInflightPrefetch(),
+		Pending: e.request != nil || e.prefetchInFlight(),
 	}
 	if force || status != e.lastNotified {
 		e.lastNotified = status
@@ -285,126 +320,128 @@ func (e *Engine) notifyStateChange(force bool) {
 	}
 }
 
-// resetCompletionFields drops the displayed completion and ends its metrics.
-func (e *Engine) resetCompletionFields() {
-	e.display.reset()
+// toIdle ends what is shown and returns to Idle. Every transition to Idle
+// goes through it, so nothing stays on screen. A shown completion ends with
+// outcome. In-flight work is left to the caller.
+func (e *Engine) toIdle(outcome metrics.EventType) {
+	if e.state != stateIdle {
+		e.buffer.ClearUI()
+	}
+	e.sendMetric(outcome)
+	e.resetCompletion()
+}
+
+// resetCompletion drops the completion state, without touching the editor.
+func (e *Engine) resetCompletion() {
+	e.state = stateIdle
+	e.origin = origin{}
+	e.cursorTarget = nil
+	e.staged = nil
+	e.clearDisplay()
+}
+
+// clearDisplay drops the displayed completion and ends its metrics.
+func (e *Engine) clearDisplay() {
+	e.display = displayedCompletion{}
 	e.pendingMetricsInfo = nil
 	e.currentMetrics = metrics.CompletionInfo{}
 	e.currentSnapshot = nil
 }
 
-func (e *Engine) cancelCurrentRequest() {
-	if e.currentCancel != nil {
-		e.currentCancel()
-		e.currentCancel = nil
+func (e *Engine) nextRequestID() uint64 {
+	e.lastRequestID++
+	return e.lastRequestID
+}
+
+// cancelRequest cancels the request and its stream, if any.
+func (e *Engine) cancelRequest() {
+	if e.stream != nil {
+		e.stream.stream.Cancel()
+		e.stream = nil
+	}
+	if e.request != nil {
+		e.request.cancel()
+		e.request = nil
 	}
 }
 
-// cancelPrefetch cancels any in-flight prefetch and discards buffered results.
-// "Cancel" here means both: stop the request if running, and drop any completion
-// that was already returned but not yet consumed.
+// setMode records the editor mode. Entering a mode with completions off
+// stops the timers and drops what started on its own: a request, stream,
+// completion or prefetch. What the user asked for stays.
+func (e *Engine) setMode(mode string) {
+	wasEnabled := e.modeEnabled()
+	e.mode = mode
+	if !wasEnabled || e.modeEnabled() {
+		return
+	}
+	e.idleTimer.stop()
+	e.textChangeTimer.stop()
+	if e.state != stateIdle && !e.origin.manual {
+		e.cancelRequest()
+		e.toIdle(metrics.EventIgnored)
+	}
+	if e.prefetch != nil && !e.prefetch.manual {
+		e.cancelPrefetch()
+	}
+}
+
+// cancelPrefetch cancels the prefetch and drops its answer.
 func (e *Engine) cancelPrefetch() {
-	if e.prefetch.inflight != nil && e.prefetch.inflight.cancel != nil {
-		e.prefetch.inflight.cancel()
-	}
-	e.clearPrefetch()
-}
-
-// clearPrefetch resets the in-memory prefetch result and request state.
-// Does not cancel an in-flight prefetch (use cancelPrefetch for that).
-func (e *Engine) clearPrefetch() {
-	e.prefetch = prefetchSlot{}
-}
-
-func (e *Engine) storeReadyPrefetch(resp *types.CompletionResponse, manual bool) {
-	e.prefetch.inflight = nil
-	e.prefetch.ready = &prefetchedCompletion{CompletionResponse: resp, Manual: manual}
-}
-
-func (e *Engine) hasInflightPrefetch() bool {
-	return e.prefetch.inflight != nil
-}
-
-func (e *Engine) inflightPrefetchWait() prefetchWait {
-	if e.prefetch.inflight == nil {
-		return prefetchNoWait
-	}
-	return e.prefetch.inflight.wait
-}
-
-func (e *Engine) setInflightPrefetchWait(wait prefetchWait) {
-	if e.prefetch.inflight != nil {
-		e.prefetch.inflight.wait = wait
+	if e.prefetch != nil {
+		e.prefetch.cancel()
+		e.prefetch = nil
 	}
 }
 
-func (e *Engine) currentPrefetchRequestID() uint64 {
-	if e.prefetch.inflight == nil {
-		return 0
+func (e *Engine) prefetchInFlight() bool {
+	return e.prefetch != nil && !e.prefetch.answered
+}
+
+// prefetched returns the answer of the prefetch, nil while it runs.
+func (e *Engine) prefetched() *types.CompletionResponse {
+	if e.prefetch == nil || !e.prefetch.answered {
+		return nil
 	}
-	return e.prefetch.inflight.requestID
+	return e.prefetch.response
 }
-
-func (e *Engine) readyPrefetch() *prefetchedCompletion {
-	return e.prefetch.ready
-}
-
-func (e *Engine) readyPrefetchCompletion() *types.Completion {
-	if prefetch := e.readyPrefetch(); prefetch != nil {
-		return prefetch.Completion
-	}
-	return nil
-}
-
-// Timer management
 
 func (e *Engine) startIdleTimer() {
-	e.stopIdleTimer()
-	e.idleTimer = e.startTimer(e.config.IdleCompletionDelay, EventIdleTimeout)
+	e.startTimer(&e.idleTimer, e.config.IdleCompletionDelay, EventIdleTimeout)
 }
 
 func (e *Engine) stopIdleTimer() {
-	if e.idleTimer != nil {
-		e.idleTimer.Stop()
-		e.idleTimer = nil
-	}
-}
-
-func (e *Engine) resetIdleTimer() {
-	e.startIdleTimer()
+	e.idleTimer.stop()
 }
 
 func (e *Engine) startTextChangeTimer() {
-	e.stopTextChangeTimer()
-	e.textChangeTimer = e.startTimer(e.config.TextChangeDebounce, EventTextChangeTimeout)
+	e.startTimer(&e.textChangeTimer, e.config.TextChangeDebounce, EventTextChangeTimeout)
 }
 
-func (e *Engine) stopTextChangeTimer() {
-	if e.textChangeTimer != nil {
-		e.textChangeTimer.Stop()
-		e.textChangeTimer = nil
+// startTimer (re)starts t to send eventType after delay. A negative delay
+// disables the timer, as do modes with completions turned off.
+func (e *Engine) startTimer(t *engineTimer, delay time.Duration, eventType EventType) {
+	t.stop()
+	if delay < 0 || !e.modeEnabled() {
+		return
 	}
+	e.lastTimerID++
+	id := e.lastTimerID
+	t.id = id
+	t.timer = e.clock.AfterFunc(delay, func() { e.send(Event{Type: eventType, timer: id}) })
 }
 
-// startTimer sends eventType after delay. A negative delay disables the timer,
-// as do modes with completions turned off.
-func (e *Engine) startTimer(delay time.Duration, eventType EventType) Timer {
-	if delay < 0 || !e.isModeEnabled(false) {
-		return nil
-	}
-	return e.clock.AfterFunc(delay, func() { e.send(Event{Type: eventType}) })
-}
-
-// isModeEnabled returns true if completions are enabled for the current mode
-// or if the current request was manually triggered.
-func (e *Engine) isModeEnabled(manual bool) bool {
-	if manual {
-		return true
-	}
-	if e.inInsertMode {
+// modeEnabled reports whether completions are on in the current mode.
+func (e *Engine) modeEnabled() bool {
+	if insertMode(e.mode) {
 		return e.config.CompleteInInsert
 	}
 	return e.config.CompleteInNormal
+}
+
+// insertMode reports whether mode, as nvim_get_mode() reports it, is Insert
+// or Replace mode, also while it runs a Normal mode command (CTRL-O).
+func insertMode(mode string) bool {
+	return strings.HasPrefix(mode, "i") || strings.HasPrefix(mode, "R") || strings.HasPrefix(mode, "ni")
 }
 
 // recordUserAction adds an action to the ring buffer, evicting oldest if full
@@ -418,7 +455,7 @@ func (e *Engine) recordUserAction(action *types.UserAction) {
 // recordTextChangeAction classifies and records a text change from the
 // buffer size the editor sent with it, since the synced lines may be older
 // than the change.
-func (e *Engine) recordTextChangeAction(pos buffer.Position) {
+func (e *Engine) recordTextChangeAction(pos buffer.EditorState) {
 	lastSize := e.lastBufferSize
 	e.lastBufferSize = pos.Size
 	if lastSize < 0 {
@@ -438,7 +475,7 @@ func (e *Engine) recordTextChangeAction(pos buffer.Position) {
 }
 
 // recordCursorMovementAction records a cursor movement if position changed
-func (e *Engine) recordCursorMovementAction(pos buffer.Position) {
+func (e *Engine) recordCursorMovementAction(pos buffer.EditorState) {
 	if pos.Offset == e.lastCursorOffset {
 		return
 	}

@@ -22,11 +22,7 @@ type Stage struct {
 	CursorLine   int                           // Cursor position (1-indexed, relative to stage)
 	CursorCol    int                           // Cursor column (0-indexed)
 	CursorTarget *types.CursorPredictionTarget // Navigation target
-	IsLastStage  bool
 }
-
-// IsInsertion reports whether the stage inserts lines without replacing any.
-func (s *Stage) IsInsertion() bool { return s.BufferEnd < s.BufferStart }
 
 // LastLine is the last buffer line the stage touches: BufferEnd, or the
 // insertion point for a pure insertion. Use it for positions and distances.
@@ -94,15 +90,7 @@ type stageBuilder struct {
 
 // StagingResult contains the result of CreateStages
 type StagingResult struct {
-	Stages               []*Stage
-	FirstNeedsNavigation bool
-}
-
-// StagedCompletion holds the queue of pending stages
-type StagedCompletion struct {
-	Stages     []*Stage
-	CurrentIdx int
-	Manual     bool
+	Stages []*Stage
 }
 
 // StagingParams holds all parameters for CreateStages
@@ -110,7 +98,6 @@ type StagingParams struct {
 	Diff               *DiffResult
 	CursorRow          int // 1-indexed buffer coordinate
 	CursorCol          int // 0-indexed
-	ViewportTop        int // 1-indexed buffer coordinate
 	ViewportBottom     int // 1-indexed buffer coordinate
 	BaseLineOffset     int // Where the diff range starts in the buffer (1-indexed)
 	ProximityThreshold int // Max gap between changes to be in same stage
@@ -169,15 +156,7 @@ func CreateStages(p *StagingParams) *StagingResult {
 	// Step 4: Finalize builders into stages (content, cursor targets, stacked hints)
 	allStages := finalizeStages(builders, p.NewLines, p.OldLines, p.FilePath, p.BaseLineOffset, diff, p.CursorRow, p.CursorCol, p.AvailableWidth)
 
-	// Step 5: Check if first stage needs navigation UI
-	firstNeedsNav := StageNeedsNavigation(
-		allStages[0], p.CursorRow, p.ViewportTop, p.ViewportBottom, p.ProximityThreshold,
-	)
-
-	return &StagingResult{
-		Stages:               allStages,
-		FirstNeedsNavigation: firstNeedsNav,
-	}
+	return &StagingResult{Stages: allStages}
 }
 
 // indexedChange pairs a change with its pre-computed buffer line.
@@ -327,7 +306,7 @@ func computeStageRanges(b *stageBuilder, baseLineOffset int, diff *DiffResult) {
 	}
 
 	if newStart == 0 {
-		// Pure deletion stage — no new content
+		// Pure deletion stage: no new content
 		b.newLineStart = 1
 		b.newLineEnd = 0
 	} else {
@@ -471,9 +450,10 @@ func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []stri
 
 		// Create cursor target. For the last stage, point to the end of NEW content
 		// (additions may extend past the old buffer end); otherwise point to the
-		// start of the next stage. Pure deletions have no new content — the line
-		// after the deleted range shifts down to bufferStart, but for a deletion
-		// at the end of the completion's view there's no surviving line at that
+		// start of the next stage, or to the last old line for lines appended
+		// after it. Pure deletions have no new content: the line after the
+		// deleted range shifts down to bufferStart, but for a deletion at the
+		// end of the completion's view there's no surviving line at that
 		// position, so clamp to the last new line in the view.
 		var cursorTarget *types.CursorPredictionTarget
 		if isLastStage {
@@ -487,7 +467,7 @@ func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []stri
 			}
 		} else {
 			cursorTarget = &types.CursorPredictionTarget{
-				LineNumber:      int32(builders[i+1].bufferStart),
+				LineNumber:      int32(max(1, min(builders[i+1].bufferStart, len(oldLines)+baseLineOffset-1))),
 				ShouldRetrigger: false,
 			}
 		}
@@ -506,7 +486,6 @@ func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []stri
 			CursorLine:   targetCursorLine,
 			CursorCol:    targetCursorCol,
 			CursorTarget: cursorTarget,
-			IsLastStage:  isLastStage,
 		}
 	}
 	return stages

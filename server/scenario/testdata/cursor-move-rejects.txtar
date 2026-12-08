@@ -1,0 +1,20 @@
+Moving the cursor away hides the completion.
+row: 2
+col: 2
+viewportTop: 1
+viewportBottom: 20
+-- buffer.txt --
+function add(a, b) {
+  
+}
+-- steps --
+respond 2-2
+  | "  return a + b;"
+request-completion manual
+expect shown requests=1
+move 1:0
+expect hidden target=none state=Idle requests=1
+  buffer:
+    | "function add(a, b) {"
+    | "  "
+    | "}"

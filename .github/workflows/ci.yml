@@ -5,25 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  pull_request_target:
-    types: [opened, reopened, edited]
+  workflow_call:
 
 jobs:
-  pr-title:
-    name: Validate PR Title
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
-    steps:
-      - name: Check conventional commit format
-        uses: amannn/action-semantic-pull-request@v6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   test:
     name: Test
-    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
 
     steps:
@@ -46,17 +32,20 @@ jobs:
           cd server
           test -z "$(gofmt -l .)" || (gofmt -d . && exit 1)
 
-      - name: Build daemon
+      - name: Build server
         run: cd server && go build
 
       - name: Run tests
         run: cd server && go test ./...
 
+      - name: Run Lua tests
+        run: for f in scripts/*-test.lua; do nvim --headless -u NONE -l "$f" || exit 1; done
+
       - name: Check for dead code
         run: |
           # pin: deadcode@latest (v0.50.0+) requires go >= 1.26, workflow pins go 1.25
           go install golang.org/x/tools/cmd/deadcode@v0.49.0
-          cd server && deadcode .
+          cd server && out=$(deadcode -test ./...) && test -z "$out" || { echo "$out"; exit 1; }
 
       - name: Eval baseline check
         run: cd server && go run ./eval/cmd/cursortab-eval run --scenarios eval/scenarios --baseline eval/baseline.json --check

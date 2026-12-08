@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"cursortab/logger"
 )
@@ -45,6 +46,7 @@ type CompletionResponse struct {
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
 	} `json:"usage"`
+	Error json.RawMessage `json:"error"`
 }
 
 // StreamChunk represents a single SSE chunk from streaming response
@@ -58,6 +60,7 @@ type StreamChunk struct {
 		Text         string `json:"text"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Error json.RawMessage `json:"error"`
 }
 
 // CompletionResult is the raw text result shared by batch and line-stream calls.
@@ -131,6 +134,9 @@ func (c *Client) DoCompletion(ctx context.Context, req *CompletionRequest) (*Com
 	var resp CompletionResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
+	if err := apiError(resp.Error); err != nil {
+		return nil, err
 	}
 
 	return &resp, nil
@@ -287,45 +293,48 @@ func (c *Client) processLineStream(ctx context.Context, body io.Reader, lines ch
 		}
 	}
 
-	scanner := bufio.NewScanner(body)
-	for scanner.Scan() {
-		// Check for cancellation
-		select {
-		case <-ctx.Done():
+	events := newSSEReader(body)
+	for {
+		data, err := events.next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return CompletionResult{
+					Text:         textBuilder.String(),
+					FinishReason: "cancelled",
+					StoppedEarly: true,
+				}
+			}
 			return CompletionResult{
 				Text:         textBuilder.String(),
-				FinishReason: "cancelled",
+				FinishReason: "error",
 				StoppedEarly: true,
+				Err:          fmt.Errorf("read stream: %w", err),
 			}
-		default:
 		}
 
-		line := scanner.Text()
-
-		// Skip empty lines and comments
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-
-		// Check for end of stream
-		if line == "data: [DONE]" {
+		if data == "[DONE]" {
 			receivedDone = true
 			break
 		}
 
-		// Parse SSE data line
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-
-		jsonData := strings.TrimPrefix(line, "data: ")
 		var chunk StreamChunk
-		if err := json.Unmarshal([]byte(jsonData), &chunk); err != nil {
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return CompletionResult{
 				Text:         textBuilder.String(),
 				FinishReason: "error",
 				StoppedEarly: true,
 				Err:          fmt.Errorf("parse stream chunk: %w", err),
+			}
+		}
+		if err := apiError(chunk.Error); err != nil {
+			return CompletionResult{
+				Text:         textBuilder.String(),
+				FinishReason: "error",
+				StoppedEarly: true,
+				Err:          err,
 			}
 		}
 
@@ -340,14 +349,11 @@ func (c *Client) processLineStream(ctx context.Context, body io.Reader, lines ch
 				return flushLine("stop", false)
 			}
 
-			commitLen := len(pending)
-			if longestStopToken > 0 {
-				keep := longestStopToken - 1
-				if commitLen > keep {
-					commitLen -= keep
-				} else {
-					commitLen = 0
-				}
+			// Hold back what could start a stop token, cut on a character
+			// boundary.
+			commitLen := max(len(pending)-max(longestStopToken-1, 0), 0)
+			for commitLen > 0 && commitLen < len(pending) && !utf8.RuneStart(pending[commitLen]) {
+				commitLen--
 			}
 			if commitLen > 0 {
 				if result, done := commitText(pending[:commitLen]); done {
@@ -372,22 +378,6 @@ func (c *Client) processLineStream(ctx context.Context, body io.Reader, lines ch
 		}
 		if result, done := commitText(pending); done {
 			return result
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return CompletionResult{
-				Text:         textBuilder.String(),
-				FinishReason: "cancelled",
-				StoppedEarly: true,
-			}
-		}
-		return CompletionResult{
-			Text:         textBuilder.String(),
-			FinishReason: "error",
-			StoppedEarly: true,
-			Err:          fmt.Errorf("read stream: %w", err),
 		}
 	}
 
@@ -452,4 +442,99 @@ func (c *Client) doRequest(ctx context.Context, req *CompletionRequest) ([]byte,
 	}
 
 	return body, nil
+}
+
+// apiError returns the error an API reports in the "error" field of a
+// response or stream event, nil when there is none. Servers send either an
+// object with a message or a plain string.
+func apiError(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var detail struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &detail) == nil && detail.Message != "" {
+		return fmt.Errorf("api error: %s", detail.Message)
+	}
+	var message string
+	if json.Unmarshal(raw, &message) == nil {
+		return fmt.Errorf("api error: %s", message)
+	}
+	return fmt.Errorf("api error: %s", raw)
+}
+
+// sseReader reads the data of server-sent events as the HTML standard
+// defines them: lines end with LF, CRLF or CR, a blank line ends an event,
+// data fields are joined with LF, and other fields and comments are ignored.
+type sseReader struct {
+	r      *bufio.Reader
+	skipLF bool // The previous line ended with CR, so a following LF is part of it
+}
+
+func newSSEReader(r io.Reader) *sseReader {
+	return &sseReader{r: bufio.NewReader(r)}
+}
+
+// next returns the data of the next event, io.EOF after the last one. The
+// end of the stream may end an event in place of its blank line, but an
+// event with a line cut off by it is dropped.
+func (s *sseReader) next() (string, error) {
+	var data strings.Builder
+	hasData := false
+	for {
+		line, err := s.line()
+		if err == io.EOF && hasData {
+			return data.String(), nil
+		}
+		if err == io.ErrUnexpectedEOF {
+			return "", io.EOF
+		}
+		if err != nil {
+			return "", err
+		}
+		if line == "" {
+			if hasData {
+				return data.String(), nil
+			}
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		if field != "data" {
+			continue
+		}
+		if hasData {
+			data.WriteByte('\n')
+		}
+		data.WriteString(strings.TrimPrefix(value, " "))
+		hasData = true
+	}
+}
+
+// line returns the next line without its terminator, and
+// io.ErrUnexpectedEOF for a line cut off by the end of the stream.
+func (s *sseReader) line() (string, error) {
+	var line []byte
+	for {
+		c, err := s.r.ReadByte()
+		if err == io.EOF && len(line) > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return "", err
+		}
+		skipLF := s.skipLF
+		s.skipLF = false
+		switch c {
+		case '\n':
+			if skipLF {
+				continue
+			}
+			return string(line), nil
+		case '\r':
+			s.skipLF = true
+			return string(line), nil
+		}
+		line = append(line, c)
+	}
 }

@@ -1,0 +1,35 @@
+Lines added at the end of the buffer, far from the cursor, are reached through a cursor target on the last line.
+row: 1
+col: 0
+viewportTop: 1
+viewportBottom: 20
+-- buffer.txt --
+line 1
+line 2
+line 3
+line 4
+line 5
+line 6
+line 7
+line 8
+-- steps --
+respond 9-8
+  | "line 9"
+request-completion manual
+expect hidden target=8 state=HasCursorTarget requests=1
+accept
+expect shown cursor=8:0
+  display:
+    | addition 9
+accept
+expect hidden target=none
+  buffer:
+    | "line 1"
+    | "line 2"
+    | "line 3"
+    | "line 4"
+    | "line 5"
+    | "line 6"
+    | "line 7"
+    | "line 8"
+    | "line 9"

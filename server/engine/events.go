@@ -6,6 +6,7 @@ import (
 
 	"cursortab/buffer"
 	"cursortab/logger"
+	"cursortab/metrics"
 	"cursortab/types"
 )
 
@@ -38,12 +39,12 @@ const (
 type Event struct {
 	Type      EventType
 	RequestID uint64
-	Manual    bool
 	Response  *types.CompletionResponse
 	Stream    CompletionStream
 	Err       error
-	Position  buffer.Position // Editor events: cursor and buffer size when sent
+	Editor    buffer.EditorState // Editor events: the editor when it sent them
 
+	timer   uint64          // Timeouts: id of the timer that fired
 	settled chan<- Snapshot // eventSettle: receives the snapshot once settled
 }
 
@@ -64,93 +65,89 @@ func EventTypeFromString(s string) EventType {
 //
 // State Machine:
 //
-//	                    TextChangeTimeout / IdleTimeout
-//	  +-------+              +----------+            +-----------+
+//	                TextChangeTimeout / IdleTimeout / Trigger
+//	  +-------+              +----------+   stream   +-----------+
 //	  | Idle  |------------->| Pending  |----------->| Streaming |
 //	  +-------+              +----------+            +-----------+
 //	      ^                       |                       |
-//	      |                       | CompletionReady       | StreamComplete
+//	      |                       | CompletionReady       | stream end, typing
 //	      |                       v                       |
 //	      |                  +-----------+                |
 //	      |                  | HasCompl. |<---------------+
 //	      |                  +-----------+
 //	      |                       | Tab
 //	      |         +-------------+-------------+
-//	      |         | no cursor target          | has cursor target
+//	      |         | target near or none       | target far
 //	      |         v                           v
-//	      |    (prefetch?)               +--------------+
-//	      |         |                    | HasCursorTgt |
-//	      +<--------+                    +--------------+
-//	                                          | Tab
-//	                                          v
-//	                                     (prefetch?) --> HasCompl. or Pending
+//	      +<---- (prefetch shown            +--------------+
+//	                when it answers)        | HasCursorTgt |
+//	                                        +--------------+
+//	                                             | Tab
+//	                                             v
+//	                                  next stage, prefetch, or request
 //
-//	Rejection (any -> Idle): Esc, InsertLeave, TextChanged mismatch
-//	CursorMoved: rejects and resets idle timer (any state)
-//	TextChanged: also resets idle timer (any state)
+//	Every way back to Idle goes through toIdle, which clears the UI.
+//	Rejection (any -> Idle): Esc, InsertLeave, CursorMoved, TextChanged
+//	mismatch. Tab during streaming accepts the rendered stage; the rest of
+//	the stream continues as the prefetch. An accept applies only the display
+//	it names, while the buffer is as it was rendered against.
 var transitions = map[state]map[EventType]func(*Engine){
 	stateIdle: {
 		EventTextChangeTimeout: (*Engine).doRequestCompletion,
 		EventTrigger:           (*Engine).doManualTrigger,
 		EventIdleTimeout:       (*Engine).doRequestIdleCompletion,
-		EventCursorMoved:       (*Engine).doResetIdleTimer,
+		EventCursorMoved:       (*Engine).doRejectAndStartIdleTimer,
 		EventInsertEnter:       (*Engine).stopIdleTimer,
-		EventInsertLeave:       (*Engine).startIdleTimer,
-		EventEsc:               (*Engine).doDropPrefetchAndStopIdleTimer,
-		EventTextChanged:       (*Engine).doDropPrefetchAndDebounce,
+		EventInsertLeave:       (*Engine).doRejectAndStartIdleTimer,
+		EventEsc:               (*Engine).doReject,
+		EventTextChanged:       (*Engine).doRejectAndDebounce,
 	},
 	statePendingCompletion: {
-		EventTextChanged: (*Engine).doTextChangePending,
+		EventTextChanged: (*Engine).doRejectAndDebounce,
 		EventEsc:         (*Engine).doReject,
 		EventInsertLeave: (*Engine).doRejectAndStartIdleTimer,
-		EventCursorMoved: (*Engine).doResetIdleTimer,
+		EventCursorMoved: (*Engine).doRejectAndStartIdleTimer,
 	},
 	stateHasCompletion: {
 		EventAccept:        (*Engine).acceptCompletion,
 		EventPartialAccept: (*Engine).partialAcceptCompletion,
 		EventEsc:           (*Engine).doReject,
-		EventTextChanged:   (*Engine).handleTextChangeImpl,
+		EventTextChanged:   (*Engine).handleTextChange,
 		EventInsertLeave:   (*Engine).doRejectAndStartIdleTimer,
-		EventCursorMoved:   (*Engine).doResetIdleTimer,
+		EventCursorMoved:   (*Engine).doRejectAndStartIdleTimer,
 	},
 	stateHasCursorTarget: {
 		EventAccept:      (*Engine).acceptCursorTarget,
 		EventEsc:         (*Engine).doReject,
 		EventTextChanged: (*Engine).doRejectAndDebounce,
 		EventInsertLeave: (*Engine).doRejectAndStartIdleTimer,
-		EventCursorMoved: (*Engine).doResetIdleTimer,
+		EventCursorMoved: (*Engine).doRejectAndStartIdleTimer,
 	},
 	stateStreamingCompletion: {
-		EventAccept:        (*Engine).doAcceptStreamingCompletion,
-		EventEsc:           (*Engine).doRejectStreaming,
-		EventPartialAccept: (*Engine).doPartialAcceptStreaming,
-		EventTextChanged:   (*Engine).doRejectStreamingAndDebounce,
-		EventInsertLeave:   (*Engine).doRejectStreamingAndStartIdleTimer,
-		EventCursorMoved:   (*Engine).doResetIdleTimer,
+		EventAccept:        (*Engine).acceptStreamedStage,
+		EventPartialAccept: (*Engine).partialAcceptStreamedStage,
+		EventEsc:           (*Engine).doReject,
+		EventTextChanged:   (*Engine).typeDuringStream,
+		EventInsertLeave:   (*Engine).doRejectAndStartIdleTimer,
+		EventCursorMoved:   (*Engine).doRejectAndStartIdleTimer,
 	},
 }
 
-// handleEvent handles one event and every event it raises.
+// handleEvent handles one event.
 func (e *Engine) handleEvent(event Event) {
 	e.process(func() { e.step(event) })
 }
 
-// process runs one unit of engine work, then every event it raised, and
-// publishes the resulting status once. Nothing runs after Close.
+// process runs one unit of engine work, fires a debounce a Settle call
+// waits for, and publishes the resulting status once. Nothing runs after
+// Close.
 func (e *Engine) process(work func()) {
 	if e.ctx.Err() != nil {
 		return
 	}
 	defer e.notifyStateChange(false)
 	work()
-	for e.ctx.Err() == nil {
-		if len(e.queue) > 0 {
-			next := e.queue[0]
-			e.queue = e.queue[1:]
-			e.step(next)
-		} else if !e.flushDebounce() {
-			break
-		}
+	for e.ctx.Err() == nil && e.flushDebounce() {
 	}
 	e.releaseSettled()
 }
@@ -165,13 +162,19 @@ func (e *Engine) step(event Event) {
 		logger.Debug("after event: %v (state=%s)", event.Type, e.state)
 	}()
 
+	if event.Editor.Mode != "" {
+		e.setMode(event.Editor.Mode)
+	}
+
 	switch event.Type {
 	case EventTextChangeTimeout:
-		// A timeout of a timer that was stopped or flushed is stale.
-		if e.textChangeTimer == nil {
+		if !e.textChangeTimer.fired(event.timer) {
 			return
 		}
-		e.textChangeTimer = nil
+	case EventIdleTimeout:
+		if !e.idleTimer.fired(event.timer) {
+			return
+		}
 	case EventBufEnter:
 		// Opening the entered buffer before any edit makes its unedited
 		// content the baseline of its history.
@@ -180,13 +183,23 @@ func (e *Engine) step(event Event) {
 	case EventFileSynced:
 		// The buffer was written or read: its content equals the file, so
 		// earlier edits are no longer pending changes.
-		e.syncBuffer()
-		e.history.Synced(e.buffer.Path(), e.buffer.Lines())
+		if e.syncBuffer() {
+			e.history.Synced(e.buffer.Path(), e.buffer.Lines())
+		}
 		return
-	case EventInsertEnter:
-		e.inInsertMode = true
-	case EventInsertLeave:
-		e.inInsertMode = false
+	case EventTextChanged:
+		if e.rendersText(event.Editor) {
+			return
+		}
+	case EventAccept, EventPartialAccept:
+		defer e.buffer.FinishAccept()
+		if !e.syncBuffer() {
+			return
+		}
+		if !e.isShown(event.Editor) {
+			logger.Debug("%s dropped: display %d is not shown as rendered", event.Type, event.Editor.Shown)
+			return
+		}
 	}
 
 	if e.handleBackgroundEvent(event) {
@@ -201,76 +214,83 @@ func (e *Engine) step(event Event) {
 	case EventTextChanged:
 		// The editor reports an edit as this event alone, also when it moved
 		// the cursor, so the edit restarts the idle timer like a cursor move.
-		e.resetIdleTimer()
-		e.recordTextChangeAction(event.Position)
+		e.startIdleTimer()
+		e.recordTextChangeAction(event.Editor)
 	case EventCursorMoved:
-		e.recordCursorMovementAction(event.Position)
+		e.recordCursorMovementAction(event.Editor)
 	case EventInsertLeave:
 		// Leaving insert mode always commits the user's edits to history.
-		e.stopTextChangeTimer()
-		e.syncBuffer()
-		e.history.CommitUserEdits(e.buffer.Path(), e.buffer.Lines(), e.clock.Now().UnixNano())
-	}
-
-	// Cancel completions when entering a disabled mode (e.g. InsertEnter
-	// from PendingCompletion, which has no transition).
-	if !e.isModeEnabled(false) && e.state != stateIdle {
-		e.cancelInFlight()
-		e.reject()
+		e.textChangeTimer.stop()
+		if e.syncBuffer() {
+			e.history.CommitUserEdits(e.buffer.Path(), e.buffer.Lines(), e.clock.Now().UnixNano())
+		}
 	}
 }
 
-// handleBackgroundEvent handles async completion and prefetch results.
+// rendersText reports whether what the engine displays was rendered against
+// the text of a text change event, or a later one: the engine read the change
+// before its event arrived.
+func (e *Engine) rendersText(editor buffer.EditorState) bool {
+	return e.display.id != 0 && editor.Buf == e.buffer.ID() && editor.Tick <= e.display.tick
+}
+
+// isShown reports whether the display an accept names is the one shown, and
+// the buffer is still as the display was rendered against.
+func (e *Engine) isShown(editor buffer.EditorState) bool {
+	return e.display.id != 0 && editor.Shown == e.display.id && e.buffer.Tick() == e.display.tick
+}
+
+// handleBackgroundEvent handles the results of requests and prefetches.
+// Results of a request or prefetch that is no longer current are dropped.
 func (e *Engine) handleBackgroundEvent(event Event) bool {
 	switch event.Type {
 	case EventCompletionReady:
-		current := event.RequestID != 0 && event.RequestID == e.completionRequestID &&
-			e.state == statePendingCompletion
-		if !current || !e.isModeEnabled(event.Manual) {
+		if !e.isCurrentRequest(event.RequestID) {
 			if event.Stream != nil {
 				event.Stream.Cancel()
-			}
-			if current {
-				e.reject()
 			}
 			return true
 		}
 		if event.Stream != nil {
-			e.startCompletionStream(event.Stream, event.Manual)
+			e.startStream(event.Stream)
 			return true
 		}
-		e.cancelCurrentRequest()
-		e.handleCompletionReadyImpl(event.Response, event.Manual)
+		e.cancelRequest()
+		e.handleCompletionReady(event.Response)
 		return true
 
 	case EventCompletionError:
-		if event.RequestID == 0 || event.RequestID != e.completionRequestID {
+		if !e.isCurrentRequest(event.RequestID) {
 			return true
 		}
 		if !errors.Is(event.Err, context.Canceled) {
 			logger.Error("completion error: %v", event.Err)
 		}
-		e.cancelCurrentRequest()
-		if e.state == statePendingCompletion {
-			e.state = stateIdle
-		}
+		e.cancelRequest()
+		e.toIdle(metrics.EventIgnored)
 		return true
 
-	case EventPrefetchReady:
-		if event.RequestID == 0 || event.RequestID != e.currentPrefetchRequestID() {
+	case EventPrefetchReady, EventPrefetchError:
+		p := e.prefetch
+		if p == nil || p.id != event.RequestID || p.answered {
 			return true
 		}
-		e.handlePrefetchReady(event.Response)
-		return true
-
-	case EventPrefetchError:
-		if event.RequestID == 0 || event.RequestID != e.currentPrefetchRequestID() {
+		if event.Type == EventPrefetchError {
+			if !errors.Is(event.Err, context.Canceled) {
+				logger.Error("prefetch error: %v", event.Err)
+			}
+			e.prefetch = nil
 			return true
 		}
-		e.handlePrefetchError(event.Err)
+		e.handlePrefetchAnswered(event.Response)
 		return true
 	}
 	return false
+}
+
+// isCurrentRequest reports whether id is the request the engine waits for.
+func (e *Engine) isCurrentRequest(id uint64) bool {
+	return e.request != nil && e.request.id == id && e.state == statePendingCompletion
 }
 
 // Action functions for state transitions
@@ -284,88 +304,20 @@ func (e *Engine) doManualTrigger() {
 }
 
 func (e *Engine) doRequestIdleCompletion() {
-	if e.state == stateIdle {
-		e.requestCompletion(types.CompletionSourceIdle, false)
-	}
-}
-
-func (e *Engine) doResetIdleTimer() {
-	e.reject()
-	e.resetIdleTimer()
-}
-
-// doDropPrefetchAndDebounce drops the prefetch, whose answer is for the
-// buffer before the edit.
-func (e *Engine) doDropPrefetchAndDebounce() {
-	e.cancelPrefetch()
-	e.startTextChangeTimer()
-}
-
-// doDropPrefetchAndStopIdleTimer drops the prefetch: the user dismissed what
-// it would show.
-func (e *Engine) doDropPrefetchAndStopIdleTimer() {
-	e.cancelPrefetch()
-	e.stopIdleTimer()
-}
-
-func (e *Engine) doTextChangePending() {
-	e.cancelCurrentRequest()
-	e.state = stateIdle
-	e.startTextChangeTimer()
+	e.requestCompletion(types.CompletionSourceIdle, false)
 }
 
 func (e *Engine) doReject() {
-	e.rejectAndRemember()
+	e.rejectAndRemember(metrics.EventRejected)
 	e.stopIdleTimer()
 }
 
 func (e *Engine) doRejectAndDebounce() {
-	e.rejectAndRemember()
+	e.rejectAndRemember(metrics.EventIgnored)
 	e.startTextChangeTimer()
 }
 
 func (e *Engine) doRejectAndStartIdleTimer() {
-	e.reject()
+	e.reject(metrics.EventIgnored)
 	e.startIdleTimer()
-}
-
-func (e *Engine) doPartialAcceptStreaming() {
-	if e.stream != nil && e.stream.firstStageRendered {
-		e.cancelInFlight()
-		e.partialAcceptCompletion()
-	}
-}
-
-func (e *Engine) doRejectStreaming() {
-	e.cancelInFlight()
-	e.rejectAndRemember()
-	e.stopIdleTimer()
-}
-
-// doRejectStreamingAndDebounce stops the stream and handles the typing like
-// any text change: a rendered stage the user is typing through stays.
-func (e *Engine) doRejectStreamingAndDebounce() {
-	e.cancelInFlight()
-	e.handleTextChangeImpl()
-}
-
-func (e *Engine) doRejectStreamingAndStartIdleTimer() {
-	e.cancelInFlight()
-	e.reject()
-	e.startIdleTimer()
-}
-
-// doAcceptStreamingCompletion accepts the rendered stage, if any. The rest of
-// the stream then becomes the next prediction.
-func (e *Engine) doAcceptStreamingCompletion() {
-	if e.stream != nil {
-		e.stream.acceptedDuring = true
-	}
-	switch {
-	case e.display.hasCompletion():
-		e.state = stateHasCompletion
-		e.acceptCompletion()
-	case e.stream == nil:
-		e.reject()
-	}
 }

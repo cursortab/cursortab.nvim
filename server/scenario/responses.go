@@ -17,18 +17,18 @@ import (
 	"cursortab/types"
 )
 
-// responses holds the edits of the respond steps. Each provider request
+// responses holds the answers of the respond steps. Each provider request
 // takes the oldest one; a request without one gets no edit.
 type responses struct {
 	mu       sync.Mutex
-	edits    []*Edit
+	steps    []Step
 	requests int
 }
 
-func (r *responses) push(edit *Edit) {
+func (r *responses) push(step Step) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.edits = append(r.edits, edit)
+	r.steps = append(r.steps, step)
 }
 
 // next counts a request and returns its edit, or nil.
@@ -36,11 +36,11 @@ func (r *responses) next() *Edit {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requests++
-	if len(r.edits) == 0 {
+	if len(r.steps) == 0 {
 		return nil
 	}
-	edit := r.edits[0]
-	r.edits = r.edits[1:]
+	edit := r.steps[0].Edit
+	r.steps = r.steps[1:]
 	return edit
 }
 
@@ -48,6 +48,20 @@ func (r *responses) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.requests
+}
+
+// unused returns an error naming the respond steps no request took.
+func (r *responses) unused() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.steps) == 0 {
+		return nil
+	}
+	lines := make([]string, len(r.steps))
+	for i, step := range r.steps {
+		lines[i] = strconv.Itoa(step.Line)
+	}
+	return fmt.Errorf("respond at line %s answered no request", strings.Join(lines, ", "))
 }
 
 // scriptedProvider answers each request with the next respond edit as an
@@ -156,11 +170,26 @@ func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return res, nil
 }
 
-// recordedProvider replays an evaluation target as its cassette recorded
-// it: whole responses, so it never streams, and only the requests of
-// request-completion steps, so it never prefetches.
+// recordedProvider runs an evaluation target as its cassette records it:
+// only the requests of request-completion steps, so it never prefetches.
 type recordedProvider struct {
 	engine.Provider
 }
 
 func (p recordedProvider) CanPrefetchFromSyntheticCurrent() bool { return false }
+
+// streamingRecordedProvider is a recordedProvider that streams, as the
+// target does for the user.
+type streamingRecordedProvider struct {
+	recordedProvider
+	engine.StreamingProvider
+}
+
+// evalProvider runs prov as an evaluation target.
+func evalProvider(prov engine.Provider) engine.Provider {
+	recorded := recordedProvider{Provider: prov}
+	if stream, ok := prov.(engine.StreamingProvider); ok {
+		return streamingRecordedProvider{recordedProvider: recorded, StreamingProvider: stream}
+	}
+	return recorded
+}

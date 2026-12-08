@@ -8,16 +8,42 @@ import (
 	"sort"
 )
 
-// TargetBaseline stores the quality metrics for one target.
+// TargetBaseline stores the quality metrics of the scored runs of one
+// target, and how many of its runs were scored, stale, missing or failed.
 type TargetBaseline struct {
 	Score     float64 `json:"score"`
 	DeltaChrF float64 `json:"deltaChrF"`
 	ShowRate  float64 `json:"showRate"`
 	QuietRate float64 `json:"quietRate"`
+	// FirstStage is the mean share of the stream received when the first
+	// stage showed, 0 for a target that does not stream.
+	FirstStage float64 `json:"firstStage,omitempty"`
+	Scored     int     `json:"scored"`
+	Stale      int     `json:"stale"`
+	Missing    int     `json:"missing"`
+	Errors     int     `json:"errors"`
 }
 
 // Baseline maps target names to their quality metrics.
 type Baseline map[string]TargetBaseline
+
+// split separates the metrics of the given targets from the metrics of the
+// others. Without a baseline there is nothing to compare: in is nil.
+func (b Baseline) split(targets map[string]bool) (in, out Baseline) {
+	out = Baseline{}
+	if b == nil {
+		return nil, out
+	}
+	in = Baseline{}
+	for name, metrics := range b {
+		if targets[name] {
+			in[name] = metrics
+		} else {
+			out[name] = metrics
+		}
+	}
+	return in, out
+}
 
 func loadBaseline(path string) (Baseline, error) {
 	data, err := os.ReadFile(path)
@@ -50,11 +76,20 @@ type baselineDiff struct {
 	new    float64
 }
 
+// regressed reports a lower score, or more stale, missing or failed runs.
+// The other fields explain the score or when completions show, and fewer
+// scored runs come with more unscored ones, unless scenarios were removed.
 func (d baselineDiff) regressed() bool {
-	return d.new < d.old
+	switch d.field {
+	case "score":
+		return d.new < d.old
+	case "stale", "missing", "errors":
+		return d.new > d.old
+	}
+	return false
 }
 
-var baselineFields = []string{"score", "deltaChrF", "showRate", "quietRate"}
+var baselineFields = []string{"score", "deltaChrF", "showRate", "quietRate", "firstStage", "scored", "stale", "missing", "errors"}
 
 // compareBaselines returns diffs between old and new. If old is nil (first run),
 // returns no diffs.
@@ -105,6 +140,16 @@ func getField(b TargetBaseline, field string) float64 {
 		return b.ShowRate
 	case "quietRate":
 		return b.QuietRate
+	case "scored":
+		return float64(b.Scored)
+	case "stale":
+		return float64(b.Stale)
+	case "missing":
+		return float64(b.Missing)
+	case "errors":
+		return float64(b.Errors)
+	case "firstStage":
+		return b.FirstStage
 	}
 	return 0
 }
@@ -115,10 +160,10 @@ func floatEq(a, b float64) bool {
 
 func printBaselineDiffs(diffs []baselineDiff) {
 	for _, d := range diffs {
-		arrow := "↑"
+		mark := ""
 		if d.regressed() {
-			arrow = "↓"
+			mark = "  (regression)"
 		}
-		fmt.Fprintf(os.Stderr, "  %s %s: %.4f → %.4f %s\n", d.target, d.field, d.old, d.new, arrow)
+		fmt.Fprintf(os.Stderr, "  %s %s: %.4g -> %.4g%s\n", d.target, d.field, d.old, d.new, mark)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,16 +32,15 @@ const (
 type Config struct {
 	// TargetFilter restricts execution to targets whose name is in this list.
 	// When empty, every target declared by the scenario is run. The filter
-	// never *adds* targets — it only narrows the scenario's declared set.
+	// never *adds* targets: it only narrows the scenario's declared set.
 	TargetFilter []string
 	// Mode controls replay vs record.
 	Mode Mode
 	// Transport is the real http.RoundTripper used in Record mode. Ignored in
 	// Replay mode. Defaults to http.DefaultTransport.
 	Transport http.RoundTripper
-	// BaseConfig provides API keys and editor metadata applied to every
-	// target. Target-level overrides (Model, URL) take precedence.
-	BaseConfig *types.ProviderConfig
+	// APIKey authenticates the requests of every target; empty in replay.
+	APIKey string
 	// StrictModelVersion fails replay when a cassette's meta model_version
 	// doesn't match the target's configured model.
 	StrictModelVersion bool
@@ -58,6 +58,8 @@ type StepOutcome struct {
 	// step, nil without a staged completion.
 	StagedLines       []string
 	ProviderLatencyMs int64
+	// Stream is the progress of the stream of a request step.
+	Stream engine.StreamProgress
 }
 
 // TargetOutcome is the full result of running one scenario against one
@@ -77,7 +79,7 @@ func (to *TargetOutcome) Failures() []string {
 	var out []string
 	for _, s := range to.Steps {
 		for _, f := range s.Failures {
-			out = append(out, fmt.Sprintf("steps line %d: %s", s.Step.Line, f))
+			out = append(out, fmt.Sprintf("line %d: %s", s.Step.Line, f))
 		}
 	}
 	return out
@@ -172,20 +174,45 @@ func runBehavior(sc *Scenario) *TargetOutcome {
 		p.SetHTTPTransport(handlerTransport{handler: &sweepModel{responses: queue}})
 		prov = p
 	}
-	s := newSession(sc, prov, behaviorConfig(sc.Provider), sc.Buffer.Row, sc.Buffer.Col)
+	s := newSession(sc, newFakeBuffer(sc.FilePath, sc.Buffer, sc.Buffer.Row, sc.Buffer.Col), prov, behaviorConfig(sc.Provider))
 	defer s.close()
 	s.responses = queue
+	s.requests = queue.count
 	s.run(sc.Steps, to)
 	to.RequestCount = queue.count()
+	if to.Error == nil {
+		to.Error = queue.unused()
+	}
 	return to
+}
+
+// StartCursor returns the cursor that a run of the scenario for t starts
+// at: row 1-based, col 0-based.
+func (s *Scenario) StartCursor(t Target) (row, col int) {
+	if t.Type == "fim" && s.FIMRow > 0 {
+		return s.FIMRow, s.FIMCol
+	}
+	return s.Buffer.Row, s.Buffer.Col
+}
+
+// RunKey identifies the run of the scenario for t in its cassette.
+// LoadScenario names the runs of cursor-positions <id>@<row>:<col>; the key
+// keeps the id and the start cursor.
+func (s *Scenario) RunKey(t Target) cassette.Run {
+	id, _, _ := strings.Cut(s.ID, "@")
+	row, col := s.StartCursor(t)
+	return cassette.Run{Scenario: id, Row: row, Col: col}
 }
 
 func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 	to := &TargetOutcome{Target: t}
 
-	// Build the transport and/or LSP client, per target type. HTTP targets
-	// use a cassette replayer transport; copilot goes through an LSP
-	// cassette client that doesn't touch the HTTP layer at all.
+	row, col := sc.StartCursor(t)
+	buf := newFakeBuffer(sc.FilePath, sc.Buffer, row, col)
+	run := sc.RunKey(t)
+
+	// HTTP targets replay through a cassette transport; copilot goes through
+	// an LSP cassette client that doesn't touch the HTTP layer at all.
 	var transport http.RoundTripper
 	var replayer *cassette.Replayer
 	var copilotLSP *cassetteCopilotLSP
@@ -195,10 +222,8 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 	case ModeReplay:
 		cs, ok := sc.Cassettes[t.Name]
 		if !ok {
-			// No cassette — use an empty one. This is fine for gating-only
-			// scenarios that suppress before the provider is called. If the
-			// engine does try to call the provider, the replayer will return
-			// a "cassette exhausted" error on the first request.
+			// Without a cassette, the run passes when the engine sends no
+			// request, as for a scenario the request gates suppress.
 			cs = cassette.New(t.Type, "")
 		}
 		if cfg.StrictModelVersion && t.Model != "" && cs.Meta.ModelVersion != "" && cs.Meta.ModelVersion != t.Model {
@@ -206,41 +231,54 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 			return to
 		}
 		to.Cassette = cs
-		// Only HTTP targets get the replayer transport. Copilot targets
-		// use the cassette directly via the LSP client built inside
-		// BuildProviderForTarget — they never touch this transport.
+		replayer = cassette.NewReplayer(cs, run)
 		if t.Type == "copilot" {
-			copilotLSP = newCassetteCopilotLSP(cs)
+			copilotLSP = newCassetteCopilotLSP(replayer, buf)
 		} else {
-			replayer = cassette.NewReplayer(cs)
 			transport = replayer
 		}
 	case ModeRecord:
 		if t.Type == "copilot" {
-			to.Error = fmt.Errorf("copilot cannot be recorded from the standalone runner (no live Neovim LSP); populate cassette/%s.ndjson by hand or via a Neovim-side dumper", t.Name)
+			to.Error = fmt.Errorf("copilot records from a running Neovim: just eval-record-copilot")
 			return to
 		}
 		inner := cfg.Transport
 		if inner == nil {
 			inner = http.DefaultTransport
 		}
-		recorder = cassette.NewRecorder(inner)
+		recorder = cassette.NewRecorder(inner, run)
 		recorder.RecordHeaders = true
 		transport = recorder
 	}
 
-	prov, err := BuildProviderForTarget(t, cfg.BaseConfig, transport, to.Cassette, copilotLSP)
+	// Cassettes hold whole answers: a provider that streams gets its answer
+	// whole, as one event.
+	if transport != nil {
+		transport = cassette.BatchStreams{Inner: transport}
+	}
+
+	var requests func() int
+	if copilotLSP != nil {
+		requests = replayer.Requests
+	} else {
+		counter := &countingTransport{inner: transport}
+		transport, requests = counter, counter.count
+	}
+
+	prov, err := BuildProviderForTarget(t, cfg, transport, copilotLSP)
 	if err != nil {
 		to.Error = err
 		return to
 	}
 
-	row, col := sc.Buffer.Row, sc.Buffer.Col
-	if t.Type == "fim" && sc.FIMRow > 0 {
-		row, col = sc.FIMRow, sc.FIMCol
+	configs, err := targetConfigs()
+	if err != nil {
+		to.Error = err
+		return to
 	}
-	s := newSession(sc, recordedProvider{Provider: prov}, engine.Config{
+	s := newSession(sc, buf, evalProvider(prov), engine.Config{
 		ProviderName:        t.Name,
+		MaxDiffTokens:       configs[t.Name].MaxDiffHistoryTokens,
 		CompletionTimeout:   30 * time.Second,
 		IdleCompletionDelay: -1,
 		TextChangeDebounce:  textChangeDebounce,
@@ -250,34 +288,52 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		CompleteInInsert:       true,
 		CompleteInNormal:       true,
 		DisableProviderMetrics: true,
-	}, row, col)
+	})
 	defer s.close()
+	s.requests = requests
 	// Recorded latency attributes provider time to the steps: wall-clock
 	// latency is about zero on replay.
 	if replayer != nil {
 		s.latencyMs = replayer.TotalDurationMs
 	}
-	if copilotLSP != nil {
-		s.latencyMs = copilotLSP.TotalDurationMs
-	}
 	s.run(sc.Steps, to)
+	to.RequestCount = requests()
 
 	if recorder != nil {
 		to.Cassette = recorder.Cassette(t.Type, t.Model)
-		to.RequestCount = len(to.Cassette.Interactions)
-		for _, it := range to.Cassette.Interactions {
-			to.TotalLatencyMs += it.DurationMs
+		to.TotalLatencyMs = to.Cassette.TotalDurationMs()
+		if err := recorder.Err(); err != nil {
+			to.Error = err
+		}
+	} else {
+		to.TotalLatencyMs = replayer.TotalDurationMs()
+		// A request the cassette does not answer explains the rest of the
+		// run: it classifies the run before any later failure.
+		if err := replayer.Err(); err != nil {
+			to.Error = err
 		}
 	}
-	if replayer != nil {
-		to.RequestCount = replayer.Used()
-		to.TotalLatencyMs = replayer.TotalDurationMs()
-	}
-	if copilotLSP != nil {
-		to.RequestCount = copilotLSP.Used()
-		to.TotalLatencyMs = copilotLSP.TotalDurationMs()
-	}
 	return to
+}
+
+// countingTransport counts the HTTP requests a provider sends.
+type countingTransport struct {
+	inner http.RoundTripper
+	mu    sync.Mutex
+	n     int
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	t.n++
+	t.mu.Unlock()
+	return t.inner.RoundTrip(req)
+}
+
+func (t *countingTransport) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.n
 }
 
 // session is one engine running a scenario on a fake buffer and clock.
@@ -286,12 +342,12 @@ type session struct {
 	buf       *fakeBuffer
 	clock     *clock.FakeClock
 	state     string
-	inInsert  bool
 	responses *responses   // Behavior scenarios: answers of respond steps
+	requests  func() int   // Provider requests so far
 	latencyMs func() int64 // Evaluation scenarios: recorded provider time so far
 }
 
-func newSession(sc *Scenario, prov engine.Provider, config engine.Config, row, col int) *session {
+func newSession(sc *Scenario, buf *fakeBuffer, prov engine.Provider, config engine.Config) *session {
 	fc := clock.New(time.Time{})
 	var history []*types.DiffEntry
 	for _, h := range sc.History {
@@ -305,7 +361,7 @@ func newSession(sc *Scenario, prov engine.Provider, config engine.Config, row, c
 	store := hist.NewStore(3)
 	store.Seed(sc.FilePath, sc.Buffer.Lines, history, fc.Now().UnixNano())
 
-	s := &session{buf: newFakeBuffer(sc.FilePath, sc.Buffer, row, col), clock: fc}
+	s := &session{buf: buf, clock: fc}
 	s.eng = engine.New(engine.Deps{
 		Provider: prov,
 		Buffer:   s.buf,
@@ -323,16 +379,16 @@ func (s *session) close() {
 // run executes steps, starting in insert mode like an editor user who opened
 // the buffer.
 func (s *session) run(steps []Step, to *TargetOutcome) {
+	s.buf.enterInsert()
 	if _, err := s.events("buf_enter", "insert_enter"); err != nil {
 		to.Error = err
 		return
 	}
-	s.inInsert = true
 	for _, step := range steps {
 		outcome, err := s.step(step)
 		to.Steps = append(to.Steps, outcome)
 		if err != nil {
-			to.Error = fmt.Errorf("steps line %d (%s): %w", step.Line, step.Action, err)
+			to.Error = fmt.Errorf("line %d (%s): %w", step.Line, step.Action, err)
 			break
 		}
 	}
@@ -356,36 +412,46 @@ func (s *session) step(step Step) (StepOutcome, error) {
 		snapshot, err = s.events(event)
 		out.Shown = snapshot.StagedLines != nil
 		out.StagedLines = snapshot.StagedLines
+		out.Stream = snapshot.Stream
 		if s.latencyMs != nil {
 			out.ProviderLatencyMs = s.latencyMs() - before
 		}
 	case ActionRespond:
-		if s.responses == nil {
-			return out, fmt.Errorf("respond needs a scenario without targets")
-		}
-		s.responses.push(step.Edit)
+		s.responses.push(step)
 	case ActionAccept:
 		_, err = s.events("accept")
 	case ActionPartialAccept:
 		_, err = s.events("partial_accept")
 	case ActionReject:
-		// Escape leaves insert mode, and the cursor moves onto the previous
-		// character, as in Neovim.
-		_, err = s.events("esc", "insert_leave", "esc")
-		s.inInsert = false
-		s.buf.col = max(0, s.buf.col-1)
+		// Escape leaves insert mode, which moves the cursor onto the
+		// previous character.
+		if err = s.send("esc"); err != nil {
+			break
+		}
+		s.buf.leaveInsert()
+		_, err = s.events("insert_leave", "esc")
 	case ActionType:
-		if !s.inInsert {
-			if _, err = s.events("insert_enter"); err != nil {
+		// A user types one key at a time, and the editor reports each.
+		if !s.buf.inInsert() {
+			s.buf.enterInsert()
+			if err = s.send("insert_enter"); err != nil {
 				break
 			}
-			s.inInsert = true
 		}
-		s.buf.insert(step.Text)
-		_, err = s.events("text_changed")
+		for _, key := range typeKeys(step.Text) {
+			s.buf.typeKey(key)
+			if err = s.send("text_changed"); err != nil {
+				break
+			}
+		}
+		if err == nil {
+			_, err = s.settle()
+		}
 	case ActionMove:
-		s.buf.row, s.buf.col = step.Row, step.Col
-		_, err = s.events("cursor_moved")
+		var moved bool
+		if moved, err = s.buf.move(step.Row, step.Col); err == nil && moved {
+			_, err = s.events("cursor_moved")
+		}
 	case ActionWait:
 		_, err = s.advance(step.Wait)
 	case ActionExpect:
@@ -408,7 +474,7 @@ func (s *session) send(names ...string) error {
 		if engine.EventTypeFromString(name) == "" {
 			return fmt.Errorf("unknown editor event %q", name)
 		}
-		s.eng.HandleEditorEvent(name, s.buf.position())
+		s.eng.HandleEditorEvent(name, s.buf.editorState())
 	}
 	return nil
 }
@@ -433,8 +499,6 @@ func (s *session) settle() (engine.Snapshot, error) {
 func (s *session) observe() Observation {
 	o := s.buf.observe()
 	o.State = s.state
-	if s.responses != nil {
-		o.Requests = s.responses.count()
-	}
+	o.Requests = s.requests()
 	return o
 }

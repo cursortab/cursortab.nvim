@@ -1,17 +1,10 @@
 // Package copilot implements the GitHub Copilot NES (Next-Edit Suggestion) provider.
 //
 // This provider delegates to the Copilot LSP server already running in Neovim.
-// No prompt is built in Go — instead, a textDocument/copilotInlineEdit LSP request
-// is sent via Neovim RPC:
-//
-//	{
-//	  "textDocument": {"uri": "file:///path/to/file.go", "version": 5},
-//	  "position":     {"line": 9, "character": 12},     // 0-indexed, UTF-16
-//	  "context":      {"triggerKind": 2}
-//	}
-//
-// The Copilot LSP responds with an array of edits (LSP TextEdit format with
-// UTF-16 character offsets), which are converted to line-based completions.
+// No prompt is built in Go: instead, a textDocument/copilotInlineEdit LSP request
+// is sent via Neovim RPC with a 0-indexed UTF-16 position. The Copilot LSP
+// responds with an array of edits (LSP TextEdit format with UTF-16 character
+// offsets), which are converted to line-based completions.
 package copilot
 
 import (
@@ -71,8 +64,10 @@ type copilotResult struct {
 // exchanges without requiring a live Neovim session.
 type LSPBuffer interface {
 	GetCopilotClient() (*buffer.CopilotClientInfo, error)
-	SendCopilotDidFocus(uri string) error
-	SendCopilotNESRequest(reqID int64, uri string) error
+	// SendCopilotDidFocus and SendCopilotNESRequest name the current buffer
+	// by the URI Neovim gives it, the document of the attached client.
+	SendCopilotDidFocus() error
+	SendCopilotNESRequest(reqID int64) error
 	RegisterCopilotHandler(handler func(reqID int64, editsJSON string, errMsg string)) error
 }
 
@@ -85,7 +80,7 @@ type Provider struct {
 	pendingReqID  int64
 	pendingResult chan *copilotResult
 
-	lastFocusedURI string
+	lastFocusedPath string
 
 	handlerRegistered bool
 	lastClientID      int
@@ -95,7 +90,7 @@ var _ engine.Provider = (*Provider)(nil)
 var _ provider.CompletionFlow[copilotRequest, []copilotEdit] = (*Provider)(nil)
 
 type copilotRequest struct {
-	uri       string
+	path      string
 	cursorRow int
 	cursorCol int
 }
@@ -109,19 +104,23 @@ func NewProvider(buf LSPBuffer) *Provider {
 }
 
 func (p *Provider) Complete(reqCtx context.Context, input ctx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(reqCtx, input, nil, p)
+	return provider.StartBatch(reqCtx, input, provider.Budget{}, p)
 }
 
 func (p *Provider) Build(state *provider.RequestState) (copilotRequest, error) {
 	current := state.Input.Current
 	return copilotRequest{
-		uri:       buildDocumentURI(current),
+		path:      current.File.Path,
 		cursorRow: current.Cursor.Row,
 		cursorCol: current.Cursor.Col,
 	}, nil
 }
 
 func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEdit, error) {
+	if req.path == "" {
+		logger.Debug("copilot: skipping buffer without a name")
+		return nil, nil
+	}
 	clientInfo, err := p.buffer.GetCopilotClient()
 	if err != nil {
 		return nil, fmt.Errorf("check copilot client: %w", err)
@@ -138,12 +137,12 @@ func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEd
 	reqID := atomic.AddInt64(&p.reqIDCounter, 1)
 
 	p.mu.Lock()
-	if req.uri != p.lastFocusedURI {
-		if err := p.buffer.SendCopilotDidFocus(req.uri); err != nil {
+	if req.path != p.lastFocusedPath {
+		if err := p.buffer.SendCopilotDidFocus(); err != nil {
 			p.mu.Unlock()
 			return nil, fmt.Errorf("send copilot didFocus: %w", err)
 		}
-		p.lastFocusedURI = req.uri
+		p.lastFocusedPath = req.path
 	}
 
 	p.pendingReqID = reqID
@@ -153,9 +152,9 @@ func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEd
 	}
 	p.mu.Unlock()
 
-	logger.Debug("copilot request:\n  ReqID: %d\n  URI: %s\n  CursorRow: %d\n  CursorCol: %d",
-		reqID, req.uri, req.cursorRow, req.cursorCol)
-	if err := p.buffer.SendCopilotNESRequest(reqID, req.uri); err != nil {
+	logger.Debug("copilot request:\n  ReqID: %d\n  Path: %s\n  CursorRow: %d\n  CursorCol: %d",
+		reqID, req.path, req.cursorRow, req.cursorCol)
+	if err := p.buffer.SendCopilotNESRequest(reqID); err != nil {
 		return nil, fmt.Errorf("send copilot NES request: %w", err)
 	}
 
@@ -176,14 +175,6 @@ func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEd
 
 func (p *Provider) Parse(state *provider.RequestState, edits []copilotEdit) (*types.CompletionResponse, error) {
 	return p.convertEdits(edits, state.Input.Current)
-}
-
-func buildDocumentURI(current ctx.CurrentSnapshot) string {
-	filePath := current.File.Path
-	if strings.HasPrefix(filePath, "/") {
-		return "file://" + filePath
-	}
-	return "file://" + current.WorkspacePath + "/" + filePath
 }
 
 // HandleNESResponse is called by the RPC handler when Copilot responds

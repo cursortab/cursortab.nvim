@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,7 +13,7 @@ import (
 // Step is one action of a scenario.
 type Step struct {
 	Action Action
-	Line   int // Line of the step in the steps section, for messages
+	Line   int // Line of the step in the scenario file, for messages
 
 	Manual bool          // request-completion: bypass the request gates
 	Wait   time.Duration // wait: time to advance
@@ -46,7 +47,29 @@ type Edit struct {
 	Lines      []string
 }
 
-// ParseSteps parses the steps section of a scenario.
+// lineError is a mistake at a line of a scenario file.
+type lineError struct {
+	line int
+	err  error
+}
+
+func (e *lineError) Error() string { return fmt.Sprintf("line %d: %v", e.line, e.err) }
+
+func errorAt(line int, format string, args ...any) error {
+	return &lineError{line: line, err: fmt.Errorf(format, args...)}
+}
+
+// prefixed adds a prefix to the message of err, keeping its line.
+func prefixed(prefix string, err error) error {
+	var le *lineError
+	if errors.As(err, &le) {
+		return &lineError{line: le.line, err: fmt.Errorf("%s: %w", prefix, le.err)}
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
+// ParseSteps parses the steps section of a scenario, whose first line is
+// line firstLine of the file.
 //
 // Syntax, one step per line in column 0:
 //
@@ -66,41 +89,50 @@ type Edit struct {
 //	  display:
 //	    | <group summary>
 //
-// Lines start with "| " followed by a Go-quoted string, except display
+// Lines start with "| " followed by a quoted string, except display
 // summaries, which are plain text.
 //
 // Each step ends when the engine settles: it handled every event, a pending
 // text change debounce fired as if the user paused, and no request is in
 // flight.
-func ParseSteps(src string) ([]Step, error) {
-	lines := strings.Split(src, "\n")
+func ParseSteps(src string, firstLine int) ([]Step, error) {
+	p := &stepParser{lines: strings.Split(src, "\n"), first: firstLine}
 	var steps []Step
-	for i := 0; i < len(lines); {
-		trimmed := strings.TrimSpace(lines[i])
+	for p.i < len(p.lines) {
+		trimmed := strings.TrimSpace(p.lines[p.i])
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			i++
+			p.i++
 			continue
 		}
-		if isIndented(lines[i]) {
-			return nil, fmt.Errorf("line %d: indented line outside a step: %q", i+1, trimmed)
+		if isIndented(p.lines[p.i]) {
+			return nil, p.errorf("indented line outside a step: %q", trimmed)
 		}
-		step, next, err := parseStep(lines, i)
+		step, err := p.step()
 		if err != nil {
-			return nil, fmt.Errorf("line %d: %w", i+1, err)
+			return nil, err
 		}
-		step.Line = i + 1
 		steps = append(steps, step)
-		i = next
 	}
 	return steps, nil
 }
 
-func parseStep(lines []string, i int) (Step, int, error) {
-	head := strings.TrimSpace(lines[i])
-	name, args, _ := strings.Cut(head, " ")
+type stepParser struct {
+	lines []string
+	i     int // Index of the next line
+	first int // File line of lines[0]
+}
+
+func (p *stepParser) errorf(format string, args ...any) error {
+	return errorAt(p.first+p.i, format, args...)
+}
+
+func (p *stepParser) step() (Step, error) {
+	name, args, _ := strings.Cut(strings.TrimSpace(p.lines[p.i]), " ")
 	args = strings.TrimSpace(args)
-	step := Step{Action: Action(name)}
-	i++
+	step := Step{Action: Action(name), Line: p.first + p.i}
+	fail := func(format string, a ...any) (Step, error) {
+		return step, p.errorf("%s: "+format, append([]any{name}, a...)...)
+	}
 
 	switch step.Action {
 	case ActionRequestCompletion:
@@ -109,56 +141,59 @@ func parseStep(lines []string, i int) (Step, int, error) {
 		case "manual":
 			step.Manual = true
 		default:
-			return step, i, fmt.Errorf("request-completion: unknown argument %q", args)
+			return fail("unknown argument %q", args)
 		}
 	case ActionAccept, ActionPartialAccept, ActionReject:
 		if args != "" {
-			return step, i, fmt.Errorf("%s takes no arguments", name)
+			return step, p.errorf("%s takes no arguments", name)
 		}
 	case ActionWait:
 		d, err := time.ParseDuration(args)
-		if err != nil {
-			return step, i, fmt.Errorf("wait: %w", err)
+		if err != nil || d <= 0 {
+			return fail("want a positive duration, got %q", args)
 		}
 		step.Wait = d
 	case ActionType:
 		text, err := strconv.Unquote(args)
-		if err != nil {
-			return step, i, fmt.Errorf("type: want a quoted string, got %s", args)
+		if err != nil || !strings.HasPrefix(args, `"`) {
+			return fail("want a quoted string, got %s", args)
 		}
 		step.Text = text
 	case ActionMove:
-		row, col, err := parsePosition(args)
-		if err != nil {
-			return step, i, fmt.Errorf("move: %w", err)
+		row, col, ok := parsePosition(args)
+		if !ok {
+			return fail("want <row>:<col>, got %q", args)
 		}
 		step.Row, step.Col = row, col
 	case ActionRespond:
-		edit := &Edit{}
-		if _, err := fmt.Sscanf(args, "%d-%d", &edit.StartLine, &edit.EndLineInc); err != nil {
-			return step, i, fmt.Errorf("respond: want <start>-<end>, got %q", args)
+		start, end, ok := parseRange(args)
+		if !ok {
+			return fail("want <start>-<end> with start >= 1 and end >= start-1, got %q", args)
 		}
-		var err error
-		edit.Lines, i, err = parseQuotedLines(lines, i)
+		p.i++
+		lines, err := p.quotedLines()
 		if err != nil {
-			return step, i, fmt.Errorf("respond: %w", err)
+			return step, prefixed(name, err)
 		}
-		step.Edit = edit
+		step.Edit = &Edit{StartLine: start, EndLineInc: end, Lines: lines}
+		return step, nil
 	case ActionExpect:
-		expect, next, err := parseExpect(args, lines, i)
+		expect, err := p.expect(args)
 		if err != nil {
-			return step, i, fmt.Errorf("expect: %w", err)
+			return step, prefixed(name, err)
 		}
 		step.Expect = expect
-		i = next
+		return step, nil
 	default:
-		return step, i, fmt.Errorf("unknown action %q", name)
+		return step, p.errorf("unknown action %q", name)
 	}
-	return step, i, nil
+	p.i++
+	return step, nil
 }
 
 // Expect lists what must be observed after the previous steps. Nil and empty
-// fields are not checked.
+// fields are not checked; an Expect that checks nothing fails with the
+// observation.
 type Expect struct {
 	Shown        *bool    // shown or hidden: a completion is displayed
 	CursorTarget *int     // target=<line>: the cursor target shown, 0 for none
@@ -169,109 +204,144 @@ type Expect struct {
 	Display      []string // display: summaries of the displayed groups
 }
 
-func parseExpect(args string, lines []string, i int) (*Expect, int, error) {
+func (p *stepParser) expect(args string) (*Expect, error) {
 	e := &Expect{}
+	seen := map[string]bool{}
 	for _, f := range strings.Fields(args) {
-		key, value, _ := strings.Cut(f, "=")
+		key, value, hasValue := strings.Cut(f, "=")
+		flag := key
+		if key == "shown" || key == "hidden" {
+			flag = "shown"
+		}
+		if seen[flag] {
+			return nil, p.errorf("duplicate flag %q", key)
+		}
+		seen[flag] = true
 		switch key {
 		case "shown", "hidden":
+			if hasValue {
+				return nil, p.errorf("%s takes no value", key)
+			}
 			shown := key == "shown"
 			e.Shown = &shown
 		case "target":
 			line := 0
 			if value != "none" {
 				n, err := strconv.Atoi(value)
-				if err != nil {
-					return nil, i, fmt.Errorf("target: %w", err)
+				if err != nil || n < 1 {
+					return nil, p.errorf("target: want a line or none, got %q", value)
 				}
 				line = n
 			}
 			e.CursorTarget = &line
 		case "state":
+			if value == "" {
+				return nil, p.errorf("state: want a state name")
+			}
 			e.State = value
 		case "requests":
 			n, err := strconv.Atoi(value)
-			if err != nil {
-				return nil, i, fmt.Errorf("requests: %w", err)
+			if err != nil || n < 0 {
+				return nil, p.errorf("requests: want a number, got %q", value)
 			}
 			e.Requests = &n
 		case "cursor":
-			row, col, err := parsePosition(value)
-			if err != nil {
-				return nil, i, fmt.Errorf("cursor: %w", err)
+			row, col, ok := parsePosition(value)
+			if !ok {
+				return nil, p.errorf("cursor: want <row>:<col>, got %q", value)
 			}
 			e.Cursor = &[2]int{row, col}
 		default:
-			return nil, i, fmt.Errorf("unknown flag %q", f)
+			return nil, p.errorf("unknown flag %q", f)
 		}
 	}
 
-	for i < len(lines) && isIndented(lines[i]) {
-		var err error
-		switch section := strings.TrimSpace(lines[i]); section {
-		case "buffer:":
-			e.Buffer, i, err = parseQuotedLines(lines, i+1)
-			if e.Buffer == nil {
-				e.Buffer = []string{}
-			}
-		case "display:":
-			e.Display, i = parsePlainLines(lines, i+1)
-			if e.Display == nil {
-				e.Display = []string{}
-			}
-		default:
-			return nil, i, fmt.Errorf("unknown section %q", section)
+	p.i++
+	for p.i < len(p.lines) && isIndented(p.lines[p.i]) {
+		section := strings.TrimSpace(p.lines[p.i])
+		if seen[section] {
+			return nil, p.errorf("duplicate section %q", section)
 		}
-		if err != nil {
-			return nil, i, err
+		seen[section] = true
+		switch section {
+		case "buffer:":
+			p.i++
+			lines, err := p.quotedLines()
+			if err != nil {
+				return nil, prefixed("buffer", err)
+			}
+			e.Buffer = append([]string{}, lines...)
+		case "display:":
+			p.i++
+			e.Display = append([]string{}, p.plainLines()...)
+		default:
+			if strings.HasPrefix(section, "#") {
+				return nil, p.errorf("comments start at the beginning of a line")
+			}
+			return nil, p.errorf("unknown section %q", section)
 		}
 	}
-	return e, i, nil
+	return e, nil
 }
 
-// parseQuotedLines reads the "| <quoted>" lines starting at lines[i].
-func parseQuotedLines(lines []string, i int) ([]string, int, error) {
+// quotedLines reads the "| <quoted>" lines at the parser position.
+func (p *stepParser) quotedLines() ([]string, error) {
 	var out []string
-	for ; i < len(lines); i++ {
-		body, ok := pipeLine(lines[i])
+	for ; p.i < len(p.lines); p.i++ {
+		body, ok := pipeLine(p.lines[p.i])
 		if !ok {
 			break
 		}
 		value, err := e2e.UnquoteLine(body)
 		if err != nil {
-			return nil, i, fmt.Errorf("line %d: %w", i+1, err)
+			return nil, p.errorf("%v", err)
 		}
 		out = append(out, value)
 	}
-	return out, i, nil
+	return out, nil
 }
 
-// parsePlainLines reads the "| <text>" lines starting at lines[i].
-func parsePlainLines(lines []string, i int) ([]string, int) {
+// plainLines reads the "| <text>" lines at the parser position.
+func (p *stepParser) plainLines() []string {
 	var out []string
-	for ; i < len(lines); i++ {
-		body, ok := pipeLine(lines[i])
+	for ; p.i < len(p.lines); p.i++ {
+		body, ok := pipeLine(p.lines[p.i])
 		if !ok {
 			break
 		}
 		out = append(out, body)
 	}
-	return out, i
+	return out
 }
 
 func pipeLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if trimmed != "|" && !strings.HasPrefix(trimmed, "| ") {
+	if !isIndented(line) || trimmed != "|" && !strings.HasPrefix(trimmed, "| ") {
 		return "", false
 	}
 	return strings.TrimPrefix(strings.TrimPrefix(trimmed, "|"), " "), true
 }
 
-func parsePosition(s string) (row, col int, err error) {
-	if _, err := fmt.Sscanf(s, "%d:%d", &row, &col); err != nil {
-		return 0, 0, fmt.Errorf("want <row>:<col>, got %q", s)
+// parsePosition parses "<row>:<col>" with row >= 1 and col >= 0.
+func parsePosition(s string) (row, col int, ok bool) {
+	r, c, found := strings.Cut(s, ":")
+	row, errRow := strconv.Atoi(r)
+	col, errCol := strconv.Atoi(c)
+	if !found || errRow != nil || errCol != nil || row < 1 || col < 0 {
+		return 0, 0, false
 	}
-	return row, col, nil
+	return row, col, true
+}
+
+// parseRange parses "<start>-<end>" with start >= 1 and end >= start-1.
+func parseRange(s string) (start, end int, ok bool) {
+	a, b, found := strings.Cut(s, "-")
+	start, errStart := strconv.Atoi(a)
+	end, errEnd := strconv.Atoi(b)
+	if !found || errStart != nil || errEnd != nil || start < 1 || end < start-1 {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 func isIndented(line string) bool {

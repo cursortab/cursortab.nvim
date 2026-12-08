@@ -8,6 +8,7 @@ import (
 	"cursortab/assert"
 	"cursortab/buffer"
 	"cursortab/ctx"
+	"cursortab/types"
 )
 
 type mockLSPBuffer struct {
@@ -15,21 +16,21 @@ type mockLSPBuffer struct {
 	clientErr   error
 	didFocusErr error
 
-	didFocusURIs []string
-	nesRequests  []int64
-	handler      func(reqID int64, editsJSON string, errMsg string)
+	didFocus    int
+	nesRequests []int64
+	handler     func(reqID int64, editsJSON string, errMsg string)
 }
 
 func (m *mockLSPBuffer) GetCopilotClient() (*buffer.CopilotClientInfo, error) {
 	return m.client, m.clientErr
 }
 
-func (m *mockLSPBuffer) SendCopilotDidFocus(uri string) error {
-	m.didFocusURIs = append(m.didFocusURIs, uri)
+func (m *mockLSPBuffer) SendCopilotDidFocus() error {
+	m.didFocus++
 	return m.didFocusErr
 }
 
-func (m *mockLSPBuffer) SendCopilotNESRequest(reqID int64, _ string) error {
+func (m *mockLSPBuffer) SendCopilotNESRequest(reqID int64) error {
 	m.nesRequests = append(m.nesRequests, reqID)
 	if m.handler != nil {
 		m.handler(reqID, "[]", "")
@@ -50,186 +51,41 @@ func makeCurrent(lines []string) ctx.CurrentSnapshot {
 	}
 }
 
-func TestApplyCharacterEdit_FullLineReplacement(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"hello world"}
-	edit := copilotEdit{
-		Text: "hello universe",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 11},
-		},
+func editRange(startLine, startChar, endLine, endChar int) copilotRange {
+	return copilotRange{
+		Start: copilotPos{Line: startLine, Character: startChar},
+		End:   copilotPos{Line: endLine, Character: endChar},
 	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "hello universe", result, "full line replacement")
 }
 
-func TestApplyCharacterEdit_PartialReplacement(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"hello world"}
-	edit := copilotEdit{
-		Text: "beautiful",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 6},
-			End:   copilotPos{Line: 0, Character: 11},
-		},
+func TestApplyCharacterEdit(t *testing.T) {
+	tests := []struct {
+		name      string
+		origLines []string
+		text      string
+		rng       copilotRange
+		want      string
+	}{
+		{"full line replacement", []string{"hello world"}, "hello universe", editRange(0, 0, 0, 11), "hello universe"},
+		{"partial replacement", []string{"hello world"}, "beautiful", editRange(0, 6, 0, 11), "hello beautiful"},
+		{"insertion", []string{"helloworld"}, " ", editRange(0, 5, 0, 5), "hello world"},
+		{"multi-line range keeps both outer ends", []string{"first line", "second line"}, "replaced", editRange(0, 6, 1, 6), "first replaced line"},
+		{"multi-line range keeps the last line tail", []string{"short", "much longer line here"}, "replacement", editRange(0, 0, 1, 10), "replacementr line here"},
+		{"no original lines", []string{}, "new content", editRange(0, 0, 0, 0), "new content"},
+		{"character past the line end", []string{"short"}, " extended", editRange(0, 100, 0, 100), "short extended"},
+		// Copilot NES sends a range short of the line end with text that
+		// already repeats the replaced prefix; the tail must not be added.
+		{"text repeating the replaced prefix drops the tail", []string{"func main() { // entry"}, "func main() {\n\tfmt.Println(\"hello\")\n}", editRange(0, 0, 0, 13), "func main() {\n\tfmt.Println(\"hello\")\n}"},
+		{"UTF-16 offsets before an emoji", []string{"hello 😀 world"}, "there", editRange(0, 0, 0, 5), "there 😀 world"},
+		{"UTF-16 offsets after an emoji", []string{"a😀b"}, "X", editRange(0, 3, 0, 4), "a😀X"},
+		{"UTF-16 offsets in CJK text", []string{"你好世界"}, "X", editRange(0, 2, 0, 3), "你好X界"},
 	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "hello beautiful", result, "partial replacement")
-}
-
-func TestApplyCharacterEdit_Insertion(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"helloworld"}
-	edit := copilotEdit{
-		Text: " ",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 5},
-			End:   copilotPos{Line: 0, Character: 5},
-		},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := (&Provider{}).applyCharacterEdit(tt.origLines, copilotEdit{Text: tt.text, Range: tt.rng})
+			assert.Equal(t, tt.want, got, "edited text")
+		})
 	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "hello world", result, "insertion")
-}
-
-func TestApplyCharacterEdit_MultiLine(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"first line", "second line"}
-	edit := copilotEdit{
-		Text: "replaced",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 6},
-			End:   copilotPos{Line: 1, Character: 6},
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "first replaced line", result, "multi-line replacement")
-}
-
-func TestApplyCharacterEdit_EmptyOrigLines(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{}
-	edit := copilotEdit{
-		Text: "new content",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 0},
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "new content", result, "empty orig returns edit text")
-}
-
-func TestApplyCharacterEdit_CharacterBeyondLineLength(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"short"}
-	edit := copilotEdit{
-		Text: " extended",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 100}, // Beyond line length
-			End:   copilotPos{Line: 0, Character: 100},
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "short extended", result, "character clamped to line length")
-}
-
-func TestApplyCharacterEdit_PrefixHeuristic(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"func main() {"}
-	edit := copilotEdit{
-		Text: "func main() {\n\tfmt.Println(\"hello\")\n}",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 13}, // Covers "func main() {"
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	// The heuristic should detect that edit.Text starts with the replaced content
-	// and avoid appending the suffix
-	assert.Equal(t, "func main() {\n\tfmt.Println(\"hello\")\n}", result, "prefix heuristic applied")
-}
-
-func TestApplyCharacterEdit_MultiLineWithPartialEnd(t *testing.T) {
-	p := &Provider{}
-	origLines := []string{"short", "much longer line here"}
-	edit := copilotEdit{
-		Text: "replacement",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 1, Character: 10},
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	// Should preserve suffix from last line: "r line here"
-	assert.Equal(t, "replacementr line here", result, "multi-line with partial end")
-}
-
-func TestApplyCharacterEdit_UTF16_Emoji(t *testing.T) {
-	p := &Provider{}
-	// 😀 is U+1F600, which is outside BMP and takes 2 UTF-16 code units
-	origLines := []string{"hello 😀 world"}
-	edit := copilotEdit{
-		Text: "there",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 5}, // "hello" is 5 UTF-16 units
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "there 😀 world", result, "UTF-16 offset handled correctly")
-}
-
-func TestApplyCharacterEdit_UTF16_AfterEmoji(t *testing.T) {
-	p := &Provider{}
-	// 😀 is U+1F600, takes 2 UTF-16 code units (4 bytes in UTF-8)
-	origLines := []string{"a😀b"}
-	edit := copilotEdit{
-		Text: "X",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 3}, // After 'a' (1) + 😀 (2) = position 3
-			End:   copilotPos{Line: 0, Character: 4}, // Replace 'b'
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "a😀X", result, "position after emoji calculated correctly")
-}
-
-func TestApplyCharacterEdit_UTF16_CJK(t *testing.T) {
-	p := &Provider{}
-	// CJK characters are in BMP, so 1 UTF-16 unit each (but 3 bytes in UTF-8)
-	origLines := []string{"你好世界"}
-	edit := copilotEdit{
-		Text: "X",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 2}, // After "你好"
-			End:   copilotPos{Line: 0, Character: 3}, // Replace "世"
-		},
-	}
-
-	result := p.applyCharacterEdit(origLines, edit)
-
-	assert.Equal(t, "你好X界", result, "CJK UTF-16 offset handled correctly")
 }
 
 func TestUtf16OffsetToBytes(t *testing.T) {
@@ -258,184 +114,55 @@ func TestUtf16OffsetToBytes(t *testing.T) {
 	}
 }
 
-func TestConvertEdits_EmptyEdits(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"test"})
-
-	resp, err := p.convertEdits([]copilotEdit{}, current)
-
-	assert.NoError(t, err, "no error")
-	assert.Nil(t, resp.Completion, "no completions for empty edits")
-}
-
-func TestConvertEdits_SingleLineEdit(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"hello"})
-	edits := []copilotEdit{{
-		Text: "hello world",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 5},
-		},
-		TextDoc: copilotDoc{Version: 1},
-	}}
-
-	resp, err := p.convertEdits(edits, current)
-
-	assert.NoError(t, err, "no error")
-	assert.NotNil(t, resp.Completion, "one completion")
-	assert.Equal(t, 1, resp.Completion.StartLine, "start line")
-	assert.Equal(t, 1, resp.Completion.EndLineInc, "end line")
-	assert.Len(t, 1, resp.Completion.Lines, "one line")
-	assert.Equal(t, "hello world", resp.Completion.Lines[0], "content")
-}
-
-func TestConvertEdits_MultiLineEdit(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"line 1", "line 2"})
-	edits := []copilotEdit{{
-		Text: "modified 1\nmodified 2\nmodified 3",
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 1, Character: 6},
-		},
-		TextDoc: copilotDoc{Version: 1},
-	}}
-
-	resp, err := p.convertEdits(edits, current)
-
-	assert.NoError(t, err, "no error")
-	assert.NotNil(t, resp.Completion, "one completion")
-	assert.Equal(t, 3, len(resp.Completion.Lines), "three lines")
-}
-
-func TestConvertEdits_NoOpEdit(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"hello"})
-	edits := []copilotEdit{{
-		Text: "hello", // Same content
-		Range: copilotRange{
-			Start: copilotPos{Line: 0, Character: 0},
-			End:   copilotPos{Line: 0, Character: 5},
-		},
-		TextDoc: copilotDoc{Version: 1},
-	}}
-
-	resp, err := p.convertEdits(edits, current)
-
-	assert.NoError(t, err, "no error")
-	assert.Nil(t, resp.Completion, "no completions for no-op")
-}
-
-func TestConvertEdits_StartLineOutOfBounds(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"hello"})
-	edits := []copilotEdit{{
-		Text: "new",
-		Range: copilotRange{
-			Start: copilotPos{Line: 100, Character: 0}, // Way out of bounds
-			End:   copilotPos{Line: 100, Character: 0},
-		},
-		TextDoc: copilotDoc{Version: 1},
-	}}
-
-	resp, err := p.convertEdits(edits, current)
-
-	assert.NoError(t, err, "no error")
-	assert.Nil(t, resp.Completion, "no completions for out of bounds")
-}
-
-func TestConvertEdits_MultipleEdits(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-	}
-	current := makeCurrent([]string{"line 1", "line 2", "line 3"})
-	edits := []copilotEdit{
-		{
-			Text: "modified 1",
-			Range: copilotRange{
-				Start: copilotPos{Line: 0, Character: 0},
-				End:   copilotPos{Line: 0, Character: 6},
-			},
-			TextDoc: copilotDoc{Version: 1},
-		},
-		{
-			Text: "modified 3",
-			Range: copilotRange{
-				Start: copilotPos{Line: 2, Character: 0},
-				End:   copilotPos{Line: 2, Character: 6},
-			},
-			TextDoc: copilotDoc{Version: 1},
-		},
-	}
-
-	resp, err := p.convertEdits(edits, current)
-
-	assert.NoError(t, err, "no error")
-	assert.NotNil(t, resp.Completion, "one candidate")
-	assert.Equal(t, 1, resp.Completion.StartLine, "start line")
-	assert.Equal(t, 3, resp.Completion.EndLineInc, "end line")
-	assert.Equal(t, []string{"modified 1", "line 2", "modified 3"}, resp.Completion.Lines, "merged lines")
-}
-
-func TestConvertEdits_InsertsAtBufferEnd(t *testing.T) {
+func TestConvertEdits(t *testing.T) {
 	tests := []struct {
-		name       string
-		lines      []string
-		editText   string
-		rangeLine  int
-		startLine  int
-		endLineInc int
-		wantLines  []string
+		name  string
+		lines []string
+		edits []copilotEdit
+		want  *types.Completion
 	}{
+		{"no edits", []string{"test"}, nil, nil},
 		{
-			name:       "after existing content",
-			lines:      []string{"line 1"},
-			editText:   "line 2",
-			rangeLine:  1,
-			startLine:  2,
-			endLineInc: 2,
-			wantLines:  []string{"line 2"},
+			name:  "single line edit",
+			lines: []string{"hello"},
+			edits: []copilotEdit{{Text: "hello world", Range: editRange(0, 0, 0, 5)}},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},
 		},
 		{
-			name:       "empty file",
-			editText:   "package main",
-			startLine:  1,
-			endLineInc: 1,
-			wantLines:  []string{"package main"},
+			name:  "multi-line edit",
+			lines: []string{"line 1", "line 2"},
+			edits: []copilotEdit{{Text: "modified 1\nmodified 2\nmodified 3", Range: editRange(0, 0, 1, 6)}},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 2, Lines: []string{"modified 1", "modified 2", "modified 3"}},
+		},
+		{"no-op edit", []string{"hello"}, []copilotEdit{{Text: "hello", Range: editRange(0, 0, 0, 5)}}, nil},
+		{"start line out of bounds", []string{"hello"}, []copilotEdit{{Text: "new", Range: editRange(100, 0, 100, 0)}}, nil},
+		{
+			name:  "separate edits merge into one completion",
+			lines: []string{"line 1", "line 2", "line 3"},
+			edits: []copilotEdit{
+				{Text: "modified 1", Range: editRange(0, 0, 0, 6)},
+				{Text: "modified 3", Range: editRange(2, 0, 2, 6)},
+			},
+			want: &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"modified 1", "line 2", "modified 3"}},
+		},
+		{
+			name:  "insertion after the last line",
+			lines: []string{"line 1"},
+			edits: []copilotEdit{{Text: "line 2", Range: editRange(1, 0, 1, 0)}},
+			want:  &types.Completion{StartLine: 2, EndLineInc: 2, Lines: []string{"line 2"}},
+		},
+		{
+			name:  "insertion into an empty file",
+			edits: []copilotEdit{{Text: "package main", Range: editRange(0, 0, 0, 0)}},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"package main"}},
 		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := &Provider{pendingResult: make(chan *copilotResult, 1)}
-			current := makeCurrent(tt.lines)
-			edits := []copilotEdit{{
-				Text: tt.editText,
-				Range: copilotRange{
-					Start: copilotPos{Line: tt.rangeLine, Character: 0},
-					End:   copilotPos{Line: tt.rangeLine, Character: 0},
-				},
-				TextDoc: copilotDoc{Version: 1},
-			}}
+			resp, err := (&Provider{}).convertEdits(tt.edits, makeCurrent(tt.lines))
 
-			resp, err := p.convertEdits(edits, current)
-
-			assert.NoError(t, err, "no error")
-			assert.NotNil(t, resp.Completion, "one candidate")
-			assert.Equal(t, tt.startLine, resp.Completion.StartLine, "start line")
-			assert.Equal(t, tt.endLineInc, resp.Completion.EndLineInc, "end line")
-			assert.Equal(t, tt.wantLines, resp.Completion.Lines, "inserted lines")
+			assert.NoError(t, err, "convert")
+			assert.Equal(t, tt.want, resp.Completion, "completion")
 		})
 	}
 }
@@ -447,20 +174,20 @@ func TestCall_DidFocusErrorReturnsError(t *testing.T) {
 	}
 	p := NewProvider(buf)
 
-	_, err := p.Call(context.Background(), copilotRequest{uri: "file:///x.go"})
+	_, err := p.Call(context.Background(), copilotRequest{path: "x.go"})
 
 	assert.Error(t, err, "didFocus failure")
 	assert.Contains(t, err.Error(), "didFocus", "error names didFocus")
 	assert.Equal(t, 0, len(buf.nesRequests), "NES request not sent")
-	assert.Equal(t, "", p.lastFocusedURI, "focus cache unchanged")
+	assert.Equal(t, "", p.lastFocusedPath, "focus cache unchanged")
 }
 
-func TestCall_DidFocusOnlySentForNewURI(t *testing.T) {
+func TestCall_DidFocusOnlySentForANewFile(t *testing.T) {
 	buf := &mockLSPBuffer{
 		client: &buffer.CopilotClientInfo{ID: 1},
 	}
 	p := NewProvider(buf)
-	req := copilotRequest{uri: "file:///x.go"}
+	req := copilotRequest{path: "x.go"}
 
 	_, err := p.Call(context.Background(), req)
 	assert.NoError(t, err, "first call")
@@ -468,88 +195,66 @@ func TestCall_DidFocusOnlySentForNewURI(t *testing.T) {
 	_, err = p.Call(context.Background(), req)
 	assert.NoError(t, err, "second call")
 
-	assert.Equal(t, []string{"file:///x.go"}, buf.didFocusURIs, "focus sent once")
+	assert.Equal(t, 1, buf.didFocus, "focus sent once")
 	assert.Equal(t, 2, len(buf.nesRequests), "NES request sent for each call")
-	assert.Equal(t, "file:///x.go", p.lastFocusedURI, "focus cache updated")
+	assert.Equal(t, "x.go", p.lastFocusedPath, "focus cache updated")
 }
 
-func TestHandleNESResponse_ValidResponse(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-		pendingReqID:  1,
+// A buffer without a name has no document for Copilot to complete.
+func TestCompleteSkipsBufferWithoutName(t *testing.T) {
+	buf := &mockLSPBuffer{client: &buffer.CopilotClientInfo{ID: 1}}
+	p := NewProvider(buf)
+
+	resp, err := p.Complete(context.Background(), ctx.CompletionInput{Current: makeCurrent([]string{"x := 1"})})
+
+	assert.NoError(t, err, "complete")
+	assert.Nil(t, resp.Completion, "completion")
+	assert.Equal(t, 0, buf.didFocus, "didFocus sent")
+	assert.Equal(t, 0, len(buf.nesRequests), "NES requests sent")
+}
+
+func TestHandleNESResponse(t *testing.T) {
+	tests := []struct {
+		name      string
+		reqID     int64
+		editsJSON string
+		errMsg    string
+		wantEdits []copilotEdit
+		wantErr   string
+	}{
+		{"edits for the pending request", 1, `[{"text":"hello world","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}}]`, "", []copilotEdit{{Text: "hello world", Range: editRange(0, 0, 0, 5)}}, ""},
+		{"error message", 1, "[]", "some error occurred", nil, "some error occurred"},
+		{"invalid JSON", 1, "invalid json", "", nil, "failed to parse"},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Provider{pendingResult: make(chan *copilotResult, 1), pendingReqID: 1}
 
-	editsJSON := `[{"text":"hello world","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}}]`
-	p.HandleNESResponse(1, editsJSON, "")
+			p.HandleNESResponse(tt.reqID, tt.editsJSON, tt.errMsg)
 
-	select {
-	case result := <-p.pendingResult:
-		assert.NoError(t, result.Error, "no error")
-		assert.Len(t, 1, result.Edits, "one edit")
-		assert.Equal(t, "hello world", result.Edits[0].Text, "edit text")
-	default:
-		t.Fatal("expected result on channel")
+			select {
+			case result := <-p.pendingResult:
+				assert.Equal(t, tt.wantEdits, result.Edits, "edits")
+				if tt.wantErr == "" {
+					assert.NoError(t, result.Error, "error")
+				} else if assert.Error(t, result.Error, "error"); result.Error != nil {
+					assert.Contains(t, result.Error.Error(), tt.wantErr, "error message")
+				}
+			default:
+				t.Fatal("expected result on channel")
+			}
+		})
 	}
 }
 
-func TestHandleNESResponse_ErrorResponse(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-		pendingReqID:  1,
-	}
+func TestHandleNESResponse_IgnoresStaleResponse(t *testing.T) {
+	p := &Provider{pendingResult: make(chan *copilotResult, 1), pendingReqID: 5}
 
-	p.HandleNESResponse(1, "[]", "some error occurred")
-
-	select {
-	case result := <-p.pendingResult:
-		assert.Error(t, result.Error, "should have error")
-		assert.Contains(t, result.Error.Error(), "some error occurred", "error message")
-	default:
-		t.Fatal("expected result on channel")
-	}
-}
-
-func TestHandleNESResponse_StaleResponse(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-		pendingReqID:  5, // Current pending is 5
-	}
-
-	// Send response for old request ID 3
 	p.HandleNESResponse(3, `[{"text":"stale"}]`, "")
 
-	// Channel should be empty (stale response ignored)
 	select {
 	case <-p.pendingResult:
 		t.Fatal("stale response should be ignored")
 	default:
-		// Expected
 	}
-}
-
-func TestHandleNESResponse_InvalidJSON(t *testing.T) {
-	p := &Provider{
-		pendingResult: make(chan *copilotResult, 1),
-		pendingReqID:  1,
-	}
-
-	p.HandleNESResponse(1, "invalid json", "")
-
-	select {
-	case result := <-p.pendingResult:
-		assert.Error(t, result.Error, "should have parse error")
-		assert.Contains(t, result.Error.Error(), "failed to parse", "error message")
-	default:
-		t.Fatal("expected result on channel")
-	}
-}
-
-func TestEmptyResponse(t *testing.T) {
-	p := &Provider{}
-
-	resp := p.emptyResponse()
-
-	assert.NotNil(t, resp, "response not nil")
-	assert.Nil(t, resp.Completion, "no completions")
-	assert.Nil(t, resp.CursorTarget, "no cursor target")
 }

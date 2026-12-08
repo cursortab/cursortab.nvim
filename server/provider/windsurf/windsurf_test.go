@@ -1,11 +1,13 @@
 package windsurf
 
 import (
+	"context"
 	"testing"
 
 	"cursortab/assert"
 	"cursortab/buffer"
 	"cursortab/ctx"
+	"cursortab/types"
 )
 
 func makeCurrent(lines []string, cursorRow, cursorCol int) ctx.CurrentSnapshot {
@@ -43,197 +45,123 @@ func makeOffsetRange(startOffset, endOffset, startRow, endRow, endCol string) wi
 	return r
 }
 
-func TestConvertResponse_EmptyItems(t *testing.T) {
-	p := &Provider{}
-	wsResp := &windsurfResponse{
-		State:           windsurfState{State: "CODEIUM_STATE_SUCCESS"},
-		CompletionItems: []windsurfCompletionItem{},
-	}
-	current := makeCurrent([]string{"line1", "line2"}, 1, 0)
-
-	resp, err := p.convertResponse(wsResp, current)
-	assert.NoError(t, err, "convertResponse error")
-	assert.Nil(t, resp.Completion, "completions")
+func inlinePart(text, offset string) windsurfCompletionPart {
+	return windsurfCompletionPart{Text: text, Offset: offset, Type: "COMPLETION_PART_TYPE_INLINE"}
 }
 
-func TestConvertResponse_EmptyState(t *testing.T) {
-	p := &Provider{}
-	wsResp := &windsurfResponse{
-		State: windsurfState{State: ""},
-	}
-	current := makeCurrent([]string{"line1"}, 1, 0)
-
-	resp, err := p.convertResponse(wsResp, current)
-	assert.NoError(t, err, "convertResponse error")
-	assert.Nil(t, resp.Completion, "completions")
-}
-
-func TestConvertSingleItem_SingleLineReplacement(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "hello world",
+func TestConvertSingleItem(t *testing.T) {
+	tests := []struct {
+		name  string
+		lines []string
+		text  string
+		rng   windsurfResponseRange
+		parts []windsurfCompletionPart
+		want  *types.Completion
+	}{
+		{
+			name:  "single line replacement",
+			lines: []string{"hello"},
+			text:  "hello world",
+			rng:   makeOffsetRange("0", "5", "0", "0", "5"),
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},
 		},
-		Range: makeOffsetRange("0", "5", "0", "0", "5"),
+		{
+			name:  "keeps the line tail after the range",
+			lines: []string{"hello world"},
+			text:  "goodbye",
+			rng:   makeOffsetRange("0", "5", "0", "0", "5"),
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"goodbye world"}},
+		},
+		{
+			name:  "multi-line replacement",
+			lines: []string{"line0", "old1", "old2", "old3", "line4"},
+			text:  "new line 1\nnew line 2\nnew line 3",
+			rng:   makeOffsetRange("6", "20", "1", "3", "5"),
+			want:  &types.Completion{StartLine: 2, EndLineInc: 4, Lines: []string{"new line 1", "new line 2", "new line 3"}},
+		},
+		{
+			name:  "insertion into an empty buffer",
+			lines: []string{""},
+			text:  "package main",
+			rng:   makeOffsetRange("0", "0", "0", "0", "0"),
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"package main"}},
+		},
+		{
+			name:  "end column past the line uses the offsets",
+			lines: []string{"short"},
+			text:  "more",
+			rng:   makeOffsetRange("0", "5", "0", "0", "200"),
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"more"}},
+		},
+		{
+			name:  "inline part rebuilds the line from the document",
+			lines: []string{"prefixsuffix"},
+			text:  "ignored text",
+			rng:   makeOffsetRange("0", "12", "0", "0", "12"),
+			parts: []windsurfCompletionPart{inlinePart("MIDDLE", "6")},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"prefixMIDDLEsuffix"}},
+		},
+		{
+			name:  "inline part keeps the line tail after the range",
+			lines: []string{"abcdef"},
+			rng:   makeOffsetRange("0", "3", "0", "0", "3"),
+			parts: []windsurfCompletionPart{inlinePart("X", "3")},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"abcXdef"}},
+		},
+		{
+			// The mask repeats the visible line; inserting it would
+			// duplicate the tail.
+			name:  "inline mask part is display only",
+			lines: []string{"abcdef"},
+			rng:   makeOffsetRange("0", "6", "0", "0", "6"),
+			parts: []windsurfCompletionPart{inlinePart("X", "3"), {Text: "Xrest", Offset: "3", Type: windsurfInlineMaskPartType}},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"abcXdef"}},
+		},
+		{
+			name:  "block part starts on a new line",
+			lines: []string{"if true {}"},
+			text:  "ignored text",
+			rng:   makeOffsetRange("0", "10", "0", "0", "10"),
+			parts: []windsurfCompletionPart{{Text: "\twork()\n", Offset: "9", Type: windsurfBlockPartType}},
+			want:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"if true {", "\twork()", "}"}},
+		},
+		{"no-op", []string{"hello"}, "hello", makeOffsetRange("0", "5", "0", "0", "5"), nil, nil},
+		{"offsets out of bounds", []string{"line1", "line2"}, "something", makeOffsetRange("999", "999", "99", "99", "0"), nil, nil},
+		{"empty text", []string{"hello"}, "", makeOffsetRange("0", "5", "0", "0", "5"), nil, nil},
 	}
-	current := makeCurrent([]string{"hello"}, 1, 5)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, 1, comp.StartLine, "startLine")
-	assert.Equal(t, 1, comp.EndLineInc, "endLineInc")
-	assert.Equal(t, []string{"hello world"}, comp.Lines, "lines")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := windsurfCompletionItem{
+				Completion:      windsurfCompletion{CompletionID: "abc123", Text: tt.text},
+				Range:           tt.rng,
+				CompletionParts: tt.parts,
+			}
+			got := (&Provider{}).convertSingleItem(item, makeCurrent(tt.lines, 1, 0), 0)
+			assert.Equal(t, tt.want, got, "completion")
+		})
+	}
 }
 
-func TestConvertSingleItem_SingleLineWithSuffix(t *testing.T) {
+func TestConvertResponse(t *testing.T) {
 	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "goodbye",
-		},
-		Range: makeOffsetRange("0", "5", "0", "0", "5"),
-	}
-	current := makeCurrent([]string{"hello world"}, 1, 5)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, []string{"goodbye world"}, comp.Lines, "lines with suffix preserved")
-}
-
-func TestConvertSingleItem_MultiLineReplacement(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "new line 1\nnew line 2\nnew line 3",
-		},
-		Range: makeOffsetRange("6", "20", "1", "3", "5"),
-	}
-	current := makeCurrent([]string{"line0", "old1", "old2", "old3", "line4"}, 2, 0)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, 2, comp.StartLine, "startLine")
-	assert.Equal(t, 4, comp.EndLineInc, "endLineInc")
-	assert.Equal(t, 3, len(comp.Lines), "num lines")
-}
-
-func TestConvertSingleItem_NoOp(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "hello",
-		},
-		Range: makeOffsetRange("0", "5", "0", "0", "5"),
-	}
-	current := makeCurrent([]string{"hello"}, 1, 5)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.Nil(t, comp, "completion should be nil for no-op")
-}
-
-func TestConvertSingleItem_StartLineOutOfBounds(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "something",
-		},
-		Range: makeOffsetRange("999", "999", "99", "99", "0"),
-	}
-	current := makeCurrent([]string{"line1", "line2"}, 1, 0)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.Nil(t, comp, "completion should be nil for out of bounds")
-}
-
-func TestConvertSingleItem_EmptyBuffer(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "package main",
-		},
-		Range: makeOffsetRange("0", "0", "0", "0", "0"),
-	}
-	current := makeCurrent([]string{""}, 1, 0)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, []string{"package main"}, comp.Lines, "lines")
-}
-
-func TestConvertSingleItem_EmptyText(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "",
-		},
-		Range: makeOffsetRange("0", "5", "0", "0", "5"),
-	}
-	current := makeCurrent([]string{"hello"}, 1, 5)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.Nil(t, comp, "completion should be nil for empty text")
-}
-
-func TestConvertResponse_MetricsInfo(t *testing.T) {
-	p := &Provider{}
-	wsResp := &windsurfResponse{
-		State: windsurfState{State: "CODEIUM_STATE_SUCCESS"},
-		CompletionItems: []windsurfCompletionItem{
-			{
-				Completion: windsurfCompletion{
-					CompletionID: "comp-id-1",
-					Text:         "new text",
-				},
-				Range: makeOffsetRange("0", "3", "0", "0", "4"),
-			},
-		},
-	}
 	current := makeCurrent([]string{"old"}, 1, 3)
 
-	resp, err := p.convertResponse(wsResp, current)
-	assert.NoError(t, err, "convertResponse error")
-	assert.NotNil(t, resp.Completion, "completions")
-	assert.NotNil(t, resp.MetricsInfo, "metricsInfo")
-	assert.Equal(t, "comp-id-1", resp.MetricsInfo.ID, "metricsInfo.ID")
-}
+	resp, err := p.convertResponse(&windsurfResponse{State: windsurfState{State: "CODEIUM_STATE_SUCCESS"}}, current)
+	assert.NoError(t, err, "convert empty response")
+	assert.Equal(t, &types.CompletionResponse{}, resp, "no items propose nothing")
 
-func TestBuildCompletionText_SkipsInlineMask(t *testing.T) {
-	p := &Provider{}
-	doc := "abcdef\n"
-	item := windsurfCompletionItem{
-		CompletionParts: []windsurfCompletionPart{
-			{Text: "X", Offset: "3", Type: "COMPLETION_PART_TYPE_INLINE"},
-			{Text: "Xrest", Offset: "3", Type: "COMPLETION_PART_TYPE_INLINE_MASK"},
+	resp, err = p.convertResponse(&windsurfResponse{
+		State: windsurfState{State: "CODEIUM_STATE_SUCCESS"},
+		CompletionItems: []windsurfCompletionItem{
+			{Completion: windsurfCompletion{CompletionID: "noop", Text: "old"}, Range: makeOffsetRange("0", "3", "0", "0", "3")},
+			{Completion: windsurfCompletion{CompletionID: "comp-id-1", Text: "new text"}, Range: makeOffsetRange("0", "3", "0", "0", "4")},
 		},
-	}
-
-	got := p.buildCompletionText(item, doc, 0, 6)
-	assert.Equal(t, "abcXdef", got, "buildCompletionText should skip INLINE_MASK parts")
-}
-
-func TestConvertSingleItem_CompletionParts_AppendsSuffix(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc",
-		},
-		Range: makeOffsetRange("0", "3", "0", "0", "3"),
-		CompletionParts: []windsurfCompletionPart{
-			{Text: "X", Offset: "3", Type: "COMPLETION_PART_TYPE_INLINE"},
-		},
-	}
-
-	current := makeCurrent([]string{"abcdef"}, 1, 3)
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion should not be nil")
-	assert.Equal(t, []string{"abcXdef"}, comp.Lines, "suffix should be appended")
+	}, current)
+	assert.NoError(t, err, "convert response")
+	assert.Equal(t, &types.CompletionResponse{
+		Completion:  &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"new text"}},
+		MetricsInfo: &types.MetricsInfo{ID: "comp-id-1"},
+	}, resp, "first usable item with its metrics ID")
 }
 
 func TestResolveLanguage(t *testing.T) {
@@ -264,68 +192,6 @@ func TestResolveLanguage(t *testing.T) {
 	}
 }
 
-func TestConvertSingleItem_ColOutOfBounds(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "more",
-		},
-		Range: makeOffsetRange("0", "5", "0", "0", "200"),
-	}
-	current := makeCurrent([]string{"short"}, 1, 5)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, []string{"more"}, comp.Lines, "lines with offset-based replacement")
-}
-
-func TestConvertSingleItem_ReconstructsFromCompletionParts(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "ignored text",
-		},
-		Range: makeOffsetRange("0", "12", "0", "0", "12"),
-		CompletionParts: []windsurfCompletionPart{
-			{
-				Text:   "MIDDLE",
-				Offset: "6",
-				Type:   "COMPLETION_PART_TYPE_INLINE",
-			},
-		},
-	}
-	current := makeCurrent([]string{"prefixsuffix"}, 1, 6)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, []string{"prefixMIDDLEsuffix"}, comp.Lines, "reconstructed lines")
-}
-
-func TestConvertSingleItem_ReconstructsBlockCompletionParts(t *testing.T) {
-	p := &Provider{}
-	item := windsurfCompletionItem{
-		Completion: windsurfCompletion{
-			CompletionID: "abc123",
-			Text:         "ignored text",
-		},
-		Range: makeOffsetRange("0", "10", "0", "0", "10"),
-		CompletionParts: []windsurfCompletionPart{
-			{
-				Text:   "\twork()\n",
-				Offset: "9",
-				Type:   windsurfBlockPartType,
-			},
-		},
-	}
-	current := makeCurrent([]string{"if true {}"}, 1, 9)
-
-	comp := p.convertSingleItem(item, current, 0)
-	assert.NotNil(t, comp, "completion")
-	assert.Equal(t, []string{"if true {", "\twork()", "}"}, comp.Lines, "reconstructed block completion")
-}
-
 func TestBuildWindsurfRequestResolvesPathsInWorkspace(t *testing.T) {
 	info := &buffer.WindsurfInfo{APIKey: "key"}
 	current := makeCurrent([]string{"package main"}, 1, 0)
@@ -338,4 +204,33 @@ func TestBuildWindsurfRequestResolvesPathsInWorkspace(t *testing.T) {
 	current.File.Path = "/elsewhere/main.go"
 	req = buildWindsurfRequest(info, current, 1)
 	assert.Equal(t, "file:///elsewhere/main.go", req.Document.AbsoluteURI, "absolute path kept")
+}
+
+type countingInfoProvider struct{ calls int }
+
+func (c *countingInfoProvider) GetWindsurfInfo() (*buffer.WindsurfInfo, error) {
+	c.calls++
+	return &buffer.WindsurfInfo{APIKey: "key"}, nil
+}
+
+// A buffer without a name has no document for Windsurf to complete.
+func TestCompleteSkipsBufferWithoutName(t *testing.T) {
+	info := &countingInfoProvider{}
+	current := makeCurrent([]string{"package main"}, 1, 0)
+	current.File.Path = ""
+
+	resp, err := NewProvider(info).Complete(context.Background(), ctx.CompletionInput{Current: current})
+
+	assert.NoError(t, err, "complete")
+	assert.Nil(t, resp.Completion, "completion")
+	assert.Equal(t, 0, info.calls, "language server consulted")
+}
+
+func TestBuildWindsurfRequestKeepsURLBufferNames(t *testing.T) {
+	current := makeCurrent([]string{"package main"}, 1, 0)
+	current.File.Path = "fugitive:///test/.git//0/main.go"
+
+	req := buildWindsurfRequest(&buffer.WindsurfInfo{APIKey: "key"}, current, 1)
+
+	assert.Equal(t, "fugitive:///test/.git//0/main.go", req.Document.AbsoluteURI, "document URI")
 }

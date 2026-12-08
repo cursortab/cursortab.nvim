@@ -20,7 +20,7 @@ func stateForLines(lines []string, cursorRow int, cursorCol int) *RequestState {
 			},
 		},
 	}
-	return prepareRequestState(input, nil)
+	return prepareRequestState(input, Budget{})
 }
 
 // --- Diff History Processor Tests ---

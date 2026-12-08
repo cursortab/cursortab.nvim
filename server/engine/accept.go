@@ -9,38 +9,27 @@ import (
 	"cursortab/metrics"
 	"cursortab/text"
 	"cursortab/types"
-	"cursortab/utils"
 )
 
-// reject clears all state and returns to idle without caching the current
-// completion as rejected. Cancels in-flight, prefetch, and any leftover stream
-// from a prior accept-during-streaming, drops staged completions, clears the
-// UI, and sends a reject metric if a completion was shown, even when only its
+// reject cancels all in-flight work and ends what is shown, without caching
+// it as rejected. A shown completion ends with outcome, also when only its
 // cursor target is still on screen.
-func (e *Engine) reject() {
-	e.cancelInFlight()
+func (e *Engine) reject(outcome metrics.EventType) {
+	e.cancelRequest()
 	e.cancelPrefetch()
-	e.buffer.ClearUI()
-	e.sendMetric(metrics.EventRejected)
-	e.cursorTarget = nil
-	e.stagedCompletion = nil
-	e.resetCompletionFields()
-	e.state = stateIdle
+	e.toIdle(outcome)
 }
 
-// rejectAndRemember clears all state and caches the current completion so
-// similar completions are suppressed for a short TTL.
-func (e *Engine) rejectAndRemember() {
+// rejectAndRemember rejects and caches the shown completion so similar
+// completions are suppressed for a short TTL.
+func (e *Engine) rejectAndRemember(outcome metrics.EventType) {
 	e.rememberRejectedCompletion()
-	e.reject()
+	e.reject(outcome)
 }
 
+// acceptCompletion applies the displayed stage.
 func (e *Engine) acceptCompletion() {
-	if e.syncBuffer() {
-		return
-	}
-
-	batch, completion := e.display.batchToApply(), e.display.current()
+	batch, completion := e.display.batch, e.display.completion
 	if batch == nil || completion == nil {
 		return
 	}
@@ -51,7 +40,10 @@ func (e *Engine) acceptCompletion() {
 	e.history.CommitUserEdits(path, e.buffer.Lines(), now)
 	if err := batch.Execute(); err != nil {
 		logger.Error("acceptCompletion: batch execution failed: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
+		return
+	}
+	if !e.syncBuffer() {
 		return
 	}
 	e.history.CommitPredicted(path, history.Edit{
@@ -59,203 +51,92 @@ func (e *Engine) acceptCompletion() {
 		EndLineInc: completion.EndLineInc,
 		Lines:      completion.Lines,
 	}, e.buffer.Lines(), now)
-	e.completeCurrentStage()
+	e.completeCurrentStage(metrics.EventAccepted)
 }
 
-// completeCurrentStage moves on once the current stage is in the buffer: it
-// shows the next stage, a ready prefetch, or the cursor target.
-func (e *Engine) completeCurrentStage() {
-	e.sendMetric(metrics.EventAccepted)
-
+// completeCurrentStage moves on once the current stage is in the buffer and
+// the snapshot: it shows the next stage, or after the last one the prefetch
+// or the cursor target of the completion. The stage ends with outcome.
+func (e *Engine) completeCurrentStage(outcome metrics.EventType) {
+	e.sendMetric(outcome)
 	// Accept = forward progress; any cached rejections for this file are stale.
 	e.forgetRejectedCompletions(e.buffer.Path())
+	e.clearDisplay()
 
-	e.resetCompletionFields()
-
-	isLastStage := e.stagedCompletion != nil &&
-		e.stagedCompletion.CurrentIdx == len(e.stagedCompletion.Stages)-1
-	if isLastStage && e.cursorTarget != nil && e.cursorTarget.ShouldRetrigger {
-		if prefetch := e.readyPrefetchCompletion(); prefetch != nil {
-			currentStage := e.getStage(e.stagedCompletion.CurrentIdx)
-			prefetchResultEnd := prefetch.StartLine + len(prefetch.Lines) - 1
-
-			// Only use prefetch if it has content beyond the stage just applied
-			if currentStage != nil && prefetchResultEnd > currentStage.LastLine() {
-				e.syncBuffer()
-				if e.tryShowPrefetchedCompletion() {
-					return
-				}
-			}
-		}
-	}
-
-	if e.stagedCompletion != nil {
-		e.advanceStagedCompletion()
-	}
-
-	if e.hasMoreStages() {
-		e.syncBuffer()
+	sc := e.staged
+	applied := sc.stages[sc.current]
+	sc.current++
+	if sc.current < len(sc.stages) {
+		text.ShiftAfter(sc.stages[sc.current:], applied)
 		e.prefetchAtNMinusOne()
-		e.showOrNavigateToNextStage()
+		e.showStage()
 		return
 	}
 
-	e.syncBuffer()
-	if e.cursorTarget != nil && e.cursorTarget.ShouldRetrigger {
-		if e.readyPrefetchCompletion() != nil {
-			if e.tryShowPrefetchedCompletion() {
-				return
-			}
-		}
-		if e.hasInflightPrefetch() {
-			e.setInflightPrefetchWait(prefetchAfterTab)
-			e.buffer.ClearUI()
-			e.state = stateIdle
+	e.staged = nil
+	target := e.cursorTarget
+	if target != nil && target.ShouldRetrigger {
+		if e.showPrefetch() {
 			return
 		}
-		e.prefetchAtCursorTarget()
+		if e.prefetch == nil {
+			e.prefetchAtCursorTarget(target)
+		}
 	}
-	e.transitionAfterAccept()
+	e.showTargetOrIdle(target)
 }
 
+// acceptCursorTarget jumps to the cursor target and shows what is there: the
+// next stage, the prefetch, or the answer of a new request, which continues
+// the completion in progress.
 func (e *Engine) acceptCursorTarget() {
-	if e.cursorTarget == nil {
-		return
-	}
-
-	targetLine := int(e.cursorTarget.LineNumber)
-	if err := e.buffer.MoveCursor(targetLine, true, true); err != nil {
+	target, manual := e.cursorTarget, e.origin.manual
+	if err := e.buffer.MoveCursor(int(target.LineNumber), true, true); err != nil {
 		logger.Error("acceptCursorTarget: move cursor failed: %v", err)
+		e.reject(metrics.EventDiscarded)
+		return
 	}
 
 	// Accept = forward progress; any cached rejections for this file are stale.
 	e.forgetRejectedCompletions(e.buffer.Path())
+	if !e.syncBuffer() {
+		return
+	}
 
 	if e.hasMoreStages() {
-		e.syncBuffer()
 		e.showCurrentStage()
 		return
 	}
-
-	e.syncBuffer()
-
-	if e.readyPrefetchCompletion() != nil {
-		if e.tryShowPrefetchedCompletion() {
-			return
-		}
-	}
-
-	if e.hasInflightPrefetch() {
-		e.setInflightPrefetchWait(prefetchAfterTab)
+	if e.showPrefetch() {
 		return
 	}
 
-	if e.cursorTarget.ShouldRetrigger {
-		e.requestCompletion(types.CompletionSourceTyping, false)
-		e.cursorTarget = nil
-		return
-	}
-
-	e.buffer.ClearUI()
-	e.cursorTarget = nil
-	e.state = stateIdle
-}
-
-func (e *Engine) advanceStagedCompletion() {
-	if e.stagedCompletion == nil {
-		return
-	}
-
-	applied := e.getStage(e.stagedCompletion.CurrentIdx)
-	e.stagedCompletion.CurrentIdx++
-
-	if e.stagedCompletion.CurrentIdx >= len(e.stagedCompletion.Stages) {
-		// Clear prefetch only if it overlaps with the stage just applied.
-		// If prefetch is for a different line range, it can still be used.
-		// Note: Use the resulting line range (StartLine + len(Lines) - 1) since
-		// the completion may add lines beyond EndLineInc.
-		if applied != nil {
-			prefetch := e.readyPrefetchCompletion()
-			if prefetch != nil {
-				prefetchResultEnd := prefetch.StartLine + len(prefetch.Lines) - 1
-				if prefetch.StartLine <= applied.LastLine() && prefetchResultEnd >= applied.BufferStart {
-					e.clearPrefetch()
-				}
-			}
-		}
-		e.stagedCompletion = nil
-		return
-	}
-
-	if applied != nil {
-		text.ShiftAfter(e.stagedCompletion.Stages[e.stagedCompletion.CurrentIdx:], applied)
+	// A running prefetch is shown once it answers.
+	e.toIdle(metrics.EventIgnored)
+	if target.ShouldRetrigger && !e.prefetchInFlight() {
+		e.requestCompletion(types.CompletionSourceTyping, manual)
 	}
 }
 
 func (e *Engine) hasMoreStages() bool {
-	return e.stagedCompletion != nil &&
-		e.stagedCompletion.CurrentIdx < len(e.stagedCompletion.Stages)
-}
-
-func (e *Engine) showOrNavigateToNextStage() {
-	nextStage := e.getStage(e.stagedCompletion.CurrentIdx)
-	if nextStage == nil {
-		return
-	}
-
-	cursorRow := e.buffer.Row()
-	viewportTop, viewportBottom := e.buffer.ViewportBounds()
-	needsNav := text.StageNeedsNavigation(nextStage, cursorRow, viewportTop, viewportBottom, e.config.CursorPrediction.ProximityThreshold)
-
-	if !needsNav {
-		e.showCurrentStage()
-		return
-	}
-
-	e.showStageCursorTarget(nextStage)
-}
-
-func (e *Engine) transitionAfterAccept() {
-	if e.cursorTarget == nil || !e.config.CursorPrediction.Enabled {
-		e.buffer.ClearUI()
-		e.state = stateIdle
-		return
-	}
-
-	cursorRow := e.buffer.Row()
-	targetLine := int(e.cursorTarget.LineNumber)
-	distance := utils.Abs(targetLine - cursorRow)
-	if distance <= e.config.CursorPrediction.ProximityThreshold {
-		e.buffer.ClearUI()
-		e.cursorTarget = nil
-		e.state = stateIdle
-		return
-	}
-
-	e.buffer.ShowCursorTarget(targetLine)
-	e.state = stateHasCursorTarget
+	return e.staged != nil && e.staged.current < len(e.staged.stages)
 }
 
 // partialAcceptCompletion accepts the next word of an appended line, or the
 // next line of the first change in buffer order, then shows the rest of the
-// completion. Accepting the last of it is a full accept.
+// completion. Accepting the last of it completes the stage.
 func (e *Engine) partialAcceptCompletion() {
-	if !e.display.hasCompletion() || e.syncBuffer() {
+	if e.display.completion == nil {
 		return
 	}
-	groups := e.display.textGroups()
-	g := firstChange(groups)
+	g := firstChange(e.display.groups)
 	if g == nil {
 		return
 	}
 
 	before := slices.Clone(e.buffer.Lines())
-	edit, completesGroup, ok := partialStep(g, before)
+	edit, ok := partialStep(g, before)
 	if !ok {
-		return
-	}
-	if completesGroup && len(groups) == 1 {
-		e.acceptCompletion()
 		return
 	}
 
@@ -267,7 +148,10 @@ func (e *Engine) partialAcceptCompletion() {
 	}
 	if err != nil {
 		logger.Error("partialAcceptCompletion: applying the step failed: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
+		return
+	}
+	if !e.syncBuffer() {
 		return
 	}
 
@@ -275,7 +159,7 @@ func (e *Engine) partialAcceptCompletion() {
 	e.history.CommitUserEdits(path, before, now)
 	e.history.CommitPredicted(path, edit.Edit, e.buffer.Lines(), now)
 	e.forgetRejectedCompletions(path)
-	e.rerenderActiveCompletion()
+	e.rerenderActiveCompletion(metrics.EventAccepted)
 }
 
 // partialEdit is one partial accept step.
@@ -299,25 +183,25 @@ func firstChange(groups []*text.Group) *text.Group {
 	return first
 }
 
-// partialStep returns the edit that accepts the next part of g in lines, and
-// whether it completes g. An appended line advances by a word, a deletion is
-// accepted whole, and other changes advance by a line.
-func partialStep(g *text.Group, lines []string) (step partialEdit, completesGroup, ok bool) {
+// partialStep returns the edit that accepts the next part of g in lines. An
+// appended line advances by a word, a deletion is accepted whole, and other
+// changes advance by a line.
+func partialStep(g *text.Group, lines []string) (step partialEdit, ok bool) {
 	line := g.BufferLine
 	switch g.Type {
 	case text.GroupDeletion:
 		step.Edit = history.Edit{StartLine: line, EndLineInc: line + g.EndLine - g.StartLine}
-		return step, true, line >= 1 && step.EndLineInc <= len(lines)
+		return step, line >= 1 && step.EndLineInc <= len(lines)
 	case text.GroupAddition:
 		if len(g.Lines) == 0 {
-			return step, false, false
+			return step, false
 		}
 		step.Edit = history.Edit{StartLine: line, EndLineInc: line - 1, Lines: g.Lines[:1]}
-		return step, len(g.Lines) == 1, line >= 1 && line <= len(lines)+1
+		return step, line >= 1 && line <= len(lines)+1
 	}
 
 	if len(g.Lines) == 0 || line < 1 || line > len(lines) {
-		return step, false, false
+		return step, false
 	}
 	current, target := lines[line-1], g.Lines[0]
 	step.Edit = history.Edit{StartLine: line, EndLineInc: line, Lines: []string{target}}
@@ -326,7 +210,7 @@ func partialStep(g *text.Group, lines []string) (step partialEdit, completesGrou
 		step.IsCharAppend = true
 		step.Appended = rest[:text.FindNextWordBoundary(rest)]
 		step.Lines = []string{current + step.Appended}
-		return step, len(step.Appended) == len(rest), true
+		return step, true
 	}
-	return step, len(g.Lines) == 1, true
+	return step, true
 }

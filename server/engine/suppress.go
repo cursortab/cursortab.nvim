@@ -130,7 +130,7 @@ func (e *Engine) suppressForDisabledScope() string {
 // suppressRejectedCompletionForStage returns true when the staged completion
 // is similar to one the user recently rejected in this file. Suppression is
 // always done at stage granularity because that's also how cache entries are
-// stored — the user only sees one stage at a time. It emits exactly one
+// stored: the user only sees one stage at a time. It emits exactly one
 // debug log per call describing the outcome.
 func (e *Engine) suppressRejectedCompletionForStage(stage *text.Stage, manual bool) bool {
 	if manual || stage == nil {
@@ -159,7 +159,7 @@ func (e *Engine) suppressRejectedCompletionForStage(stage *text.Stage, manual bo
 // rememberRejectedCompletion caches the current completion so future similar
 // completions are suppressed. Called only when the user explicitly rejects.
 func (e *Engine) rememberRejectedCompletion() {
-	candidate := e.display.rejectionCandidate()
+	candidate := e.display.rejectCandidate
 	if candidate == nil {
 		return
 	}
@@ -172,7 +172,7 @@ func (e *Engine) rememberRejectedCompletion() {
 	}
 	entries = append(entries, entry)
 	e.rejectedCompletions[entry.filePath] = entries
-	e.display.clearRejectionCandidate()
+	e.display.rejectCandidate = nil
 }
 
 // forgetRejectedCompletions drops the rejection cache for the given file.
@@ -307,7 +307,7 @@ func (r *rejectedCompletion) clone() *rejectedCompletion {
 // completionLinesSimilarityStats returns both the average and minimum
 // per-line similarity. The minimum guards against a single very-different
 // line being averaged away by surrounding identical lines. The minimum is
-// computed over the overlapping prefix only — trailing positions in the
+// computed over the overlapping prefix only: trailing positions in the
 // longer slice would always count as 0 similarity and trivially fail the
 // min gate, so length differences are penalized through the average alone
 // (total summed over the overlap, divided by the longer length).
@@ -337,7 +337,7 @@ func completionLinesSimilarityStats(a, b []string) (avg, minSim float64) {
 // be treated as the same context. For lines longer than 3 chars after
 // trimming, the strict similarity ratio applies. For shorter lines the
 // ratio is dominated by single-char punctuation differences ("}" vs "};")
-// so the gate is relaxed — the oldLines / completion-lines gates carry the
+// so the gate is relaxed: the oldLines / completion-lines gates carry the
 // real signal.
 func contextLineSimilar(a, b string) (float64, bool) {
 	sim := text.LineSimilarity(a, b)

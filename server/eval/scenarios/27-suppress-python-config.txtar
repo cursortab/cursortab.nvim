@@ -1,4 +1,4 @@
-Correct Python dataclass with method — no edits needed at any cursor position.
+Correct Python dataclass with method: no edits needed at any cursor position.
 id: suppress-python-config
 language: python
 file: config.py
@@ -7,7 +7,7 @@ col: 26
 viewportTop: 1
 viewportBottom: 20
 modified: true
-cursor-positions: 9:45, 12:42
+cursor-positions: 9:45, 12:41
 -- buffer.txt --
 from dataclasses import dataclass, field
 

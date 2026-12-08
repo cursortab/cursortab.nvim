@@ -10,10 +10,13 @@ import (
 type EventType string
 
 const (
-	EventShown    EventType = "shown"    // Completion was displayed to user
-	EventAccepted EventType = "accepted" // User accepted the completion
-	EventRejected EventType = "rejected" // User explicitly rejected (typed over, pressed escape)
-	EventIgnored  EventType = "ignored"  // Completion was dismissed without action (cursor moved, etc.)
+	EventShown        EventType = "shown"         // Completion was displayed to user
+	EventAccepted     EventType = "accepted"      // User accepted the completion
+	EventTypedThrough EventType = "typed_through" // User typed the whole completion themselves
+	EventRejected     EventType = "rejected"      // User dismissed the completion (Esc)
+	EventTypedOver    EventType = "typed_over"    // User typed text that differs from the completion
+	EventIgnored      EventType = "ignored"       // User moved on (cursor moved, left insert mode, switched file)
+	EventDiscarded    EventType = "discarded"     // Plugin dropped the completion without a user decision
 )
 
 // CompletionInfo holds metadata about a completion for metrics tracking
@@ -28,7 +31,7 @@ type CompletionInfo struct {
 // Used by the community sender to collect anonymous training data.
 type Snapshot struct {
 	FileExt                string   `json:"file_ext"`
-	Language               string   `json:"language"`
+	Language               string   `json:"language"` // Neovim filetype, empty when unset
 	PrefixLength           int      `json:"prefix_length"`
 	TrimmedPrefixLength    int      `json:"trimmed_prefix_length"`
 	LineCount              int      `json:"line_count"`
@@ -81,7 +84,7 @@ func NewMultiSender(senders ...Sender) *MultiSender {
 }
 
 func (m *MultiSender) SendMetric(ctx context.Context, event Event) {
-	// First sender runs synchronously (provider — fast, important).
+	// First sender runs synchronously (provider: fast, important).
 	// Additional senders run as fire-and-forget goroutines so slow
 	// senders (e.g. HTTP) don't block the metrics channel.
 	if len(m.senders) > 0 {

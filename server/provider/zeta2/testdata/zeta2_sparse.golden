@@ -1,0 +1,8 @@
+<[fim-suffix]>
+<[fim-prefix]><filename>main.go
+<<<<<<< CURRENT
+package main
+
+func main() {}<|user_cursor|>
+=======
+<[fim-middle]>

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,15 +12,39 @@ import (
 	"strings"
 	"sync"
 
+	"cursortab/eval/cassette"
 	"cursortab/eval/metrics"
 	"cursortab/scenario"
 )
 
-// perScenarioScore holds a row of the per-scenario report table.
-type perScenarioScore struct {
+// runResult is a scored run of a scenario for a target.
+type runResult struct {
+	id       string // Scenario id, with the cursor position of expanded scenarios
+	suppress bool
+	score    metrics.Score // Quality runs
+	quiet    bool          // Suppress runs: nothing was shown
+	// firstStage is the share of its stream that the first streamed request
+	// to show a stage had delivered when the stage showed: 1 when it showed
+	// at the end. Set when streamed is.
+	firstStage float64
+	streamed   bool
+}
+
+// targetRuns collects the runs of one target.
+type targetRuns struct {
+	target  scenario.Target
+	scored  []runResult
+	stale   int
+	missing int
+	errors  int
+	total   int // Every run, including the failed ones
+}
+
+// staleRun is a run whose request changed since its recording.
+type staleRun struct {
 	scenarioID string
-	targetName string
-	score      metrics.Score
+	target     string
+	mismatch   *cassette.Mismatch
 }
 
 func runCmd(args []string) error {
@@ -28,8 +54,9 @@ func runCmd(args []string) error {
 		filterFlag   = fs.String("targets", "", "comma-separated target names (filter; only runs targets the scenario already declares)")
 		strictModel  = fs.Bool("strict-model", true, "fail if cassette model_version doesn't match target model")
 		showPerScen  = fs.Bool("per-scenario", true, "include per-scenario breakdown in the quality report")
-		baselineFile = fs.String("baseline", "", "path to baseline JSON file; writes current metrics after each run")
+		baselineFile = fs.String("baseline", "", "path to baseline JSON file; written when the metrics improve")
 		checkOnly    = fs.Bool("check", false, "compare against baseline without updating it (exit 1 if different)")
+		accept       = fs.Bool("accept", false, "write the baseline even when the metrics regress")
 	)
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
@@ -44,10 +71,8 @@ func runCmd(args []string) error {
 		return fmt.Errorf("no scenarios found in %s", *dir)
 	}
 
-	filter := splitCSV(*filterFlag)
-
 	cfg := scenario.Config{
-		TargetFilter:       filter,
+		TargetFilter:       splitCSV(*filterFlag),
 		Mode:               scenario.ModeReplay,
 		StrictModelVersion: *strictModel,
 	}
@@ -68,97 +93,111 @@ func runCmd(args []string) error {
 	wg.Wait()
 
 	// Collect results sequentially (deterministic output order).
-	perTarget := make(map[string][]metrics.Score)
-	perScenario := []perScenarioScore{}
-	suppressStats := make(map[string]*suppressCount)
-	targetTypes := make(map[string]string)
-
+	runs := map[string]*targetRuns{}
+	var stale []staleRun
 	for i, sc := range scenarios {
-		isSuppress := len(sc.Expected) == 0
-		outcome := outcomes[i]
-		for _, to := range outcome.Targets {
-			targetTypes[to.Target.Name] = to.Target.Type
-			if to.Error != nil {
+		for _, to := range outcomes[i].Targets {
+			tr := runs[to.Target.Name]
+			if tr == nil {
+				tr = &targetRuns{target: to.Target}
+				runs[to.Target.Name] = tr
+			}
+			tr.total++
+			var mismatch *cassette.Mismatch
+			switch {
+			case errors.As(to.Error, &mismatch) && mismatch.Stale():
+				tr.stale++
+				stale = append(stale, staleRun{scenarioID: sc.ID, target: to.Target.Name, mismatch: mismatch})
+			case mismatch != nil:
+				tr.missing++
+			case to.Error != nil:
+				tr.errors++
 				fmt.Fprintf(os.Stderr, "[error] %s / %s: %v\n", sc.ID, to.Target.Name, to.Error)
-				continue
-			}
-			if isSuppress {
-				sc := suppressStats[to.Target.Name]
-				if sc == nil {
-					sc = &suppressCount{}
-					suppressStats[to.Target.Name] = sc
-				}
-				sc.total++
-				anyShown := false
-				for _, step := range to.Steps {
-					if step.Shown {
-						anyShown = true
-						break
-					}
-				}
-				if !anyShown {
-					sc.correct++
-				}
-			}
-			if len(sc.Expected) > 0 {
-				var latencyMs int64
-				var shown bool
-				produced := to.FinalBuffer
-				producedSet := false
-				for _, step := range to.Steps {
-					if step.ProviderLatencyMs > latencyMs {
-						latencyMs = step.ProviderLatencyMs
-					}
-					if !producedSet && len(step.StagedLines) > 0 {
-						produced = step.StagedLines
-						producedSet = true
-					}
-					if step.Shown {
-						shown = true
-					}
-				}
-				score := metrics.Compute(sc.Buffer.Lines, produced, sc.Expected, latencyMs, shown)
-				perTarget[to.Target.Name] = append(perTarget[to.Target.Name], score)
-				perScenario = append(perScenario, perScenarioScore{
-					scenarioID: sc.ID,
-					targetName: to.Target.Name,
-					score:      score,
-				})
+			default:
+				tr.scored = append(tr.scored, scoreRun(sc, to))
 			}
 		}
 	}
 
-	renderQualityReport(perTarget, perScenario, suppressStats, targetTypes, *showPerScen)
+	report := newReport(runs)
+	report.render(*showPerScen)
+	printStale(os.Stderr, stale)
+	printUnscored(os.Stderr, runs)
+	if *baselineFile == "" {
+		return nil
+	}
+	return updateBaseline(*baselineFile, report.baseline(), *checkOnly, *accept)
+}
 
-	if *baselineFile != "" {
-		cur := buildBaseline(perTarget, suppressStats, targetTypes)
-		old, err := loadBaseline(*baselineFile)
-		if err != nil {
-			return fmt.Errorf("load baseline: %w", err)
-		}
-		diffs := compareBaselines(old, cur)
-		hasRegression := false
-		for _, d := range diffs {
-			if d.regressed() {
-				hasRegression = true
-				break
+// scoreRun scores a run that got every recorded response. A quality run is
+// scored on the buffer its last suggestion leaves, which holds the accepted
+// ones before it, or else on its final buffer.
+func scoreRun(sc *scenario.Scenario, to *scenario.TargetOutcome) runResult {
+	result := runResult{id: sc.ID}
+	shown := false
+	var latencyMs int64
+	produced := to.FinalBuffer
+	for _, step := range to.Steps {
+		if step.Shown && step.Stream.Lines > 0 && !result.streamed {
+			result.streamed = true
+			result.firstStage = 1
+			if step.Stream.ShownAt > 0 {
+				result.firstStage = float64(step.Stream.ShownAt) / float64(step.Stream.Lines)
 			}
 		}
-		if len(diffs) > 0 {
-			fmt.Fprintf(os.Stderr, "\nbaseline diff:\n")
-			printBaselineDiffs(diffs)
+		shown = shown || step.Shown
+		latencyMs = max(latencyMs, step.ProviderLatencyMs)
+		if step.StagedLines != nil {
+			produced = step.StagedLines
 		}
-		if !*checkOnly {
-			if err := saveBaseline(*baselineFile, cur); err != nil {
-				return fmt.Errorf("save baseline: %w", err)
-			}
-		}
-		if *checkOnly && len(diffs) > 0 {
-			return fmt.Errorf("baseline mismatch (run without --check to update)")
-		}
-		if hasRegression {
-			return fmt.Errorf("baseline regression detected")
-		}
+	}
+	if len(sc.Expected) == 0 {
+		result.suppress, result.quiet = true, !shown
+		return result
+	}
+	result.score = metrics.Compute(sc.Buffer.Lines, produced, sc.Expected, latencyMs, shown)
+	return result
+}
+
+// updateBaseline compares cur with the baseline at path. A run owns the
+// targets it ran: the baseline of the targets it filtered out stays as it
+// is. With check, any difference fails. Otherwise the baseline is written
+// unless a metric regressed, which needs accept.
+func updateBaseline(path string, cur Baseline, check, accept bool) error {
+	old, err := loadBaseline(path)
+	if err != nil {
+		return fmt.Errorf("load baseline: %w", err)
+	}
+	if old == nil && check {
+		return fmt.Errorf("no baseline at %s (run just eval to write it)", path)
+	}
+	ran := map[string]bool{}
+	for name := range cur {
+		ran[name] = true
+	}
+	oldRan, oldOther := old.split(ran)
+	diffs := compareBaselines(oldRan, cur)
+	regressed := false
+	for _, d := range diffs {
+		regressed = regressed || d.regressed()
+	}
+	if len(diffs) > 0 {
+		fmt.Fprintf(os.Stderr, "\nbaseline diff:\n")
+		printBaselineDiffs(diffs)
+	}
+	switch {
+	case check && len(diffs) > 0:
+		return fmt.Errorf("baseline mismatch (run just eval to update it)")
+	case check:
+		return nil
+	case regressed && !accept:
+		return fmt.Errorf("baseline regression: baseline not written (rerun with --accept to accept it)")
+	case old != nil && len(diffs) == 0:
+		return nil
+	}
+	maps.Copy(oldOther, cur)
+	if err := saveBaseline(path, oldOther); err != nil {
+		return fmt.Errorf("save baseline: %w", err)
 	}
 	return nil
 }

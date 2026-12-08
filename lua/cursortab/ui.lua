@@ -1,7 +1,7 @@
 -- UI management for completion and cursor prediction visualization
 
 local config = require("cursortab.config")
-local daemon = require("cursortab.daemon")
+local server = require("cursortab.server")
 
 ---@class UIModule
 local ui = {}
@@ -88,6 +88,24 @@ local has_completion = false
 ---@type boolean
 local has_cursor_prediction = false
 
+---@class ShownDisplay
+---@field id integer Display id of the server, which an accept names
+---@field tick integer Text tick of the buffer as the user sees the display against
+---@field line string Text of the cursor line then
+---@field cursor integer[] Cursor then
+
+-- The display shown as of the editor now: tick, the cursor line and the
+-- cursor.
+---@param id integer
+---@param tick integer
+---@return ShownDisplay
+local function shown_now(id, tick)
+	return { id = id, tick = tick, line = vim.api.nvim_get_current_line(), cursor = vim.api.nvim_win_get_cursor(0) }
+end
+
+---@type ShownDisplay|nil
+local shown = nil
+
 -- Expected line state for partial typing optimization (append_chars only)
 ---@type string|nil
 local expected_line = nil -- Target line content
@@ -148,42 +166,36 @@ local completion_windows = {} -- Array of {win_id, buf_id} for overlay window cl
 ---@field cursor_line integer Cursor position (1-indexed, relative to content)
 ---@field cursor_col integer Cursor column (0-indexed)
 ---@field bufnr integer Buffer the completion was computed for
----@field changedtick integer b:changedtick of the content it was computed for
+---@field tick integer Text tick of the content it was computed for
+---@field id integer Display id of the server
 
--- Helper function to close cursor prediction jump text
 local function ensure_close_cursor_prediction()
-	-- Clear jump text extmark
 	if jump_text_extmark_id and jump_text_buf and vim.api.nvim_buf_is_valid(jump_text_buf) then
-		vim.api.nvim_buf_del_extmark(jump_text_buf, daemon.get_namespace_id(), jump_text_extmark_id)
+		vim.api.nvim_buf_del_extmark(jump_text_buf, server.get_namespace_id(), jump_text_extmark_id)
 		jump_text_extmark_id = nil
 		jump_text_buf = nil
 	end
 
-	-- Close absolute positioning window if it exists
 	if absolute_jump_win and vim.api.nvim_win_is_valid(absolute_jump_win) then
 		vim.api.nvim_win_close(absolute_jump_win, true)
 		absolute_jump_win = nil
 	end
 
-	-- Clean up absolute jump buffer
 	if absolute_jump_buf and vim.api.nvim_buf_is_valid(absolute_jump_buf) then
 		vim.api.nvim_buf_delete(absolute_jump_buf, { force = true })
 		absolute_jump_buf = nil
 	end
 end
 
--- Function to close completion diff highlighting
 local function ensure_close_completion()
-	-- Clear all completion extmarks
 	for _, extmark_info in ipairs(completion_extmarks) do
 		if extmark_info.buf and vim.api.nvim_buf_is_valid(extmark_info.buf) then
 			pcall(function()
-				vim.api.nvim_buf_del_extmark(extmark_info.buf, daemon.get_namespace_id(), extmark_info.extmark_id)
+				vim.api.nvim_buf_del_extmark(extmark_info.buf, server.get_namespace_id(), extmark_info.extmark_id)
 			end)
 		end
 	end
 
-	-- Close all overlay windows
 	for _, window_info in ipairs(completion_windows) do
 		if window_info.win_id and vim.api.nvim_win_is_valid(window_info.win_id) then
 			pcall(function()
@@ -197,7 +209,6 @@ local function ensure_close_completion()
 		end
 	end
 
-	-- Reset state
 	completion_extmarks = {}
 	completion_windows = {}
 end
@@ -330,10 +341,8 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 	local ns_id = opts.ns_id
 	local row_offset = opts.row_offset or 0
 	local screen_anchor = opts.screen_anchor
-	-- Create buffer for overlay content
 	local overlay_buf = vim.api.nvim_create_buf(false, true)
 
-	-- Set buffer content
 	---@type string[]
 	local content_lines = type(content) == "table" and content or { content }
 
@@ -363,15 +372,12 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 
 	vim.api.nvim_buf_set_lines(overlay_buf, 0, -1, false, content_lines)
 
-	-- Set filetype for syntax highlighting if provided
 	if syntax_ft and syntax_ft ~= "" then
 		vim.api.nvim_set_option_value("filetype", syntax_ft, { buf = overlay_buf })
 	end
 
-	-- Make buffer non-modifiable
 	vim.api.nvim_set_option_value("modifiable", false, { buf = overlay_buf })
 
-	-- Calculate window dimensions
 	local max_width = 0
 	for _, line_content in ipairs(content_lines) do
 		max_width = math.max(max_width, vim.fn.strdisplaywidth(line_content))
@@ -400,7 +406,6 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 		end
 	end
 
-	-- Create floating window
 	local overlay_win = vim.api.nvim_open_win(overlay_buf, false, {
 		relative = "win",
 		win = parent_win,
@@ -438,8 +443,7 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 		end
 	end
 
-	-- Resolve namespace id for extmarks
-	ns_id = ns_id or daemon.get_namespace_id()
+	ns_id = ns_id or server.get_namespace_id()
 
 	-- Set background highlighting to match main window
 	if bg_highlight and bg_highlight ~= "" then
@@ -487,7 +491,6 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 	return overlay_win, overlay_buf, bytes_trimmed_first_line
 end
 
--- Helper to clear expected line state
 local function clear_expected_line_state()
 	expected_line = nil
 	expected_line_num = nil
@@ -818,7 +821,8 @@ local function render_addition(group, nvim_line, current_win, current_buf, synta
 end
 
 -- Function to show completion diff highlighting (called from Go)
----@param diff_result DiffResult Completion diff result from Go daemon
+---@param diff_result DiffResult Completion diff result from the server
+---@return boolean shown false in a floating window
 local function show_completion(diff_result)
 	clear_expected_line_state()
 
@@ -828,12 +832,12 @@ local function show_completion(diff_result)
 	-- Don't show in floating windows
 	local win_config = vim.api.nvim_win_get_config(current_win)
 	if win_config.relative ~= "" then
-		return
+		return false
 	end
 
 	-- Cache values used across all groups
 	local syntax_ft = vim.api.nvim_get_option_value("filetype", { buf = current_buf })
-	local ns_id = daemon.get_namespace_id()
+	local ns_id = server.get_namespace_id()
 
 	-- Pre-scroll viewport if stacked modifications would overflow the bottom
 	local win_height = vim.api.nvim_win_get_height(current_win)
@@ -893,12 +897,13 @@ local function show_completion(diff_result)
 			end
 		end
 	end
+	return true
 end
 
 -- Function to show cursor prediction jump text (called from Go)
 ---@param line_num integer Predicted line number (1-indexed)
+---@return boolean shown false in a floating window
 local function show_cursor_prediction(line_num)
-	-- Get current buffer and window info
 	---@type integer
 	local current_buf = vim.api.nvim_get_current_buf()
 	---@type integer
@@ -908,10 +913,9 @@ local function show_cursor_prediction(line_num)
 
 	-- Don't show preview in floating windows
 	if win_config.relative ~= "" then
-		return
+		return false
 	end
 
-	-- Go now uses 1-indexed line numbers, same as Neovim
 	---@type integer
 	local nvim_line_num = line_num
 
@@ -925,9 +929,8 @@ local function show_cursor_prediction(line_num)
 	---@type integer
 	local current_line = vim.fn.line(".")
 
-	-- Ensure the line number is valid
 	if nvim_line_num < 1 or nvim_line_num > total_lines then
-		return
+		return false
 	end
 
 	---@type CursortabConfig
@@ -941,7 +944,7 @@ local function show_cursor_prediction(line_num)
 		local line_length = #line_content
 
 		jump_text_extmark_id =
-			vim.api.nvim_buf_set_extmark(current_buf, daemon.get_namespace_id(), line_num - 1, line_length, {
+			vim.api.nvim_buf_set_extmark(current_buf, server.get_namespace_id(), line_num - 1, line_length, {
 				virt_text = {
 					{ " " .. cfg.ui.jump.symbol, "CursorTabJumpSymbol" },
 					{ cfg.ui.jump.text, "CursorTabJumpText" },
@@ -970,7 +973,6 @@ local function show_cursor_prediction(line_num)
 			display_text = display_text .. "(" .. distance .. " lines) "
 		end
 
-		-- Create a scratch buffer for the arrow indicator
 		absolute_jump_buf = vim.api.nvim_create_buf(false, true)
 		vim.api.nvim_buf_set_lines(absolute_jump_buf, 0, -1, false, { display_text })
 		vim.api.nvim_set_option_value("modifiable", false, { buf = absolute_jump_buf })
@@ -983,7 +985,6 @@ local function show_cursor_prediction(line_num)
 		---@type integer
 		local row = is_below and (win_height - 2) or 1 -- Bottom or top with some padding
 
-		-- Create floating window for absolute positioning
 		absolute_jump_win = vim.api.nvim_open_win(absolute_jump_buf, false, {
 			relative = "win",
 			win = current_win,
@@ -1000,39 +1001,48 @@ local function show_cursor_prediction(line_num)
 		-- Set window background to match jump text highlight
 		vim.api.nvim_set_option_value("winhighlight", "Normal:CursorTabJumpText", { win = absolute_jump_win })
 	end
+	return true
 end
 
--- Public API
-
--- Helper function to close all UI (matches original ensure_close_all)
+-- Close the completion and the cursor prediction.
 function ui.ensure_close_all()
 	ensure_close_cursor_prediction()
 	ensure_close_completion()
 	clear_expected_line_state()
 end
 
--- Show completion diff highlighting
----@param diff_result DiffResult Completion diff result from Go daemon
+-- Show completion diff highlighting. Reports whether it shows it, and the
+-- error that kept it from rendering.
+---@param diff_result DiffResult Completion diff result from the server
+---@return boolean shown
+---@return string|nil err
 function ui.show_completion(diff_result)
-	has_completion = true
-	ui.ensure_close_all()
-	local ok = pcall(show_completion, diff_result)
-	if not ok then
-		ui.ensure_close_all()
-		has_completion = false
+	ui.close_all()
+	local ok, result = pcall(show_completion, diff_result)
+	if not ok or not result then
+		ui.close_all()
+		return false, not ok and tostring(result) or nil
 	end
+	has_completion = true
+	shown = shown_now(diff_result.id, diff_result.tick)
+	return true
 end
 
--- Show cursor prediction jump text
----@param line_num integer Predicted line number (1-indexed)
-function ui.show_cursor_prediction(line_num)
-	has_cursor_prediction = true
-	ui.ensure_close_all()
-	local ok = pcall(show_cursor_prediction, line_num)
-	if not ok then
-		ui.ensure_close_all()
-		has_cursor_prediction = false
+-- Show cursor prediction jump text. Reports whether it shows it, and the
+-- error that kept it from rendering.
+---@param target {line: integer, id: integer, tick: integer} Predicted line (1-indexed), display id, and text tick
+---@return boolean shown
+---@return string|nil err
+function ui.show_cursor_prediction(target)
+	ui.close_all()
+	local ok, result = pcall(show_cursor_prediction, target.line)
+	if not ok or not result then
+		ui.close_all()
+		return false, not ok and tostring(result) or nil
 	end
+	has_cursor_prediction = true
+	shown = shown_now(target.id, target.tick)
+	return true
 end
 
 -- Close all UI elements and reset state (for on_reject)
@@ -1040,6 +1050,26 @@ function ui.close_all()
 	ui.ensure_close_all()
 	has_completion = false
 	has_cursor_prediction = false
+	shown = nil
+end
+
+-- What is shown, for an accept to name: nil when nothing is.
+---@return ShownDisplay|nil
+function ui.shown()
+	return shown
+end
+
+-- Whether the editor is as the user saw what is shown: same text tick,
+-- cursor line and cursor. Neovim reports text typed ahead in Insert mode only
+-- after the mappings of the keys that follow ran, so the line tells it first.
+---@param tick integer Text tick of the current buffer
+---@return boolean
+function ui.shown_is_current(tick)
+	if not shown or shown.tick ~= tick or shown.line ~= vim.api.nvim_get_current_line() then
+		return false
+	end
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	return shown.cursor[1] == cursor[1] and shown.cursor[2] == cursor[2]
 end
 
 -- Check if completion is visible
@@ -1083,50 +1113,50 @@ function ui.typing_matches_completion(line_num, current_content)
 	return expected_line:sub(1, current_len) == current_content
 end
 
--- Update the ghost text extmark after user typed matching content
--- This avoids visual glitch where old extmark shifts before daemon re-renders
+-- Show the rest of the completion after the user typed matching content,
+-- before the server renders it again, as of text tick. Reports whether any
+-- of it is left to show.
 ---@param line_num integer Current cursor line (1-indexed)
 ---@param current_content string Current line content
-function ui.update_ghost_text_for_typing(line_num, current_content)
-	if not expected_line or not append_chars_extmark_id or not append_chars_buf then
-		return
+---@param tick integer Text tick of the buffer with the typing
+---@return boolean left
+function ui.update_ghost_text_for_typing(line_num, current_content, tick)
+	if not expected_line or not shown then
+		return false
 	end
-	if not vim.api.nvim_buf_is_valid(append_chars_buf) then
-		return
-	end
-
-	-- Calculate remaining ghost text
 	local current_len = #current_content
 	local remaining_ghost = expected_line:sub(current_len + 1)
-
-	-- Delete old extmark
-	pcall(vim.api.nvim_buf_del_extmark, append_chars_buf, daemon.get_namespace_id(), append_chars_extmark_id)
-
-	-- If there's remaining ghost text, create new extmark at end of current line
-	if remaining_ghost and remaining_ghost ~= "" then
-		local nvim_line = line_num - 1 -- Convert to 0-indexed
-		local new_extmark_id =
-			vim.api.nvim_buf_set_extmark(append_chars_buf, daemon.get_namespace_id(), nvim_line, current_len, {
-				virt_text = { { remaining_ghost, "CursorTabCompletion" } },
-				virt_text_pos = "overlay",
-				hl_mode = "combine",
-			})
-		append_chars_extmark_id = new_extmark_id
-
-		-- Also update in completion_extmarks array for proper cleanup
-		for i, info in ipairs(completion_extmarks) do
-			if info.buf == append_chars_buf and info.extmark_id ~= new_extmark_id then
-				-- Replace old entry with new one
-				completion_extmarks[i] = { buf = append_chars_buf, extmark_id = new_extmark_id }
-				break
-			end
-		end
-	else
-		append_chars_extmark_id = nil
+	if remaining_ghost == "" then
+		return false
 	end
+	shown = shown_now(shown.id, tick)
+	if not append_chars_extmark_id or not append_chars_buf or not vim.api.nvim_buf_is_valid(append_chars_buf) then
+		return true
+	end
+
+	pcall(vim.api.nvim_buf_del_extmark, append_chars_buf, server.get_namespace_id(), append_chars_extmark_id)
+
+	local nvim_line = line_num - 1 -- Convert to 0-indexed
+	local new_extmark_id =
+		vim.api.nvim_buf_set_extmark(append_chars_buf, server.get_namespace_id(), nvim_line, current_len, {
+			virt_text = { { remaining_ghost, "CursorTabCompletion" } },
+			virt_text_pos = "overlay",
+			hl_mode = "combine",
+		})
+	append_chars_extmark_id = new_extmark_id
+
+	-- Also update in completion_extmarks array for proper cleanup
+	for i, info in ipairs(completion_extmarks) do
+		if info.buf == append_chars_buf and info.extmark_id ~= new_extmark_id then
+			-- Replace old entry with new one
+			completion_extmarks[i] = { buf = append_chars_buf, extmark_id = new_extmark_id }
+			break
+		end
+	end
+	return true
 end
 
----Create a scratch buffer window with content (replaces floating window)
+---Show content in a read-only scratch buffer, in a new tab or a split
 ---@param title string Window title
 ---@param content string[] Array of content lines
 ---@param opts table|nil Optional window configuration overrides
@@ -1134,17 +1164,13 @@ end
 function ui.create_scratch_window(title, content, opts)
 	opts = opts or {}
 
-	-- Store the current window to return to later
 	local previous_win = vim.api.nvim_get_current_win()
 
-	-- Create buffer for content
 	local buf = vim.api.nvim_create_buf(false, true)
-	-- Set buffer name with error handling
 	local safe_name = "[" .. (title or "unnamed") .. "]"
 	pcall(vim.api.nvim_buf_set_name, buf, safe_name)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, content)
 
-	-- Set buffer options for scratch buffer behavior
 	vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
 	vim.api.nvim_set_option_value("readonly", true, { buf = buf })
 	vim.api.nvim_set_option_value("filetype", opts.filetype or "markdown", { buf = buf })

@@ -3,7 +3,7 @@ id: python-inheritance-to-composition
 language: python
 file: dog.py
 row: 20
-col: 43
+col: 0
 viewportTop: 1
 viewportBottom: 30
 fim-row: 19

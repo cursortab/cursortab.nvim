@@ -3,7 +3,7 @@ id: go-positional-to-options
 language: go
 file: server.go
 row: 28
-col: 30
+col: 1
 viewportTop: 1
 viewportBottom: 50
 fim-row: 26

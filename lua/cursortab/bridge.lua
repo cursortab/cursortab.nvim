@@ -1,6 +1,5 @@
 local M = {}
 
--- Get LSP client by name
 ---@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
 ---@return vim.lsp.Client|nil
 function M.find_lsp_client(client_names)
@@ -14,7 +13,6 @@ function M.find_lsp_client(client_names)
 	return nil
 end
 
--- Get LSP client for given LSP client names
 ---@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
 ---@return vim.lsp.Client|nil
 function M.get_lsp_client(client_names)
@@ -40,13 +38,11 @@ function M.send_lsp_event(client_names, event, params)
 	client:notify(event, params)
 end
 
--- Send request to LSP client
 ---@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
----@param params { chanID: number, reqID: number, uri: string }
+---@param params { chanID: number, reqID: number }
 function M.send_copilot_nes_request(client_names, params)
 	local chanID = params.chanID
 	local reqID = params.reqID
-	local uri = params.uri
 
 	local client = M.find_lsp_client(client_names)
 	if not client then
@@ -55,6 +51,7 @@ function M.send_copilot_nes_request(client_names, params)
 	end
 
 	local bufnr = vim.api.nvim_get_current_buf()
+	local uri = vim.uri_from_bufnr(bufnr)
 
 	-- Use the LSP protocol version (what Neovim sends in didChange), not b:changedtick.
 	-- These can diverge; using the wrong one causes Copilot to compute edits against

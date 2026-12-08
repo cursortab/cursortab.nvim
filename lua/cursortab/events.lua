@@ -2,78 +2,37 @@
 
 local buffer = require("cursortab.buffer")
 local config = require("cursortab.config")
-local daemon = require("cursortab.daemon")
+local server = require("cursortab.server")
 local ui = require("cursortab.ui")
 
 ---@class EventsModule
 local events = {}
 
--- Check if a mode is enabled in the config
----@param mode string "insert" or "normal"
----@return boolean
-local function is_mode_enabled(mode)
-	local modes = config.get().behavior.enabled_modes
-	for _, m in ipairs(modes) do
-		if m == mode then
-			return true
-		end
-	end
-	return false
-end
-
--- Track if autocommands have been set up to prevent duplicate registrations
 local autocommands_setup_done = false
 
 -- Track currently bound keys so we can clean them up on re-setup
 ---@type {accept: string|nil, partial_accept: string|nil, trigger: string|nil}
 local current_keymaps = { accept = nil, partial_accept = nil, trigger = nil }
 
-local esc_handler_ns = nil
+local on_key_ns = nil
 
--- Flag to suppress reject events while waiting for completion after cursor target accept
+-- Events of cursortab's own edits are not sent: the text event handler finds
+-- no user change (see buffer.take_change), and the cursor event handler finds
+-- the cursor that apply_edit recorded in w:cursortab_cursor. Neovim fires
+-- CursorMoved(I) before TextChanged(I/P) for the same edit, so a cursor event
+-- that comes with a user change is left to the text event.
+
+-- An accept was sent and the server has not answered it yet.
 ---@type boolean
-local awaiting_completion_after_jump = false
+local accept_pending = false
 
--- The buffer state last handled: b:cursortab_tick is the changedtick of the
--- last text event, b:cursortab_cursor the cursor of the last cursor event.
--- Cursortab's own edits set both, so the events they cause match it and are
--- skipped. Neovim fires CursorMoved(I) before TextChanged(I) for the same
--- edit, so a cursor event that comes with a change is left to the text event.
+-- Where cursortab's last edit left the editor.
+---@type {buf: integer, tick: integer, row: integer, col: integer}|nil
+local edit_applied = nil
 
--- True while cursortab is applying a completion; native completion plugins should stay closed
----@type boolean
-local completing = false
-
--- Whether blink-cmp is installed (detected once)
-local has_blink = pcall(require, "blink.cmp")
-
--- Suppress blink-cmp via its buffer-local variable (safe in expr mappings)
-local function suppress_blink()
-	if has_blink then
-		vim.b.completion = false
-	end
-end
-
--- Re-enable blink-cmp
-local function release_blink()
-	if has_blink and vim.b.completion == false then
-		vim.b.completion = nil
-	end
-end
-
--- End completing once the events of cursortab's own edit ran, so that native
--- completion plugins do not react to them.
-local function finish_completing()
-	if completing then
-		vim.schedule(function()
-			completing = false
-			release_blink()
-		end)
-	end
-end
-
--- Close any visible native completion menus. Must run via vim.schedule (not safe in expr mappings).
-local function dismiss_native_completion()
+-- Close the menus of nvim-cmp and blink.cmp, and of a native popup menu still
+-- open. Must run via vim.schedule (not safe in expr mappings).
+local function dismiss_completion_menus()
 	if vim.fn.pumvisible() == 1 then
 		local keys = vim.api.nvim_replace_termcodes("<C-e>", true, false, true)
 		vim.api.nvim_feedkeys(keys, "n", false)
@@ -88,61 +47,87 @@ local function dismiss_native_completion()
 	end
 end
 
--- Accept key handler
----@return string
-local function on_accept()
-	if ui.has_cursor_prediction() or ui.has_completion() then
-		-- When accepting cursor prediction, suppress rejects until we receive the completion
-		-- Server runs normal! commands which trigger multiple events
-		if ui.has_cursor_prediction() then
-			awaiting_completion_after_jump = true
-		end
-		completing = true
-		suppress_blink()
-		vim.schedule(dismiss_native_completion)
-		daemon.send_event("accept")
-		return ""
-	else
-		return "\t"
+-- Send an accept of what is shown, while the user sees it as it is: no text
+-- change or cursor move since it was rendered or typed through, and no
+-- accept pending, whose edit is about to change it. Otherwise, what is shown
+-- is about to be drawn again or cleared, and the accept is taken without
+-- effect, so that the key does not edit text beside a suggestion. Safe in
+-- expr mappings.
+---@param event "accept"|"partial_accept"
+---@return boolean taken
+local function send_accept(event)
+	local shown = ui.shown()
+	if not shown or (event == "partial_accept" and not ui.has_completion()) then
+		return false
 	end
+	if accept_pending or not ui.shown_is_current(buffer.text_tick()) then
+		return true
+	end
+	if not server.send_event(event, { shown = shown.id }) then
+		return false
+	end
+	accept_pending = true
+	vim.schedule(dismiss_completion_menus)
+	return true
 end
 
--- Escape key handler
 local function on_escape()
-	daemon.send_event("esc")
+	server.send_event("esc")
 end
 
--- Partial accept handler (Shift-Tab by default)
----@return string
-local function on_partial_accept()
-	if ui.has_completion() then
-		completing = true
-		suppress_blink()
-		vim.schedule(dismiss_native_completion)
-		daemon.send_event("partial_accept")
+local mapping_desc = "cursortab"
+
+-- Expr mapping of key that runs action, or else returns key. The mapping
+-- does not remap, so the key then does what it does without mappings.
+---@param key string
+---@param action fun(): boolean
+---@return fun(): string
+local function key_handler(key, action)
+	return function()
+		if not action() then
+			return key
+		end
+		if vim.fn.pumvisible() == 1 then
+			return "<C-e>"
+		end
 		return ""
-	else
-		-- Pass through configured key
-		local cfg = config.get()
-		return vim.api.nvim_replace_termcodes(cfg.keymaps.partial_accept, true, true, true)
 	end
 end
 
--- Manual trigger handler
-local function on_trigger()
-	daemon.send_event("trigger_completion")
+-- Delete the global mapping of key in mode if it is cursortab's, leaving a
+-- mapping the user made since.
+---@param mode string
+---@param key string
+local function unmap_own(mode, key)
+	local raw = vim.keycode(key)
+	for _, map in ipairs(vim.api.nvim_get_keymap(mode)) do
+		if map.lhsraw == raw and map.desc == mapping_desc then
+			vim.keymap.del(mode, key)
+			return
+		end
+	end
 end
 
--- Update a single keymap slot: clear old binding if changed, set new one
+local function on_trigger()
+	server.send_event("trigger_completion")
+end
+
+-- Update a single keymap slot: clear the old binding if the key changed, set
+-- the new one. handler returns the mapping of the key.
+---@param name string
+---@param new_key string|false|nil
+---@param handler fun(key: string): (fun(): string)|fun()
+---@param opts table
 local function update_keymap(name, new_key, handler, opts)
 	if current_keymaps[name] and current_keymaps[name] ~= new_key then
-		pcall(vim.keymap.del, "i", current_keymaps[name])
-		pcall(vim.keymap.del, "n", current_keymaps[name])
+		unmap_own("i", current_keymaps[name])
+		unmap_own("n", current_keymaps[name])
 		current_keymaps[name] = nil
 	end
 	if new_key then
-		vim.keymap.set("i", new_key, handler, opts)
-		vim.keymap.set("n", new_key, handler, opts)
+		for _, mode in ipairs({ "i", "n" }) do
+			vim.keymap.set(mode, new_key, handler(new_key), vim.tbl_extend("force", opts, { desc = mapping_desc }))
+		end
 		current_keymaps[name] = new_key
 	end
 end
@@ -150,85 +135,69 @@ end
 -- Set up keymaps (can be called multiple times when config changes)
 local function setup_keymaps()
 	local cfg = config.get()
-	local expr_opts = { noremap = true, silent = true, expr = true }
-	local plain_opts = { noremap = true, silent = true }
+	local expr_opts = { silent = true, expr = true }
+	local plain_opts = { silent = true }
 
-	update_keymap("accept", cfg.keymaps.accept, on_accept, expr_opts)
-	update_keymap("partial_accept", cfg.keymaps.partial_accept, on_partial_accept, expr_opts)
-	update_keymap("trigger", cfg.keymaps.trigger, on_trigger, plain_opts)
-
-	if esc_handler_ns then
-		-- Clear previous handler
-		vim.on_key(nil, esc_handler_ns)
+	for name, action in pairs({ accept = events.accept, partial_accept = events.partial_accept }) do
+		update_keymap(name, cfg.keymaps[name], function(key)
+			return key_handler(key, action)
+		end, expr_opts)
 	end
+	update_keymap("trigger", cfg.keymaps.trigger, function()
+		return on_trigger
+	end, plain_opts)
 
+	if on_key_ns then
+		vim.on_key(nil, on_key_ns)
+	end
 	local ESC = vim.keycode("<Esc>")
-	esc_handler_ns = vim.on_key(function(_, typed)
+	on_key_ns = vim.on_key(function(_, typed)
 		if typed == ESC then
 			on_escape()
 		end
 	end)
 end
 
--- Set up autocommands (only once)
 local function setup_autocommands()
 	if autocommands_setup_done then
 		return
 	end
 	autocommands_setup_done = true
 
-	-- Track buffer/window focus changes to update cached state and let the
-	-- daemon open the entered buffer before any edit
-	vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
+	-- Let the server open the entered buffer before any edit. The server
+	-- reads it as it is, so its earlier changes are not the user's typing.
+	vim.api.nvim_create_autocmd("BufEnter", {
 		callback = function(args)
-			vim.b[args.buf].cursortab_tick = vim.b[args.buf].changedtick
-			vim.b[args.buf].cursortab_cursor = nil
+			buffer.attach(args.buf)
+			buffer.take_change(args.buf)
+			vim.w.cursortab_cursor = nil
 			vim.schedule(function()
 				buffer.update_state()
-				daemon.send_event("buf_enter")
+				server.send_event("buf_enter")
 			end)
 		end,
 	})
 
-	-- Text change events
-	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+	-- Text change events. TextChangedP is TextChangedI while the popup menu
+	-- is visible.
+	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
 		callback = function(args)
-			-- Skip if buffer should be ignored
-			if buffer.should_skip() then
+			if not buffer.take_change(args.buf) or buffer.should_skip() then
 				return
 			end
 
-			if vim.b.changedtick == vim.b.cursortab_tick then
-				finish_completing()
-				return
-			end
-			vim.b.cursortab_tick = vim.b.changedtick
-
-			-- Handle cursor prediction (always clear - no partial match logic)
-			if ui.has_cursor_prediction() then
-				ui.ensure_close_all()
-			elseif ui.has_completion() then
-				-- For completions, check if typing matches the prediction
-				-- If it matches, update ghost text locally to avoid visual glitch
-				-- If it doesn't match, clear immediately to avoid showing stale ghost text
-				local current_line = vim.api.nvim_get_current_line()
-				local cursor_line = vim.fn.line(".")
-				if ui.typing_matches_completion(cursor_line, current_line) then
-					-- Update extmark position/content locally for smooth visual
-					ui.update_ghost_text_for_typing(cursor_line, current_line)
-				else
-					ui.ensure_close_all()
-				end
+			-- A completion the typing follows stays shown, its rest updated
+			-- until the server renders it again; anything else is stale.
+			local line_num = vim.fn.line(".")
+			local line = vim.api.nvim_get_current_line()
+			local typed_through = ui.has_completion()
+				and ui.typing_matches_completion(line_num, line)
+				and ui.update_ghost_text_for_typing(line_num, line, buffer.text_tick(args.buf))
+			if not typed_through and ui.shown() then
+				ui.close_all()
 			end
 
-			if args.event == "TextChangedI" and not is_mode_enabled("insert") then
-				return
-			end
-			if args.event == "TextChanged" and not is_mode_enabled("normal") then
-				return
-			end
-
-			daemon.send_event("text_changed")
+			server.send_event("text_changed")
 		end,
 	})
 
@@ -236,25 +205,23 @@ local function setup_autocommands()
 	---@return boolean suppressed true if the event was suppressed (skip sending)
 	local function handle_cursor_moved()
 		local cursor = vim.api.nvim_win_get_cursor(0)
-		local last = vim.b.cursortab_cursor
-		vim.b.cursortab_cursor = cursor
-		if vim.b.changedtick ~= vim.b.cursortab_tick then
+		local last = vim.w.cursortab_cursor
+		vim.w.cursortab_cursor = cursor
+		if buffer.has_unhandled_change(vim.api.nvim_get_current_buf()) then
 			return true
 		end
 		if last and last[1] == cursor[1] and last[2] == cursor[2] then
-			finish_completing()
 			return true
 		end
-		if ui.has_cursor_prediction() or ui.has_completion() then
-			ui.ensure_close_all()
+		if ui.shown() then
+			ui.close_all()
 		end
 		return false
 	end
 
-	-- Cursor movement events (normal mode)
 	vim.api.nvim_create_autocmd({ "CursorMoved" }, {
 		callback = function()
-			-- Only request completions in normal mode
+			-- CursorMoved also fires in visual and operator-pending modes
 			local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
 			if mode ~= "n" then
 				return
@@ -262,55 +229,49 @@ local function setup_autocommands()
 			if handle_cursor_moved() then
 				return
 			end
-			if not is_mode_enabled("normal") then
-				return
-			end
-			daemon.send_event("cursor_moved")
+			server.send_event("cursor_moved")
 		end,
 	})
 
-	-- Cursor movement events (insert mode - e.g., arrow keys)
 	vim.api.nvim_create_autocmd({ "CursorMovedI" }, {
 		callback = function()
 			if handle_cursor_moved() then
 				return
 			end
-			if not is_mode_enabled("insert") then
-				return
-			end
-			daemon.send_event("cursor_moved")
+			server.send_event("cursor_moved")
 		end,
 	})
 
-	-- Insert mode events
+	-- Neovim reports Normal mode until Insert mode starts.
+	local insert_modes = { i = "i", r = "R", v = "Rv" }
 	vim.api.nvim_create_autocmd({ "InsertEnter" }, {
 		callback = function()
-			daemon.send_event("insert_enter")
+			server.send_event("insert_enter", { mode = insert_modes[vim.v.insertmode] or "i" })
 		end,
 	})
 
 	vim.api.nvim_create_autocmd({ "InsertLeave" }, {
 		callback = function()
-			-- Skip if buffer should be ignored
 			if buffer.should_skip() then
 				return
 			end
 
-			if ui.has_cursor_prediction() or ui.has_completion() then
-				ui.ensure_close_all()
+			if ui.shown() then
+				ui.close_all()
 			end
-			daemon.send_event("insert_leave")
+			server.send_event("insert_leave")
 		end,
 	})
 
 	-- The current buffer now equals its file (written, or read by :edit or
-	-- autoread): reset the diff history baseline
+	-- autoread): reset the diff history baseline. The server only knows the
+	-- current buffer, so a hidden buffer written by :wall keeps its baseline.
 	vim.api.nvim_create_autocmd({ "BufWritePost", "BufReadPost" }, {
 		callback = function(args)
 			if args.buf ~= vim.api.nvim_get_current_buf() or buffer.should_skip() then
 				return
 			end
-			daemon.send_event("file_synced")
+			server.send_event("file_synced")
 		end,
 	})
 
@@ -322,61 +283,127 @@ local function setup_autocommands()
 				return
 			end
 
-			-- Skip all events while awaiting completion after cursor target jump
-			if awaiting_completion_after_jump then
-				return
+			if ui.shown() then
+				ui.close_all()
 			end
 
-			if ui.has_cursor_prediction() or ui.has_completion() then
-				ui.ensure_close_all()
-			end
-
-			daemon.send_reject()
+			server.send_reject()
 		end,
 	})
 end
 
--- Set up all autocommands and keymaps
+-- Set up all autocommands and keymaps. Buffers loaded before, as when the
+-- plugin loads lazily, start in their current state like an entered buffer.
 function events.setup()
 	buffer.setup()
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		buffer.attach(buf)
+	end
 	setup_autocommands()
 	setup_keymaps()
 end
 
--- Clear all completions (exposed for manual use)
 function events.clear_all_completions()
 	ui.close_all()
-	daemon.send_reject()
+	server.send_reject()
 end
 
--- RPC callback: cursortab edited the buffer or moved the cursor. The events
--- this causes match the recorded state and are skipped.
-function events.on_edit_applied()
-	vim.b.cursortab_tick = vim.b.changedtick
-	vim.b.cursortab_cursor = vim.api.nvim_win_get_cursor(0)
+-- The operations of an edit, by their op field. Rows of set_lines and
+-- set_text are 0-indexed, those of cursor and center 1-indexed; columns are
+-- 0-indexed bytes; set_lines replaces [start, end) and set_text the columns
+-- [start_col, end_col) of its row, as nvim_buf_set_lines and
+-- nvim_buf_set_text do.
+---@type table<string, fun(buf: integer, op: table)>
+local edit_ops = {
+	clear_namespace = function(buf, op)
+		vim.api.nvim_buf_clear_namespace(buf, op.ns, 0, -1)
+	end,
+	set_lines = function(buf, op)
+		vim.api.nvim_buf_set_lines(buf, op.start, op["end"], false, op.lines)
+	end,
+	set_text = function(buf, op)
+		vim.api.nvim_buf_set_text(buf, op.row, op.start_col, op.row, op.end_col, { op.text })
+	end,
+	-- Sets the ' mark at the cursor. Unlike normal! m', it keeps Insert mode,
+	-- so no ModeChanged event fires.
+	jump_mark = function()
+		vim.fn.setpos("''", vim.fn.getpos("."))
+	end,
+	cursor = function(_, op)
+		vim.api.nvim_win_set_cursor(0, { op.row, op.col })
+	end,
+	-- Scrolls the window to show the row in its middle, as zz does without
+	-- leaving Insert mode.
+	center = function(_, op)
+		local height = vim.api.nvim_win_get_height(0)
+		vim.fn.winrestview({ topline = math.max(1, op.row - math.floor((height - 1) / 2)) })
+	end,
+}
+
+---@class CursortabEditResult
+---@field applied boolean|nil
+---@field refused boolean|nil The buffer is not current, or its text changed since tick
+---@field error string|nil Why an operation failed; the operations before it stay applied
+
+-- RPC callback: apply the operations ops of one cursortab edit, computed
+-- against the text of buf at tick, unless that text changed since. The text
+-- and cursor events of the edit are skipped, and is_completing holds while
+-- the buffer and the cursor stay as it left them.
+---@param buf integer
+---@param tick integer
+---@param ops table[]
+---@return CursortabEditResult
+function events.apply_edit(buf, tick, ops)
+	if buf ~= vim.api.nvim_get_current_buf() or tick ~= buffer.text_tick(buf) then
+		return { refused = true }
+	end
+	local ok, err = buffer.edit_as_own(function()
+		for _, op in ipairs(ops) do
+			local apply = edit_ops[op.op] or error("unknown edit operation " .. tostring(op.op), 0)
+			apply(buf, op)
+		end
+	end)
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	vim.w.cursortab_cursor = cursor
+	if not ok then
+		return { error = tostring(err) }
+	end
+	edit_applied = { buf = buf, tick = vim.b.changedtick, row = cursor[1], col = cursor[2] }
+	return { applied = true }
 end
 
--- Clear the awaiting completion flag (called when completion is received)
-function events.clear_awaiting_completion()
-	awaiting_completion_after_jump = false
+-- RPC callback: the server will not apply the accept sent, if any: it
+-- handled it, or rejected what is shown.
+function events.on_accept_handled()
+	accept_pending = false
 end
 
----Accept current completion/prediction if available.
----@return boolean accepted
+---Accept the shown completion, or jump to the shown cursor target.
+---@return boolean taken false when nothing is shown
 function events.accept()
-	return on_accept() == ""
+	return send_accept("accept")
 end
 
----Partially accept current completion/prediction if available.
----@return boolean accepted
+---Accept the next word or line of the shown completion.
+---@return boolean taken false when no completion is shown
 function events.partial_accept()
-	return on_partial_accept() == ""
+	return send_accept("partial_accept")
 end
 
----Check if cursortab is mid-completion (for other plugins to suppress their menus).
+---Check if cursortab is mid-completion (for other plugins to suppress their
+---menus): an accept is pending, or the buffer and cursor are as cursortab's
+---last edit left them.
 ---@return boolean
 function events.is_completing()
-	return completing
+	if accept_pending then
+		return true
+	end
+	local applied = edit_applied
+	if not applied or applied.buf ~= vim.api.nvim_get_current_buf() or applied.tick ~= vim.b.changedtick then
+		return false
+	end
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	return applied.row == cursor[1] and applied.col == cursor[2]
 end
 
 return events

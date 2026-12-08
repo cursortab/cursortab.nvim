@@ -1,8 +1,8 @@
 package scenario
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,9 +10,7 @@ import (
 	"testing"
 
 	"cursortab/assert"
-	mercuryclient "cursortab/client/mercuryapi"
 	"cursortab/eval/cassette"
-	"cursortab/types"
 )
 
 // TestRecordThenReplayZeta runs a scenario against a local httptest server
@@ -74,9 +72,9 @@ func TestRecordThenReplayZeta(t *testing.T) {
 
 	// Record.
 	outcome := Run(sc, Config{
-		Mode:       ModeRecord,
-		Transport:  http.DefaultTransport,
-		BaseConfig: &types.ProviderConfig{APIKey: "fake"},
+		Mode:      ModeRecord,
+		Transport: http.DefaultTransport,
+		APIKey:    "fake",
 	})
 	assert.Equal(t, 1, len(outcome.Targets), "targets")
 	to := outcome.Targets[0]
@@ -160,33 +158,6 @@ func TestStrictModelMismatch(t *testing.T) {
 	}
 }
 
-// TestRegressionNoEditsSuppressed verifies the gating path — a scenario with
-// an unmodified buffer (no recent edits) triggers the no-edits suppression.
-func TestRegressionNoEditsSuppressed(t *testing.T) {
-	sc := &Scenario{
-		ID:       "unmodified-gated",
-		FilePath: "main.go",
-		Buffer: BufferState{
-			Lines:          []string{"package main", "", "func main() {}"},
-			Row:            3,
-			Col:            14,
-			ViewportTop:    1,
-			ViewportBottom: 20,
-		},
-		Targets: []Target{{Name: "mercuryapi", Type: "mercuryapi", Model: mercuryclient.Model}},
-		Cassettes: map[string]*cassette.Cassette{
-			// Empty cassette: if gating doesn't fire, the replayer will panic
-			// and the test fails.
-			"mercuryapi": cassette.New("mercuryapi", mercuryclient.Model),
-		},
-	}
-
-	outcome := Run(sc, Config{Mode: ModeReplay})
-	if len(outcome.Targets) == 0 {
-		t.Fatal("expected one target outcome")
-	}
-}
-
 func TestEvalAcceptDoesNotRetriggerRequests(t *testing.T) {
 	buildResponseBody := func(id string) string {
 		payload, err := json.Marshal(map[string]any{
@@ -202,20 +173,6 @@ func TestEvalAcceptDoesNotRetriggerRequests(t *testing.T) {
 		}
 		return string(payload)
 	}
-
-	cs := cassette.New("mercuryapi", mercuryclient.Model)
-	cs.Interactions = append(cs.Interactions,
-		cassette.Interaction{
-			Request:    cassette.RecordedRequest{Method: "POST", URL: "https://example/"},
-			Response:   cassette.RecordedResponse{Status: 200, BodyB64: cassette.EncodeBody([]byte(buildResponseBody("first"))), DurationMs: 11},
-			DurationMs: 11,
-		},
-		cassette.Interaction{
-			Request:    cassette.RecordedRequest{Method: "POST", URL: "https://example/"},
-			Response:   cassette.RecordedResponse{Status: 200, BodyB64: cassette.EncodeBody([]byte(buildResponseBody("second"))), DurationMs: 22},
-			DurationMs: 22,
-		},
-	)
 
 	sc := &Scenario{
 		ID:       "python-sync-to-async",
@@ -253,8 +210,13 @@ func TestEvalAcceptDoesNotRetriggerRequests(t *testing.T) {
 			{Action: ActionReject},
 			{Action: ActionRequestCompletion, Manual: true},
 		},
-		Cassettes: map[string]*cassette.Cassette{"mercuryapi": cs},
+		Cassettes: map[string]*cassette.Cassette{},
 	}
+	cs := recordCassette(t, sc, buildResponseBody("first"), buildResponseBody("second"))
+	assert.Len(t, 2, cs.Interactions, "recorded interactions")
+	cs.Interactions[0].DurationMs = 11
+	cs.Interactions[1].DurationMs = 22
+	sc.Cassettes["mercuryapi"] = cs
 
 	outcome := Run(sc, Config{Mode: ModeReplay})
 	assert.Equal(t, 1, len(outcome.Targets), "targets")
@@ -266,80 +228,154 @@ func TestEvalAcceptDoesNotRetriggerRequests(t *testing.T) {
 	assert.Equal(t, int64(22), to.Steps[3].ProviderLatencyMs, "second manual request should use second cassette interaction")
 }
 
-// TestRunnerParsesFixtureAndScores exercises the scenario parser and the
-// metric scoring path with a synthetic fixture built from scratch.
-func TestRunnerParsesFixtureAndScores(t *testing.T) {
-	fixture := []byte(`Simple return-value rewrite fixture.
-id: synthetic
-language: javascript
+// recordCassette records the requests of the scenario through a fake API
+// that answers them with the responses in order.
+func recordCassette(t *testing.T, sc *Scenario, responses ...string) *cassette.Cassette {
+	t.Helper()
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if len(responses) == 0 {
+			http.Error(w, "no response left", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responses[0])
+		responses = responses[1:]
+	})
+	to := Run(sc, Config{Mode: ModeRecord, Transport: handlerTransport{handler: api}}).Targets[0]
+	assert.NoError(t, to.Error, "record")
+	return to.Cassette
+}
+
+// zetaResponse is a zeta API response that answers with text.
+func zetaResponse(text string) string {
+	body, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"text": text, "finish_reason": "stop"}}})
+	return string(body)
+}
+
+func zetaScenario(t *testing.T, steps string) *Scenario {
+	t.Helper()
+	sc, err := ParseScenario([]byte(`Zeta target.
+file: main.js
 row: 2
 col: 16
-viewportTop: 1
-viewportBottom: 20
+targets: zeta
 -- buffer.txt --
 function greet(name) {
   return "hello";
 }
 -- steps --
-request-completion
--- expected --
-function greet(name) {
-  return "hello, " + name;
-}
-`)
-	sc, err := ParseScenario(fixture, nil)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	assert.Equal(t, "synthetic", sc.ID, "id")
-	assert.Equal(t, 2, sc.Buffer.Row, "row")
-	assert.Equal(t, 3, len(sc.Expected), "expected lines")
-	assert.Equal(t, 1, len(sc.Steps), "step count")
+`+steps), nil)
+	assert.NoError(t, err, "parse")
+	return sc
 }
 
-// TestParseCassetteSection verifies that a cassette embedded in a .txtar
-// fixture is loaded correctly.
-func TestParseCassetteSection(t *testing.T) {
-	// Build a minimal cassette.
-	cs := cassette.New("mercuryapi", mercuryclient.Model)
-	cs.Interactions = append(cs.Interactions, cassette.Interaction{
-		Request: cassette.RecordedRequest{
-			Method: "POST", URL: "https://example/",
-			BodyB64: cassette.EncodeBody([]byte(`{"hi":"there"}`)),
-		},
-		Response: cassette.RecordedResponse{
-			Status:     200,
-			BodyB64:    cassette.EncodeBody([]byte(`{"choices":[{"message":{"content":"x"}}]}`)),
-			DurationMs: 123,
-		},
-		DurationMs: 123,
-	})
-	var buf bytes.Buffer
-	assert.NoError(t, cs.Write(&buf), "write cassette")
-	body := buf.String()
-	if !strings.Contains(body, mercuryclient.Model) {
-		t.Fatalf("expected model version in cassette body: %q", body)
-	}
+func TestExpectCountsRequestsOfEvalTargets(t *testing.T) {
+	sc := zetaScenario(t, "expect requests=0\nrequest-completion manual\nexpect requests=1\n")
+	sc.Cassettes["zeta"] = recordCassette(t, sc, zetaResponse("function greet(name) {\n  return \"hello, \" + name;\n}\n<|editable_region_end|>"))
 
-	fixture := []byte(`Cassette smoke.
-id: cass-smoke
+	to := Run(sc, Config{Mode: ModeReplay}).Targets[0]
+
+	assert.NoError(t, to.Error, "run")
+	assert.Nil(t, to.Failures(), "failures")
+	assert.Equal(t, 1, to.RequestCount, "request count")
+}
+
+// replayMismatch replays sc and returns the request its cassette does not
+// answer.
+func replayMismatch(t *testing.T, sc *Scenario) *cassette.Mismatch {
+	t.Helper()
+	to := Run(sc, Config{Mode: ModeReplay}).Targets[0]
+	var m *cassette.Mismatch
+	if !errors.As(to.Error, &m) {
+		t.Fatalf("want a mismatch, got %v", to.Error)
+	}
+	assert.Equal(t, 1, to.RequestCount, "request count")
+	return m
+}
+
+func TestReplayOfARequestThatChangedSinceItsRecordingIsStale(t *testing.T) {
+	recorded := zetaScenario(t, "request-completion manual\n")
+	cs := recordCassette(t, recorded, zetaResponse("function greet(name) {\n  return \"hello, \" + name;\n}\n<|editable_region_end|>"))
+	sc := zetaScenario(t, "request-completion manual\n")
+	sc.Buffer.Lines[0] = "function greet(person) {"
+	sc.Cassettes["zeta"] = cs
+
+	m := replayMismatch(t, sc)
+
+	assert.True(t, m.Stale(), "stale")
+	assert.Equal(t, cassette.Key{Run: cassette.Run{Scenario: sc.ID, Row: 2, Col: 16}, Step: 1}, m.Key, "key")
+	assert.Contains(t, m.Diff, `prompt: recorded`, "difference names the field")
+	assert.Contains(t, m.Diff, `greet(name)`, "difference shows the recorded text")
+	assert.Contains(t, m.Diff, `greet(person)`, "difference shows the sent text")
+}
+
+func TestReplayAtACursorNeverRecordedIsMissing(t *testing.T) {
+	recorded := zetaScenario(t, "request-completion manual\n")
+	cs := recordCassette(t, recorded, zetaResponse("function greet(name) {\n  return \"hello, \" + name;\n}\n<|editable_region_end|>"))
+	sc := zetaScenario(t, "request-completion manual\n")
+	sc.Buffer.Row = 1
+	sc.Cassettes["zeta"] = cs
+
+	m := replayMismatch(t, sc)
+
+	assert.False(t, m.Stale(), "missing")
+	assert.Equal(t, cassette.Key{Run: cassette.Run{Scenario: sc.ID, Row: 1, Col: 16}, Step: 1}, m.Key, "key")
+}
+
+func TestRunKeyNamesTheScenarioAndTheStartCursorOfTheTarget(t *testing.T) {
+	sc := &Scenario{ID: "greet@4:2", Buffer: BufferState{Row: 4, Col: 2}, FIMRow: 3, FIMCol: 1}
+
+	assert.Equal(t, cassette.Run{Scenario: "greet", Row: 4, Col: 2}, sc.RunKey(Target{Type: "zeta"}), "edit target")
+	assert.Equal(t, cassette.Run{Scenario: "greet", Row: 3, Col: 1}, sc.RunKey(Target{Type: "fim"}), "fim target")
+}
+
+func TestBehaviorFailsOnUnusedResponds(t *testing.T) {
+	sc, err := ParseScenario([]byte(`Unused answer.
 row: 1
-col: 0
+provider: scripted
 -- buffer.txt --
-hello
+a
 -- steps --
-request-completion
--- cassette/mercuryapi.ndjson --
-` + body)
+respond 1-1
+  | "b"
+`), nil)
+	assert.NoError(t, err, "parse")
 
-	sc, err := ParseScenario(fixture, nil)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
+	to := Run(sc, Config{}).Targets[0]
+
+	assert.Error(t, to.Error, "run")
+	if to.Error != nil {
+		assert.Contains(t, to.Error.Error(), "line 7", "error names the respond line")
 	}
-	if sc.Cassettes["mercuryapi"] == nil {
-		t.Fatal("cassette not parsed")
-	}
-	if len(sc.Cassettes["mercuryapi"].Interactions) != 1 {
-		t.Errorf("want 1 interaction, got %d", len(sc.Cassettes["mercuryapi"].Interactions))
-	}
+}
+
+// A bare expect checks nothing yet: it fails with what was observed, written
+// as the expect line that matches it.
+func TestBareExpectFailsWithTheObservedState(t *testing.T) {
+	sc, err := ParseScenario([]byte(`Bare expect.
+row: 1
+provider: scripted
+-- buffer.txt --
+say "hi"
+-- steps --
+respond 1-1
+  | "say \"hi\" twice"
+request-completion manual
+expect
+`), nil)
+	assert.NoError(t, err, "parse")
+
+	failures := Run(sc, Config{}).Targets[0].Failures()
+
+	assert.Len(t, 1, failures, "failures")
+	want := strings.Join([]string{
+		"line 10: bare expect, observed:",
+		"expect shown target=none state=HasCompletion requests=1 cursor=1:0",
+		"  buffer:",
+		`    | "say \"hi\""`,
+		"  display:",
+		"    | modification 1 append_chars",
+	}, "\n")
+	assert.Equal(t, want, failures[0], "observation")
 }

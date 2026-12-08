@@ -7,28 +7,7 @@ on:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: server/go.mod
-
-      - name: Build daemon
-        run: cd server && go build
-
-      - name: Run tests
-        run: cd server && go test ./...
-
-      - name: Check for dead code
-        run: |
-          go install golang.org/x/tools/cmd/deadcode@v0.49.0
-          cd server && deadcode .
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Create Release

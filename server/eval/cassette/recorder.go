@@ -2,14 +2,12 @@ package cassette
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
 	"time"
 )
-
-// Redacted headers are replaced with this placeholder on record.
-const redactedMarker = "<REDACTED>"
 
 // DefaultAllowedHeaders is an allowlist of headers safe to persist in a
 // committed cassette. Everything else is either redacted (if present in
@@ -37,19 +35,26 @@ var DefaultSensitiveHeaders = map[string]bool{
 	"X-Api-Key":       true,
 }
 
-// Recorder is an http.RoundTripper that captures all interactions passing
-// through the wrapped transport. Call Cassette() to retrieve the recording.
+// Recorder is an http.RoundTripper that captures the requests of one run
+// passing through the wrapped transport, keyed by the run and their order.
+// Call Cassette() to retrieve the recording, after Err() reports that every
+// request succeeded: providers turn a failed request into no completion,
+// which a recording would keep as the answer.
 type Recorder struct {
 	Inner            http.RoundTripper
 	AllowedHeaders   map[string]bool
 	SensitiveHeaders map[string]bool
 	RecordHeaders    bool // when false, request/response headers are not stored at all
+	run              Run
 	mu               sync.Mutex
+	steps            int
 	interactions     []Interaction
+	err              error
 }
 
-// NewRecorder wraps inner (use http.DefaultTransport if nil).
-func NewRecorder(inner http.RoundTripper) *Recorder {
+// NewRecorder records the requests of run through inner (use
+// http.DefaultTransport if nil).
+func NewRecorder(inner http.RoundTripper, run Run) *Recorder {
 	if inner == nil {
 		inner = http.DefaultTransport
 	}
@@ -57,11 +62,16 @@ func NewRecorder(inner http.RoundTripper) *Recorder {
 		Inner:            inner,
 		AllowedHeaders:   DefaultAllowedHeaders,
 		SensitiveHeaders: DefaultSensitiveHeaders,
+		run:              run,
 	}
 }
 
 // RoundTrip implements http.RoundTripper.
 func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.steps++
+	key := Key{Run: r.run, Step: r.steps}
+	r.mu.Unlock()
 	start := time.Now()
 
 	var reqBody []byte
@@ -93,6 +103,7 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	rec := Interaction{
 		Request: RecordedRequest{
+			Key:     key,
 			Method:  req.Method,
 			URL:     redactedMarker,
 			Headers: r.snapshotHeaders(req.Header),
@@ -109,9 +120,20 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	r.mu.Lock()
 	r.interactions = append(r.interactions, rec)
+	if r.err == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
+		r.err = fmt.Errorf("cassette: %s answered HTTP %d: %s", key, resp.StatusCode, excerpt(string(respBody), 0))
+	}
 	r.mu.Unlock()
 
 	return resp, nil
+}
+
+// Err returns the first request answered with a status other than 2xx, nil
+// when there is none.
+func (r *Recorder) Err() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
 }
 
 // Cassette returns a snapshot of everything recorded so far, tagged with the
@@ -122,13 +144,6 @@ func (r *Recorder) Cassette(provider, modelVersion string) *Cassette {
 	c := New(provider, modelVersion)
 	c.Interactions = append(c.Interactions, r.interactions...)
 	return c
-}
-
-// Reset drops all recorded interactions.
-func (r *Recorder) Reset() {
-	r.mu.Lock()
-	r.interactions = nil
-	r.mu.Unlock()
 }
 
 // snapshotHeaders applies a whitelist-first policy: only headers in

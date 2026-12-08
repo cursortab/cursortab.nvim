@@ -1,0 +1,65 @@
+<|file_sep|>main.go
+package main
+
+import "fmt"
+
+func add(a, b int) int {
+	return a + b
+}
+
+func sub(a, )
+
+func main() {
+	fmt.Println(add(1, 2))
+}
+<|file_sep|>context/retrieval
+<|file_sep|>math.go
+package main
+
+func mul(a, b int) int { return a * b }
+<|file_sep|>context/treesitter
+Enclosing scope: func sub(a, )
+Sibling: func add(a, b int) int
+Import: "fmt"
+<|file_sep|>context/diagnostics
+Line 9: [gopls] expected type
+file not formatted
+<|file_sep|>main.go.diff
+original:
+func sub()
+updated:
+func sub(a, )
+<|file_sep|>context/staged_diff
+diff --git a/math.go b/math.go
++func mul(a, b int) int { return a * b }
+<|file_sep|>original/main.go:3:13
+import "fmt"
+
+func add(a, b int) int {
+	return a + b
+}
+
+func sub(a, )
+
+func main() {
+	fmt.Println(add(1, 2))
+}
+<|file_sep|>current/main.go:3:13
+import "fmt"
+
+func add(a, b int) int {
+	return a + b
+}
+
+func sub(a, <|cursor|>)
+
+func main() {
+	fmt.Println(add(1, 2))
+}
+<|file_sep|>updated/main.go:3:13
+import "fmt"
+
+func add(a, b int) int {
+	return a + b
+}
+

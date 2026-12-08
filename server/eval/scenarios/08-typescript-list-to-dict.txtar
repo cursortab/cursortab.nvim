@@ -3,7 +3,7 @@ id: typescript-list-to-dict
 language: typescript
 file: userStore.ts
 row: 13
-col: 28
+col: 0
 viewportTop: 1
 viewportBottom: 40
 fim-row: 11

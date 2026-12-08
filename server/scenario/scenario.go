@@ -2,13 +2,14 @@ package scenario
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
-	"cursortab/e2e"
 	"cursortab/eval/cassette"
 
 	"golang.org/x/tools/txtar"
@@ -30,40 +31,8 @@ import (
 //     that sweep cannot give. Only sweep scenarios run in Neovim, because the
 //     Neovim runner can only serve model output.
 //
-// Cassettes are stored as sidecar files next to the .txtar:
-//
-//	eval/scenarios/
-//	  12-go-positional-to-options.txtar
-//	  12-go-positional-to-options/
-//	    mercuryapi.ndjson
-//	    copilot.ndjson
-//
-// Fixture layout:
-//
-//	<free-text description line>
-//	id: my-scenario
-//	language: go
-//	file: store.go
-//	row: 2
-//	col: 16
-//	viewportTop: 1
-//	viewportBottom: 20
-//	targets: sweep-next-edit-1.5B, sweep-next-edit-7B, mercuryapi, zeta
-//	provider: scripted      (behavior scenarios without targets)
-//
-//	-- buffer.txt --
-//	...starting buffer contents...
-//	-- history --           (optional: recent diff history)
-//	<|file|> main.go
-//	<|old|>
-//	old line
-//	<|new|>
-//	new line
-//	-- steps --
-//	request-completion manual
-//	expect shown
-//	-- expected --
-//	...the ideal final buffer state used for quality scoring...
+// Cassettes are sidecar files next to the .txtar, one <target>.ndjson per
+// target. The fixture format is documented in CONTRIBUTING.md (Scenarios).
 type Scenario struct {
 	Path            string
 	ID              string
@@ -77,9 +46,9 @@ type Scenario struct {
 	FIMCol          int
 	History         []DiffEntryState
 	Steps           []Step
-	Expected        []string // ideal final buffer lines (for quality scoring)
-	Cassettes       map[string]*cassette.Cassette
-	CursorPositions [][2]int // extra (row,col) pairs; LoadScenario expands these into separate scenarios
+	Expected        []string                      // ideal final buffer lines (for quality scoring)
+	Cassettes       map[string]*cassette.Cassette // By target name
+	CursorPositions [][2]int                      // extra (row,col) pairs; LoadScenario expands these into separate scenarios
 }
 
 // Delivery of the respond steps of a behavior scenario.
@@ -129,7 +98,7 @@ func (s *Scenario) CassetteDir() string {
 	return strings.TrimSuffix(s.Path, ".txtar")
 }
 
-// BufferState seeds the EvalBuffer at the start of a scenario.
+// BufferState is the buffer and cursor at the start of a scenario.
 type BufferState struct {
 	Lines          []string
 	Row            int
@@ -150,8 +119,9 @@ type DiffEntryState struct {
 
 // LoadScenario parses a .txtar file into one or more Scenarios. When the
 // header contains `cursor-positions:`, the file is expanded into one scenario
-// per position (each sharing the same buffer, steps, and cassettes). The
-// base row/col from the header is always included as the first position.
+// per position, with the id `<id>@<row>:<col>`. The base row/col from the
+// header is always included as the first position.
+// Errors name the file and, for mistakes in it, the line.
 func LoadScenario(path string, targets map[string]Target) ([]*Scenario, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -159,14 +129,18 @@ func LoadScenario(path string, targets map[string]Target) ([]*Scenario, error) {
 	}
 	sc, err := ParseScenario(data, targets)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+		var le *lineError
+		if errors.As(err, &le) {
+			return nil, fmt.Errorf("%s:%d: %w", path, le.line, le.err)
+		}
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	sc.Path = path
 	if sc.ID == "" {
 		sc.ID = strings.TrimSuffix(filepath.Base(path), ".txtar")
 	}
 	if err := sc.loadSidecarCassettes(); err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 
 	if len(sc.CursorPositions) == 0 {
@@ -178,7 +152,7 @@ func LoadScenario(path string, targets map[string]Target) ([]*Scenario, error) {
 	out := make([]*Scenario, 0, len(positions))
 	for _, pos := range positions {
 		clone := *sc
-		clone.ID = fmt.Sprintf("%s@L%d", sc.ID, pos[0])
+		clone.ID = fmt.Sprintf("%s@%d:%d", sc.ID, pos[0], pos[1])
 		clone.Buffer.Row = pos[0]
 		clone.Buffer.Col = pos[1]
 		out = append(out, &clone)
@@ -193,7 +167,7 @@ func (sc *Scenario) loadSidecarCassettes() error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // no cassettes directory — fine
+			return nil // no cassettes directory: fine
 		}
 		return fmt.Errorf("read cassette dir: %w", err)
 	}
@@ -201,23 +175,24 @@ func (sc *Scenario) loadSidecarCassettes() error {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".ndjson") {
 			continue
 		}
-		targetName := strings.TrimSuffix(e.Name(), ".ndjson")
+		name := strings.TrimSuffix(e.Name(), ".ndjson")
 		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			return fmt.Errorf("cassette %s: %w", targetName, err)
+			return fmt.Errorf("cassette %s: %w", name, err)
 		}
 		cs, err := cassette.Parse(bytes.NewReader(data))
 		if err != nil {
-			return fmt.Errorf("cassette %s: %w", targetName, err)
+			return fmt.Errorf("cassette %s: %w", name, err)
 		}
-		sc.Cassettes[targetName] = cs
+		sc.Cassettes[name] = cs
 	}
 	return nil
 }
 
 // ParseScenario parses a raw .txtar blob. Target names referenced in the
 // `targets:` header are resolved against the provided target map. If targets
-// is nil, bare names default their type to the name itself.
+// is nil, bare names default their type to the name itself. Mistakes are
+// errors that name their line.
 func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 	ar := txtar.Parse(data)
 	sc := &Scenario{
@@ -225,48 +200,13 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		Buffer: BufferState{
 			ViewportTop:    1,
 			ViewportBottom: 1000,
+			Modified:       true,
 		},
 	}
 
-	hdr := e2e.ParseHeader(ar.Comment)
-
-	sc.Description = hdr[""]
-	if v, ok := hdr["description"]; ok {
-		sc.Description = v
-	}
-	sc.ID = hdr["id"]
-	sc.Provider = hdr["provider"]
-	sc.Language = hdr["language"]
-	sc.FilePath = hdr["file"]
-	sc.Buffer.Row, _ = strconv.Atoi(hdr["row"])
-	sc.Buffer.Col, _ = strconv.Atoi(hdr["col"])
-	sc.FIMRow, _ = strconv.Atoi(hdr["fim-row"])
-	sc.FIMCol, _ = strconv.Atoi(hdr["fim-col"])
-	if v, ok := hdr["viewportTop"]; ok {
-		n, _ := strconv.Atoi(v)
-		sc.Buffer.ViewportTop = n
-	}
-	if v, ok := hdr["viewportBottom"]; ok {
-		n, _ := strconv.Atoi(v)
-		sc.Buffer.ViewportBottom = n
-	}
-	sc.Buffer.Modified = hdr["modified"] != "false"
-	if v, ok := hdr["cursor-positions"]; ok {
-		positions, err := parseCursorPositions(v)
-		if err != nil {
-			return nil, fmt.Errorf("cursor-positions: %w", err)
-		}
-		sc.CursorPositions = positions
-	}
-
-	var targetNames []string
-	if v, ok := hdr["targets"]; ok {
-		for _, p := range strings.Split(v, ",") {
-			p = strings.TrimSpace(p)
-			if p != "" {
-				targetNames = append(targetNames, p)
-			}
-		}
+	targetNames, headerLines, err := sc.parseHeader(string(ar.Comment))
+	if err != nil {
+		return nil, err
 	}
 
 	// Resolve targets. When the scenario lists explicit targets, use those.
@@ -285,8 +225,16 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		}
 	}
 
+	// The marker line of the next section.
+	line := bytes.Count(ar.Comment, []byte("\n")) + 1
+	seen := map[string]bool{}
 	for _, f := range ar.Files {
-		name := f.Name
+		name, marker := f.Name, line
+		line += 1 + bytes.Count(f.Data, []byte("\n"))
+		if seen[name] {
+			return nil, errorAt(marker, "duplicate section %q", name)
+		}
+		seen[name] = true
 		content := strings.TrimSuffix(string(f.Data), "\n")
 
 		switch {
@@ -297,7 +245,7 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 			} else {
 				sc.Buffer.Lines = strings.Split(content, "\n")
 			}
-		case name == "expected" || name == "expected.txt":
+		case name == "expected":
 			if content == "" {
 				sc.Expected = nil
 			} else {
@@ -306,52 +254,182 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		case name == "history":
 			hist, err := parseHistory(content)
 			if err != nil {
-				return nil, fmt.Errorf("history: %w", err)
+				return nil, errorAt(marker, "history: %v", err)
 			}
 			sc.History = hist
 		case name == "steps":
-			steps, err := ParseSteps(content)
+			steps, err := ParseSteps(content, marker+1)
 			if err != nil {
-				return nil, fmt.Errorf("steps: %w", err)
+				return nil, err
 			}
 			sc.Steps = steps
-		case strings.HasPrefix(name, "cassette/"):
-			// Inline cassette, for small fixtures.
-			targetName := strings.TrimSuffix(strings.TrimPrefix(name, "cassette/"), ".ndjson")
-			cs, err := cassette.Parse(bytes.NewReader(f.Data))
-			if err != nil {
-				return nil, fmt.Errorf("cassette %s: %w", targetName, err)
-			}
-			sc.Cassettes[targetName] = cs
+		default:
+			return nil, errorAt(marker, "unknown section %q (want buffer.txt, history, steps or expected)", name)
 		}
 	}
 
-	if sc.Buffer.Row == 0 {
-		sc.Buffer.Row = 1
-	}
-	if sc.Buffer.ViewportBottom <= 0 {
-		sc.Buffer.ViewportBottom = len(sc.Buffer.Lines) + 20
+	if err := sc.checkCursors(headerLines); err != nil {
+		return nil, err
 	}
 	if sc.FilePath == "" {
 		sc.FilePath = "eval." + extForLanguage(sc.Language)
 	}
 	if len(sc.Targets) == 0 {
-		for name := range sc.Cassettes {
-			sc.Targets = append(sc.Targets, Target{Name: name, Type: name})
-		}
-	}
-	if len(sc.Targets) == 0 {
-		switch sc.Provider {
-		case "":
+		if sc.Provider == "" {
 			sc.Provider = ProviderSweep
-		case ProviderScripted, ProviderSweep:
-		default:
-			return nil, fmt.Errorf("provider: want %s or %s, got %q", ProviderScripted, ProviderSweep, sc.Provider)
 		}
-	} else if sc.Provider != "" {
-		return nil, fmt.Errorf("provider: only for scenarios without targets")
+		return sc, nil
+	}
+	if sc.Provider != "" {
+		return nil, errorAt(headerLines["provider"], "provider: only for scenarios without targets")
+	}
+	for _, step := range sc.Steps {
+		if step.Action == ActionRespond {
+			return nil, errorAt(step.Line, "respond: only in scenarios without targets")
+		}
 	}
 	return sc, nil
+}
+
+// parseHeader reads the header lines: the first one is the description
+// unless it looks like a key (lowercase letters and dashes before a colon),
+// then one `key: value` per line. It returns the target names and the line
+// of each header key.
+func (sc *Scenario) parseHeader(comment string) (targetNames []string, lines map[string]int, err error) {
+	lines = map[string]int{}
+	for i, raw := range strings.Split(comment, "\n") {
+		line := i + 1
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			continue
+		}
+		key, value, found := strings.Cut(text, ":")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if i == 0 && (!found || !headerKey.MatchString(key)) {
+			sc.Description = text
+			continue
+		}
+		if !found {
+			return nil, nil, errorAt(line, "want <key>: <value>, got %q", text)
+		}
+		if !headerKeys[key] {
+			return nil, nil, errorAt(line, "unknown header %q", key)
+		}
+		if lines[key] != 0 {
+			return nil, nil, errorAt(line, "duplicate header %q", key)
+		}
+		lines[key] = line
+
+		number := func(min int) (int, error) {
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return 0, errorAt(line, "%s: want a number, got %q", key, value)
+			}
+			if n < min {
+				return 0, errorAt(line, "%s: want at least %d, got %d", key, min, n)
+			}
+			return n, nil
+		}
+		switch key {
+		case "id":
+			sc.ID = value
+		case "language":
+			sc.Language = value
+		case "file":
+			sc.FilePath = value
+		case "provider":
+			if value != ProviderScripted && value != ProviderSweep {
+				return nil, nil, errorAt(line, "provider: want %s or %s, got %q", ProviderScripted, ProviderSweep, value)
+			}
+			sc.Provider = value
+		case "row":
+			sc.Buffer.Row, err = number(1)
+		case "col":
+			sc.Buffer.Col, err = number(0)
+		case "fim-row":
+			sc.FIMRow, err = number(1)
+		case "fim-col":
+			sc.FIMCol, err = number(0)
+		case "viewportTop":
+			sc.Buffer.ViewportTop, err = number(1)
+		case "viewportBottom":
+			sc.Buffer.ViewportBottom, err = number(1)
+		case "modified":
+			switch value {
+			case "true", "false":
+				sc.Buffer.Modified = value == "true"
+			default:
+				return nil, nil, errorAt(line, "modified: want true or false, got %q", value)
+			}
+		case "cursor-positions":
+			sc.CursorPositions, err = parseCursorPositions(value)
+			if err != nil {
+				return nil, nil, errorAt(line, "cursor-positions: %v", err)
+			}
+		case "targets":
+			for _, name := range strings.Split(value, ",") {
+				if name = strings.TrimSpace(name); name != "" {
+					targetNames = append(targetNames, name)
+				}
+			}
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if sc.Buffer.Row == 0 {
+		sc.Buffer.Row = 1
+	}
+	return targetNames, lines, nil
+}
+
+// checkCursors rejects a cursor of the header that Neovim cannot hold:
+// past the last line, or past the end of its line. headerLines locates the
+// header keys for the error.
+func (sc *Scenario) checkCursors(headerLines map[string]int) error {
+	check := func(key string, row, col int) error {
+		lines := max(len(sc.Buffer.Lines), 1)
+		if row > lines {
+			return errorAt(headerLines[key], "cursor %d:%d: the buffer ends at line %d", row, col, lines)
+		}
+		var length int
+		if row <= len(sc.Buffer.Lines) {
+			length = len(sc.Buffer.Lines[row-1])
+		}
+		if col > length {
+			return errorAt(headerLines[key], "cursor %d:%d: line %d ends at col %d", row, col, row, length)
+		}
+		return nil
+	}
+	cursorKey := "row"
+	if headerLines["col"] != 0 {
+		cursorKey = "col"
+	}
+	if err := check(cursorKey, sc.Buffer.Row, sc.Buffer.Col); err != nil {
+		return err
+	}
+	if sc.FIMRow > 0 {
+		if err := check("fim-row", sc.FIMRow, sc.FIMCol); err != nil {
+			return err
+		}
+	}
+	for _, pos := range sc.CursorPositions {
+		if err := check("cursor-positions", pos[0], pos[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// headerKey matches the form of a header key.
+var headerKey = regexp.MustCompile(`^[a-z][a-zA-Z-]*$`)
+
+// headerKeys are the keys of the scenario header.
+var headerKeys = map[string]bool{
+	"id": true, "language": true, "file": true, "provider": true,
+	"row": true, "col": true, "fim-row": true, "fim-col": true,
+	"viewportTop": true, "viewportBottom": true, "modified": true,
+	"cursor-positions": true, "targets": true,
 }
 
 // extForLanguage maps a language id to a plausible file extension.
@@ -380,17 +458,9 @@ func parseCursorPositions(s string) ([][2]int, error) {
 		if p == "" {
 			continue
 		}
-		parts := strings.SplitN(p, ":", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid position %q (want row:col)", p)
-		}
-		row, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid row in %q: %w", p, err)
-		}
-		col, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid col in %q: %w", p, err)
+		row, col, ok := parsePosition(p)
+		if !ok {
+			return nil, fmt.Errorf("want <row>:<col>, got %q", p)
 		}
 		out = append(out, [2]int{row, col})
 	}
@@ -408,6 +478,9 @@ func parseHistory(s string) ([]DiffEntryState, error) {
 	i := 0
 	for i < len(lines) {
 		if !strings.HasPrefix(lines[i], "<|file|>") {
+			if strings.TrimSpace(lines[i]) != "" {
+				return nil, fmt.Errorf("want <|file|> before %q", lines[i])
+			}
 			i++
 			continue
 		}

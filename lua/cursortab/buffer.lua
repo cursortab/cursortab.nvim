@@ -22,10 +22,9 @@ local buffer = {}
 ---@param pattern string Gitignore-style glob pattern
 ---@return boolean
 local function match_ignore_pattern(path, pattern)
-	-- Determine what to match against
 	local match_target
 	if pattern:find("/", 1, true) then
-		-- Pattern contains "/" — match against relative path from cwd
+		-- Pattern contains "/": match against relative path from cwd
 		local cwd = vim.fn.getcwd() .. "/"
 		if path:sub(1, #cwd) == cwd then
 			match_target = path:sub(#cwd + 1)
@@ -33,7 +32,7 @@ local function match_ignore_pattern(path, pattern)
 			match_target = path
 		end
 	else
-		-- No "/" in pattern — match against filename only
+		-- No "/" in pattern: match against filename only
 		match_target = vim.fn.fnamemodify(path, ":t")
 	end
 
@@ -114,30 +113,23 @@ local buffer_state = {
 	current_win = nil,
 }
 
--- Function to update buffer state (called when buffer/window changes)
 local function update_buffer_state()
 	---@type integer
 	local current_buf = vim.api.nvim_get_current_buf()
 	---@type integer
 	local current_win = vim.api.nvim_get_current_win()
 
-	-- Recompute when any input to should_skip changes. A buffer/window can stay the
-	-- same while filetype, buffer-local options, or the buffer name settle later.
-	if vim.api.nvim_get_current_buf() ~= current_buf or vim.api.nvim_get_current_win() ~= current_win then
-		return
-	end
-
-	-- Check if in floating window
 	---@type table
 	local win_config = vim.api.nvim_win_get_config(current_win)
 	local is_floating_window = win_config.relative ~= ""
 
-	-- Check buffer properties
 	local is_modifiable = vim.api.nvim_get_option_value("modifiable", { buf = current_buf })
 	local is_readonly = vim.api.nvim_get_option_value("readonly", { buf = current_buf })
 	local filetype = vim.api.nvim_get_option_value("filetype", { buf = current_buf })
 	local buffer_path = vim.api.nvim_buf_get_name(current_buf)
 
+	-- Recompute when any input to should_skip changes. A buffer/window can stay the
+	-- same while filetype, buffer-local options, or the buffer name settle later.
 	if
 		buffer_state.current_buf == current_buf
 		and buffer_state.current_win == current_win
@@ -150,7 +142,6 @@ local function update_buffer_state()
 		return
 	end
 
-	-- Update cached state
 	buffer_state.current_buf = current_buf
 	buffer_state.current_win = current_win
 	buffer_state.is_floating_window = is_floating_window
@@ -179,37 +170,132 @@ local function update_buffer_state()
 		or should_skip_path
 end
 
--- Public API
-
--- Update cached buffer state
 function buffer.update_state()
 	update_buffer_state()
 end
 
--- Check if current buffer should be skipped
 ---@return boolean
 function buffer.should_skip()
 	update_buffer_state()
 	return buffer_state.should_skip
 end
 
--- Cursor and size of the current buffer, sent with each event: row (1-indexed),
--- byte column, byte offset of the cursor and byte size, counting one byte per
--- line break. Reads Neovim's line index, so the cost does not grow with the
--- buffer.
----@return integer[]
-function buffer.position()
+-- Text changes are observed with nvim_buf_attach: Neovim also bumps
+-- b:changedtick without a text change, as when a write resets 'modified'.
+
+---@type table<integer, boolean> Buffers attached to
+local attached = {}
+---@type table<integer, integer> b:changedtick of the last text change of each buffer
+local text_ticks = {}
+---@type table<integer, boolean> Buffers with a user text change the text event handler has not taken
+local unhandled = {}
+-- Cursortab edits a buffer: inside buffer.edit_as_own.
+local own_edit = false
+
+---@param buf integer
+---@param tick integer
+local function on_text_change(buf, tick)
+	text_ticks[buf] = tick
+	if not own_edit then
+		unhandled[buf] = true
+	end
+end
+
+-- Track the text changes of buf, a loaded buffer, from now on.
+---@param buf integer
+function buffer.attach(buf)
+	if attached[buf] or not vim.api.nvim_buf_is_loaded(buf) then
+		return
+	end
+	text_ticks[buf] = vim.api.nvim_buf_get_changedtick(buf)
+	attached[buf] = vim.api.nvim_buf_attach(buf, false, {
+		on_lines = function(_, b, tick)
+			on_text_change(b, tick)
+		end,
+		on_reload = function(_, b)
+			on_text_change(b, vim.api.nvim_buf_get_changedtick(b))
+		end,
+		on_detach = function(_, b)
+			attached[b], text_ticks[b], unhandled[b] = nil, nil, nil
+		end,
+	}) or nil
+end
+
+-- The b:changedtick of the last text change of buf, the current buffer when
+-- 0 or nil: equal ticks of a buffer mean equal text.
+---@param buf integer|nil
+---@return integer
+function buffer.text_tick(buf)
+	if buf == nil or buf == 0 then
+		buf = vim.api.nvim_get_current_buf()
+	end
+	buffer.attach(buf)
+	return text_ticks[buf] or vim.api.nvim_buf_get_changedtick(buf)
+end
+
+-- Whether buf changed by the user since the text event handler last took
+-- its changes.
+---@param buf integer
+---@return boolean
+function buffer.has_unhandled_change(buf)
+	return unhandled[buf] == true
+end
+
+-- Take the user text change of buf, if any: the edits of cursortab are not
+-- the user's.
+---@param buf integer
+---@return boolean changed
+function buffer.take_change(buf)
+	local changed = unhandled[buf] == true
+	unhandled[buf] = nil
+	return changed
+end
+
+-- Run fn, marking its text changes as cursortab's own: the changes made
+-- after it returns or fails are the user's.
+---@param fn fun()
+---@return boolean ok
+---@return any err The error of fn when it failed
+function buffer.edit_as_own(fn)
+	own_edit = true
+	local ok, err = pcall(fn)
+	own_edit = false
+	return ok, err
+end
+
+-- State of the editor sent with each event: the cursor (row 1-indexed, byte
+-- column), the byte offset of the cursor and byte size of the current buffer,
+-- counting one byte per line break, its text tick, the mode, and the display
+-- id an accept names. Reads Neovim's line index, so the cost does not grow
+-- with the buffer.
+---@param opts {mode: string|nil, shown: integer|nil}|nil Overrides the mode, and names the display of an accept
+---@return table
+function buffer.editor_state(opts)
+	opts = opts or {}
+	local buf = vim.api.nvim_get_current_buf()
 	local cursor = vim.api.nvim_win_get_cursor(0)
+	local state = {
+		row = cursor[1],
+		col = cursor[2],
+		offset = 0,
+		size = 0,
+		buf = buf,
+		tick = buffer.text_tick(buf),
+		mode = opts.mode or vim.api.nvim_get_mode().mode,
+		shown = opts.shown,
+	}
 	local last = vim.fn.line("$")
 	local size = vim.fn.line2byte(last + 1)
 	if size < 0 then -- An empty buffer: one empty line
-		return { cursor[1], cursor[2], 0, 1 }
+		state.size = 1
+		return state
 	end
 	-- line2byte counts a "dos" line break as two bytes.
 	local extra = vim.bo.fileformat == "dos" and 1 or 0
 	local line = vim.api.nvim_get_current_line()
-	local offset = vim.fn.line2byte(cursor[1]) - 1 - (cursor[1] - 1) * extra + math.min(cursor[2], #line)
-	return { cursor[1], cursor[2], offset, size - 1 - last * extra }
+	state.offset = vim.fn.line2byte(cursor[1]) - 1 - (cursor[1] - 1) * extra + math.min(cursor[2], #line)
+	state.size = size - 1 - last * extra
+	return state
 end
 
 -- Set up autocmds for cache invalidation

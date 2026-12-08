@@ -1,6 +1,8 @@
 package scenario
 
 import (
+	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -8,99 +10,71 @@ import (
 	"cursortab/eval/cassette"
 )
 
-// latencyTracker is an interface for objects that can report cumulative
-// latency from cassette replay.
-type latencyTracker interface {
-	TotalDurationMs() int64
+// CopilotRequestBody is the request body of a Copilot cassette interaction:
+// the document and cursor that the Copilot LSP request carries. The LSP
+// exchange has no HTTP body, so the recorder and the replay both describe
+// the request with it.
+func CopilotRequestBody(lines []string, row, col int) []byte {
+	body, _ := json.Marshal(map[string]any{
+		"text": strings.Join(lines, "\n"),
+		"row":  row,
+		"col":  col,
+	})
+	return body
 }
 
-// cassetteCopilotLSP replays a sequence of Copilot LSP exchanges against a
-// cassette. Each exchange: the provider calls SendCopilotNESRequest, we look
-// up the next interaction's recorded response, and fire the registered
-// handler with the recorded edits JSON after a short synthetic delay that
-// matches the recorded duration.
+// cassetteCopilotLSP replays Copilot LSP exchanges from a cassette. The
+// provider calls SendCopilotNESRequest, and the registered handler gets the
+// recorded edits JSON of the next step of the run, when it was recorded for
+// the same buffer and cursor, see CopilotRequestBody.
 //
 // This implements copilot.LSPBuffer so the same copilot.Provider that runs
-// in production Neovim can run against recordings in the eval harness.
+// in production Neovim can run against recordings. A request without a
+// recording gets an error answer, and Err reports it after the run.
 type cassetteCopilotLSP struct {
+	*cassette.Replayer
+	buf      *fakeBuffer
 	mu       sync.Mutex
-	cassette *cassette.Cassette
-	idx      int
 	handler  func(reqID int64, editsJSON string, errMsg string)
 	clientID atomic.Int64
-	totalMs  int64
 }
 
-func newCassetteCopilotLSP(cs *cassette.Cassette) *cassetteCopilotLSP {
-	c := &cassetteCopilotLSP{cassette: cs}
+func newCassetteCopilotLSP(replayer *cassette.Replayer, buf *fakeBuffer) *cassetteCopilotLSP {
+	c := &cassetteCopilotLSP{Replayer: replayer, buf: buf}
 	c.clientID.Store(1)
 	return c
 }
 
-// GetCopilotClient implements copilot.LSPBuffer. The harness always reports
-// a single stable client — there's no real LSP attached, and the provider
-// uses the id only to detect reconnection.
+// GetCopilotClient implements copilot.LSPBuffer. It always reports a single
+// stable client: there's no real LSP attached, and the provider uses the id
+// only to detect reconnection.
 func (c *cassetteCopilotLSP) GetCopilotClient() (*buffer.CopilotClientInfo, error) {
 	return &buffer.CopilotClientInfo{ID: int(c.clientID.Load())}, nil
 }
 
-// SendCopilotDidFocus implements copilot.LSPBuffer — no-op.
-func (c *cassetteCopilotLSP) SendCopilotDidFocus(uri string) error { return nil }
+// SendCopilotDidFocus implements copilot.LSPBuffer: no-op.
+func (c *cassetteCopilotLSP) SendCopilotDidFocus() error { return nil }
 
 // SendCopilotNESRequest implements copilot.LSPBuffer. Instead of dispatching
-// over Neovim RPC, it looks up the next recorded interaction and fires the
-// registered handler with the recorded edits synchronously in a goroutine.
-func (c *cassetteCopilotLSP) SendCopilotNESRequest(reqID int64, uri string) error {
+// over Neovim RPC, it answers with the recorded interaction from a
+// goroutine, as the LSP answers asynchronously.
+func (c *cassetteCopilotLSP) SendCopilotNESRequest(reqID int64) error {
 	c.mu.Lock()
 	handler := c.handler
-	if c.cassette == nil || c.idx >= len(c.cassette.Interactions) {
-		c.mu.Unlock()
-		// Cassette exhausted — fire the handler with empty edits so the
-		// provider's GetCompletion receives a response and doesn't deadlock
-		// on the pendingResult channel.
-		go func() {
-			if handler != nil {
-				handler(reqID, "[]", "")
-			}
-		}()
-		return nil
-	}
-	it := c.cassette.Interactions[c.idx]
-	c.idx++
-	c.totalMs += it.DurationMs
 	c.mu.Unlock()
-
-	body, err := cassette.DecodeBody(it.Response.BodyB64)
-	if err != nil {
-		go func() {
-			if handler != nil {
-				handler(reqID, "[]", err.Error())
-			}
-		}()
-		return nil
+	answer := func(edits, errMsg string) {
+		if handler != nil {
+			go handler(reqID, edits, errMsg)
+		}
 	}
 
-	go func() {
-		if handler != nil {
-			handler(reqID, string(body), "")
-		}
-	}()
+	_, body, err := c.Replay(CopilotRequestBody(c.buf.Lines(), c.buf.Row(), c.buf.Col()))
+	if err != nil {
+		answer("", err.Error())
+		return nil
+	}
+	answer(string(body), "")
 	return nil
-}
-
-// TotalDurationMs returns the sum of recorded durations for the interactions
-// consumed so far.
-func (c *cassetteCopilotLSP) TotalDurationMs() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.totalMs
-}
-
-// Used returns the number of interactions replayed so far.
-func (c *cassetteCopilotLSP) Used() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.idx
 }
 
 // RegisterCopilotHandler implements copilot.LSPBuffer.

@@ -14,4 +14,4 @@ package main
 func main() {}
 -- steps --
 request-completion
-
+expect hidden requests=0

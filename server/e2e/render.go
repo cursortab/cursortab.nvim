@@ -490,9 +490,8 @@ h1 { font-size: 16px; margin-bottom: 16px; display: flex; align-items: baseline;
 .meta { color: #7d8590; }
 .cols-2 { display: grid; grid-template-columns: 1fr 1fr; }
 .cols-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; }
-.pipelines { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid #30363d; }
+.pipelines { border-top: 1px solid #30363d; }
 .pipeline-col { background: #0d1117; display: flex; flex-direction: column; }
-.pipeline-col + .pipeline-col { border-left: 1px solid #30363d; }
 .pipeline-label { background: #161b22; padding: 4px 10px; font-size: 12px; font-weight: 600; color: #e6edf3; }
 .pane { padding: 8px; overflow-x: auto; overflow-y: visible; border-top: 1px solid #30363d; }
 .pane + .pane { border-left: 1px solid #30363d; }
@@ -513,7 +512,6 @@ pre { font-family: 'JetBrains Mono', monospace; font-size: 13px; margin: 0; }
 .apply-section { border-top: 1px solid #30363d; background: #0d1117; }
 .json-section { border-top: 1px solid #30363d; background: #0d1117; }
 .json-col { min-width: 0; padding: 8px; overflow-x: auto; }
-.json-col + .json-col { border-left: 1px solid #30363d; }
 .json-col h3 { font-size: 11px; color: #7d8590; margin-bottom: 4px; }
 .json-details { height: 100%; padding: 4px 8px; }
 .json-details summary { font-size: 12px; color: #7d8590; margin-bottom: 4px; cursor: pointer; user-select: none; font-weight: 600; }

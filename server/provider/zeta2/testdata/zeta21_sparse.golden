@@ -1,0 +1,8 @@
+<[fim-suffix]>
+<[fim-prefix]><filename>main.go
+<|marker_1|>
+package main
+
+func main() {}<|user_cursor|>
+<|marker_2|>
+<[fim-middle]>

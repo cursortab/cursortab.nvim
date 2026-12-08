@@ -32,12 +32,14 @@ const (
 )
 
 // Editable region sizing. Zed uses token budgets (350 editable, 150 context)
-// for the cloud endpoint. We approximate with line counts inside the shared
-// request window bounded by MaxTokens.
+// for the cloud endpoint. We approximate with line counts around the cursor,
+// within maxEditableTokens and the rewrite budget, max_tokens, so that the
+// model can write the whole region back. The rest of the request window,
+// bounded by context_size, is read-only context around it.
 const (
 	editableLinesBefore  = 15
 	editableLinesAfter   = 15
-	maxEditableChars     = 3000 // ~1000 tokens; upper bound when snapping to AST
+	maxEditableTokens    = 1500 // estimated, 3000 bytes
 	maxEditHistoryEvents = 6
 )
 
@@ -64,12 +66,18 @@ func NewProvider(config *types.ProviderConfig) *Provider {
 	}
 }
 
+// editBudget bounds the request window by context_size and the editable
+// region by max_tokens, the most the model can write back.
+func editBudget(config *types.ProviderConfig) provider.Budget {
+	return provider.Budget{Window: config.ContextSize, Rewrite: config.MaxTokens}
+}
+
 func (p *Provider) Complete(ctx context.Context, input sourcectx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(ctx, input, p.ProviderConfig(), p)
+	return provider.StartBatch(ctx, input, editBudget(p.ProviderConfig()), p)
 }
 
 func (p *Provider) StreamCompletion(ctx context.Context, input sourcectx.CompletionInput) (engine.CompletionStream, error) {
-	return p.OpenAI.StartStream(ctx, input, p.ProviderConfig(), p)
+	return p.OpenAI.StartStream(ctx, input, editBudget(p.ProviderConfig()), p)
 }
 
 func (p *Provider) Build(ctx *provider.RequestState) (*openai.CompletionRequest, error) {
@@ -102,7 +110,7 @@ func assemblePrompt(p *Provider, ctx *provider.RequestState) string {
 		return b.String()
 	}
 
-	editableStart, editableEnd := computeEditableRange(trimmed, ctx.Window.CursorLine, ctx.Window.Start, treesitterRanges(input.Materials))
+	editableStart, editableEnd := editableRange(ctx)
 
 	beforeLines := trimmed[:editableStart]
 	editLines := trimmed[editableStart:editableEnd]
@@ -169,7 +177,7 @@ func streamWindow(ctx *provider.RequestState) (int, []string) {
 	if len(ctx.Window.Lines) == 0 {
 		return 0, nil
 	}
-	editableStart, editableEnd := computeEditableRange(ctx.Window.Lines, ctx.Window.CursorLine, ctx.Window.Start, treesitterRanges(ctx.Input.Materials))
+	editableStart, editableEnd := editableRange(ctx)
 	oldLines := ctx.Window.Lines[editableStart:editableEnd]
 	for len(oldLines) > 0 && strings.TrimSpace(oldLines[len(oldLines)-1]) == "" {
 		oldLines = oldLines[:len(oldLines)-1]
@@ -177,53 +185,40 @@ func streamWindow(ctx *provider.RequestState) (int, []string) {
 	return ctx.Window.Start + editableStart, oldLines
 }
 
-// computeEditableRange returns [start, end) line indices within trimmed lines
-// for the editable region centered on cursorLine. When syntaxRanges is
-// non-empty, the range is snapped to AST node boundaries (within a char
-// budget) so the editable region lands on complete syntactic units rather
-// than mid-expression. windowStart is the offset of trimmed within the full
-// buffer, used to translate syntax ranges into trimmed-window coordinates.
-func computeEditableRange(trimmed []string, cursorLine, windowStart int, syntaxRanges []*types.LineRange) (int, int) {
-	if len(trimmed) == 0 {
+// editableRange returns the [start, end) line indices within the request
+// window of the editable region: the lines around the cursor that fit the
+// rewrite budget and maxEditableTokens, snapped to AST node boundaries within
+// that size so that the region holds complete syntactic units rather than
+// cutting mid-expression.
+func editableRange(ctx *provider.RequestState) (int, int) {
+	lines := ctx.Window.Lines
+	if len(lines) == 0 {
 		return 0, 0
 	}
-	if cursorLine < 0 {
-		cursorLine = 0
-	}
-	if cursorLine >= len(trimmed) {
-		cursorLine = len(trimmed) - 1
-	}
-
-	start := cursorLine - editableLinesBefore
-	if start < 0 {
-		start = 0
-	}
-	end := cursorLine + 1 + editableLinesAfter
-	if end > len(trimmed) {
-		end = len(trimmed)
+	cursorLine := max(0, min(ctx.Window.CursorLine, len(lines)-1))
+	maxChars := utils.EstimateCharsFromTokens(maxEditableTokens)
+	if ctx.Budget.Rewrite > 0 {
+		maxChars = min(maxChars, utils.EstimateCharsFromTokens(ctx.Budget.Rewrite))
 	}
 
-	if len(syntaxRanges) > 0 {
+	lo := max(0, cursorLine-editableLinesBefore)
+	hi := min(len(lines), cursorLine+1+editableLinesAfter)
+	start, endInc := utils.BalancedWindowAroundCursor(lines[lo:hi], cursorLine-lo, maxChars)
+	start, endInc = lo+start, lo+endInc
+
+	if syntaxRanges := treesitterRanges(ctx.Input.Materials); len(syntaxRanges) > 0 {
 		shifted := make([]*types.LineRange, 0, len(syntaxRanges))
 		for _, sr := range syntaxRanges {
 			shifted = append(shifted, &types.LineRange{
-				StartLine: sr.StartLine - windowStart,
-				EndLine:   sr.EndLine - windowStart,
+				StartLine: sr.StartLine - ctx.Window.Start,
+				EndLine:   sr.EndLine - ctx.Window.Start,
 			})
 		}
-		// SnapToSyntaxBoundaries takes inclusive end; convert and back.
-		snapStart, snapEnd := utils.SnapToSyntaxBoundaries(trimmed, start, end-1, maxEditableChars, shifted)
-		if snapStart < 0 {
-			snapStart = 0
-		}
-		if snapEnd >= len(trimmed) {
-			snapEnd = len(trimmed) - 1
-		}
-		start = snapStart
-		end = snapEnd + 1
+		start, endInc = utils.SnapToSyntaxBoundaries(lines, start, endInc, maxChars, shifted)
+		start, endInc = max(0, start), min(len(lines)-1, endInc)
 	}
 
-	return start, end
+	return start, endInc + 1
 }
 
 // treesitterRanges extracts syntax ranges from collected context, returning nil
@@ -306,7 +301,7 @@ func writeRecentFilesPseudoFiles(b *strings.Builder, snapshots []*types.RecentBu
 // as a <filename>diagnostics block, one line per diagnostic.
 //
 // Zed's V0211SeedCoder deliberately drops diagnostics from the prompt, trusting
-// the model to infer errors from the code alone. We include them anyway —
+// the model to infer errors from the code alone. We include them anyway -
 // our mercuryapi provider does the same thing with similar
 // pseudo-file tricks, and the format is self-explanatory enough that the
 // SeedCoder fine-tune should parse it even without seeing it in training.
@@ -457,7 +452,7 @@ func stripCursorMarker(text, marker string) string {
 		}
 		stripped := strings.ReplaceAll(line, marker, "")
 		if strings.TrimSpace(stripped) == "" {
-			continue // marker-only line — drop it
+			continue // marker-only line: drop it
 		}
 		out = append(out, stripped)
 	}
@@ -515,7 +510,7 @@ func parseCompletionWithCursorMarker(
 		return provider.EmptyResponse()
 	}
 
-	editableStart, editableEnd := computeEditableRange(ctx.Window.Lines, ctx.Window.CursorLine, ctx.Window.Start, treesitterRanges(ctx.Input.Materials))
+	editableStart, editableEnd := editableRange(ctx)
 	startLine := ctx.Window.Start + editableStart + 1
 	endLineInc := ctx.Window.Start + editableEnd
 

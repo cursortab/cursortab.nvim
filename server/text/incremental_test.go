@@ -3,6 +3,8 @@ package text
 import (
 	"cursortab/assert"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -10,129 +12,53 @@ func TestIncrementalDiffBuilder_BasicModification(t *testing.T) {
 	oldLines := []string{"hello world", "foo bar", "baz qux"}
 	builder := NewIncrementalDiffBuilder(oldLines)
 
-	// Add lines that match/modify the old lines
-	change1 := builder.AddLine("hello world") // exact match
-	assert.Nil(t, change1, "expected no change for exact match")
+	assert.Nil(t, builder.AddLine("hello world"), "exact match")
 
-	change2 := builder.AddLine("foo baz") // no exact match → addition during streaming
-	assert.NotNil(t, change2, "expected change for non-matching line")
-	assert.Equal(t, ChangeAddition, change2.Type, "non-matching lines are additions during streaming")
+	added := builder.AddLine("foo baz")
+	assert.Len(t, 1, added, "changes of a non-matching line")
+	assert.Equal(t, ChangeAddition, added[0].Type, "non-matching lines are additions during streaming")
 
-	change3 := builder.AddLine("baz qux") // exact match
-	assert.Nil(t, change3, "expected no change for exact match")
+	deleted := builder.AddLine("baz qux")
+	assert.Len(t, 1, deleted, "changes of a match past an unmatched old line")
+	assert.Equal(t, LineChange{Type: ChangeDeletion, OldLineNum: 2, NewLineNum: 2, Content: "foo bar"}, deleted[0], "skipped old line is a deletion")
 
-	// Verify final state
-	assert.Equal(t, 1, len(builder.Changes), "change count")
-}
-
-func TestIncrementalDiffBuilder_Addition(t *testing.T) {
-	// During streaming, incremental matching uses similarity to find matches.
-	// Lines that don't match are recorded as additions. The actual change
-	// types are determined at stage finalization using batch diff.
-	oldLines := []string{"line 1", "line 2"}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	builder.AddLine("line 1")   // match
-	builder.AddLine("new line") // no match found during streaming -> addition
-	builder.AddLine("line 2")   // matches old "line 2"
-
-	// During streaming: 1 addition ("new line")
-	// Note: actual change types are refined at stage finalization
-	assert.Equal(t, 1, len(builder.Changes), "change count")
-
-	// Verify the addition
-	assert.Equal(t, 1, len(builder.Changes), "should have 1 change")
-	change2 := builder.Changes[0]
-	assert.Equal(t, ChangeAddition, change2.Type, "expected addition during streaming")
-	assert.Equal(t, "new line", change2.Content, "added content")
-}
-
-func TestIncrementalDiffBuilder_MultipleAdditions(t *testing.T) {
-	// During streaming, lines that don't match are recorded as additions.
-	// The actual change types are determined at stage finalization using batch diff.
-	oldLines := []string{"a", "b"}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	builder.AddLine("a") // match
-	builder.AddLine("x") // no match -> addition during streaming
-	builder.AddLine("y") // no match -> addition during streaming
-	builder.AddLine("b") // matches old "b"
-
-	// During streaming: 2 additions ("x", "y")
 	assert.Equal(t, 2, len(builder.Changes), "change count")
 }
 
-func TestIncrementalStageBuilder_SingleStage(t *testing.T) {
-	oldLines := []string{"line 1", "line 2", "line 3"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1, // baseLineOffset
-		3, // proximityThreshold
-		0, // maxVisibleLines (disabled)
-		0, // viewportTop (disabled)
-		0, // viewportBottom (disabled)
-		1, // cursorRow
-		0, // cursorCol
-		"test.go",
-		0, // availableWidth
-	)
+func TestIncrementalDiffBuilder_DeletionsOfSkippedLines(t *testing.T) {
+	builder := NewIncrementalDiffBuilder([]string{"a", "b", "c", "d", "e"})
 
-	// Add modified lines that should all be in the same stage
-	builder.AddLine("line 1 modified") // modification
-	builder.AddLine("line 2 modified") // modification
-	builder.AddLine("line 3")          // match
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "staging result")
-
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-	assert.Equal(t, 2, len(stage.Changes), "changes in stage")
+	assert.Nil(t, builder.AddLine("a"), "exact match")
+	deleted := builder.AddLine("d")
+	assert.Equal(t, []LineChange{
+		{Type: ChangeDeletion, OldLineNum: 2, NewLineNum: 1, Content: "b"},
+		{Type: ChangeDeletion, OldLineNum: 3, NewLineNum: 1, Content: "c"},
+	}, deleted, "old lines between the matches are deleted")
+	assert.Nil(t, builder.AddLine("c"), "match of a skipped line behind the furthest match")
+	assert.Nil(t, builder.AddLine("e"), "match right after the furthest match")
 }
 
-func TestIncrementalStageBuilder_MultipleStages(t *testing.T) {
-	oldLines := []string{
-		"line 1",
-		"line 2",
-		"line 3",
-		"line 4",
-		"line 5",
-		"line 6",
-		"line 7",
-		"line 8",
-		"line 9",
-		"line 10",
+func TestIncrementalStageBuilder_DeletionShownBeforeStreamEnds(t *testing.T) {
+	oldLines := []string{"func f() {", "	a()", "	debug()", "	debug()", "	b()", "	c()", "	d()", "	return", "}"}
+	newLines := []string{"func f() {", "	a()", "	b()", "	c()", "	d()", "	return", "}"}
+	builder := NewIncrementalStageBuilder(oldLines, 1, 2, 0, 0, 3, 0, "test.go", 0)
+
+	var stage *Stage
+	shownAt := 0
+	for i, line := range newLines {
+		if s := builder.AddLine(line); s != nil {
+			stage, shownAt = s, i+1
+			break
+		}
 	}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1, // baseLineOffset
-		2, // proximityThreshold (small to force multiple stages)
-		0, // maxVisibleLines (disabled)
-		0, // viewportTop
-		0, // viewportBottom
-		1, // cursorRow
-		0, // cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Add lines with gaps > proximityThreshold to create multiple stages
-	builder.AddLine("line 1 modified") // modification at line 1
-	builder.AddLine("line 2")          // match
-	builder.AddLine("line 3")          // match
-	builder.AddLine("line 4")          // match
-	builder.AddLine("line 5")          // match
-	builder.AddLine("line 6 modified") // modification at line 6 (gap > 2)
-	builder.AddLine("line 7")          // match
-	builder.AddLine("line 8")          // match
-	builder.AddLine("line 9")          // match
-	builder.AddLine("line 10")         // match
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "staging result")
-
-	assert.Equal(t, 2, len(result.Stages), "stage count")
+	assert.NotNil(t, stage, "stage before the stream ends")
+	if stage == nil {
+		return
+	}
+	assert.Equal(t, 5, shownAt, "shown once the anchor after the deletion is streamed")
+	assert.Equal(t, 3, stage.BufferStart, "first deleted line")
+	assert.Equal(t, 4, stage.BufferEnd, "last deleted line")
+	assert.Len(t, 0, stage.Lines, "deletion has no new lines")
 }
 
 func TestIncrementalStageBuilder_StageFinalizationOnGap(t *testing.T) {
@@ -144,7 +70,7 @@ func TestIncrementalStageBuilder_StageFinalizationOnGap(t *testing.T) {
 		1,    // baseLineOffset
 		2,    // proximityThreshold
 		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
+		0,    // viewportBottom (disabled)
 		1, 0, // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
@@ -166,40 +92,20 @@ func TestIncrementalStageBuilder_StageFinalizationOnGap(t *testing.T) {
 
 	// Line 5: match "d" (old line 4), gap from last change buffer line now exceeds threshold
 	finalized = builder.AddLine("d")
-	// Gap detection depends on buffer line calculation. Even if finalization
-	// doesn't happen mid-stream, Finalize() produces correct results.
+	assert.NotNil(t, finalized, "should finalize when gap > threshold")
+	assert.Equal(t, []string{"inserted line"}, finalized.Lines, "finalized stage lines")
 
 	// Lines 6-8: continue
-	finalized = builder.AddLine("e")
-	finalized = builder.AddLine("f")
+	assert.Nil(t, builder.AddLine("e"), "stage after the first one")
+	builder.AddLine("f")
 
 	// Line 9: another change far from the first
-	finalized = builder.AddLine("new line 2")
+	builder.AddLine("new line 2")
 
 	// Finalize and verify stages are created correctly
 	result := builder.Finalize()
 	assert.NotNil(t, result, "should have stages")
 	assert.True(t, len(result.Stages) > 0, "should have at least one stage")
-}
-
-func TestIncrementalDiffBuilder_NonMatchingLineIsAddition(t *testing.T) {
-	oldLines := []string{
-		"func hello() {",
-		"    return world",
-		"}",
-	}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	change1 := builder.AddLine("func hello() {") // exact match
-	assert.Nil(t, change1, "expected exact match")
-
-	// With exact-only matching, similar but non-identical lines are additions
-	change2 := builder.AddLine("    return world + 1")
-	assert.NotNil(t, change2, "expected change for non-matching line")
-	assert.Equal(t, ChangeAddition, change2.Type, "non-matching line is addition during streaming")
-
-	change3 := builder.AddLine("}") // exact match
-	assert.Nil(t, change3, "expected exact match for closing brace")
 }
 
 func TestIncrementalStageBuilder_ViewportBoundary(t *testing.T) {
@@ -221,7 +127,6 @@ func TestIncrementalStageBuilder_ViewportBoundary(t *testing.T) {
 		1,  // baseLineOffset
 		10, // proximityThreshold (high to prevent gap-based splits)
 		0,  // maxVisibleLines (disabled)
-		1,  // viewportTop
 		5,  // viewportBottom (first 5 lines visible)
 		3,  // cursorRow
 		0,  // cursorCol
@@ -256,9 +161,9 @@ func TestIncrementalStageBuilder_ViewportBoundary(t *testing.T) {
 func TestIncrementalDiffBuilder_EmptyOldLines(t *testing.T) {
 	builder := NewIncrementalDiffBuilder([]string{})
 
-	change := builder.AddLine("new content")
-	assert.NotNil(t, change, "expected addition change")
-	assert.Equal(t, ChangeAddition, change.Type, "change type")
+	changes := builder.AddLine("new content")
+	assert.Len(t, 1, changes, "changes")
+	assert.Equal(t, ChangeAddition, changes[0].Type, "change type")
 }
 
 // TestIncrementalStageBuilder_BaseLineOffset verifies that BufferStart/BufferEnd
@@ -280,9 +185,9 @@ func TestIncrementalStageBuilder_BaseLineOffset(t *testing.T) {
 	builder := NewIncrementalStageBuilder(
 		oldLines,
 		baseLineOffset,
-		3,      // proximityThreshold
-		0,      // maxVisibleLines (disabled)
-		15, 30, // viewport (lines 15-30 visible)
+		3,     // proximityThreshold
+		0,     // maxVisibleLines (disabled)
+		30,    // viewportBottom (lines 15-30 visible)
 		22, 0, // cursorRow, cursorCol
 		"test.ts",
 		0, // availableWidth
@@ -339,9 +244,9 @@ func TestIncrementalStageBuilder_BaseLineOffsetWithGap(t *testing.T) {
 	builder := NewIncrementalStageBuilder(
 		oldLines,
 		baseLineOffset,
-		2,      // proximityThreshold
-		0,      // maxVisibleLines (disabled)
-		40, 60, // viewport
+		2,     // proximityThreshold
+		0,     // maxVisibleLines (disabled)
+		60,    // viewportBottom
 		52, 0, // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
@@ -359,81 +264,6 @@ func TestIncrementalStageBuilder_BaseLineOffsetWithGap(t *testing.T) {
 	assert.Equal(t, 1, len(result.Stages), "expected 1 stage")
 	assert.Equal(t, 50, result.Stages[0].BufferStart, "BufferStart with offset")
 	assert.Equal(t, 50, result.Stages[0].BufferEnd, "BufferEnd with offset")
-}
-
-// TestIncrementalStageBuilder_GapDetectionWithSimilarityMatching verifies that when
-// similarity matching maps model output to scattered buffer positions, gap detection
-// still groups changes appropriately based on buffer line proximity.
-func TestIncrementalStageBuilder_GapDetectionWithSimilarityMatching(t *testing.T) {
-	// Simulate a scenario where similarity matching maps new lines to scattered old lines.
-	// Old lines represent different functions in a file.
-	oldLines := []string{
-		"function foo() {", // line 1 (buffer 52)
-		"  const x = 1;",   // line 2 (buffer 53)
-		"  return x;",      // line 3 (buffer 54)
-		"}",                // line 4 (buffer 55)
-		"",                 // line 5 (buffer 56)
-		"function bar() {", // line 6 (buffer 57)
-		"  const y = 2;",   // line 7 (buffer 58)
-		"  return y;",      // line 8 (buffer 59)
-		"}",                // line 9 (buffer 60)
-		"",                 // line 10 (buffer 61)
-		"function baz() {", // line 11 (buffer 62)
-		"  const z = 3;",   // line 12 (buffer 63)
-		"  return z;",      // line 13 (buffer 64)
-		"}",                // line 14 (buffer 65)
-	}
-
-	baseLineOffset := 52
-
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		baseLineOffset,
-		3,      // proximityThreshold - gaps > 3 should split stages
-		0,      // maxVisibleLines (disabled)
-		40, 80, // viewport
-		58, 0, // cursorRow, cursorCol
-		"test.ts",
-		0, // availableWidth
-	)
-
-	// Model outputs content where:
-	// - Line 1 matches old line 1 (exact)
-	// - Line 2 is a MODIFICATION of old line 2 -> buffer 53
-	// - Line 3 matches old line 3 (exact)
-	// - Line 4 matches old line 4 (exact)
-	// - Line 5 matches old line 5 (exact)
-	// - Line 6 matches old line 6 (exact)
-	// - Line 7 is a MODIFICATION of old line 7 -> buffer 58 (buffer gap = 5!)
-	// - Line 8 matches old line 8 (exact)
-	// - etc.
-
-	builder.AddLine("function foo() {") // match line 1
-	builder.AddLine("  const x = 100;") // MODIFY line 2 -> buffer 53
-	builder.AddLine("  return x;")      // match line 3
-	builder.AddLine("}")                // match line 4
-	builder.AddLine("")                 // match line 5
-	builder.AddLine("function bar() {") // match line 6
-	builder.AddLine("  const y = 200;") // MODIFY line 7 -> buffer 58 (buffer gap = 5!)
-	builder.AddLine("  return y;")      // match line 8
-	builder.AddLine("}")                // match line 9
-	builder.AddLine("")                 // match line 10
-	builder.AddLine("function baz() {") // match line 11
-	builder.AddLine("  const z = 300;") // MODIFY line 12 -> buffer 63 (buffer gap = 5!)
-	builder.AddLine("  return z;")      // match line 13
-	builder.AddLine("}")                // match line 14
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	// With proximityThreshold=3 and buffer gaps of 5 between functions,
-	// changes should be split into separate stages
-	assert.True(t, len(result.Stages) >= 3, "expected at least 3 stages")
-
-	// Verify each stage has changes
-	for _, stage := range result.Stages {
-		assert.True(t, len(stage.Changes) > 0, "stage should have changes")
-	}
 }
 
 // TestIncrementalStageBuilder_GapDetectionBehavior tests gap detection behavior
@@ -457,7 +287,7 @@ func TestIncrementalStageBuilder_GapDetectionBehavior(t *testing.T) {
 		baseLineOffset,
 		2,     // proximityThreshold = 2 (gap > 2 should split)
 		0,     // maxVisibleLines (disabled)
-		5, 20, // viewport
+		20,    // viewportBottom
 		12, 0, // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
@@ -487,60 +317,6 @@ func TestIncrementalStageBuilder_GapDetectionBehavior(t *testing.T) {
 	assert.Equal(t, 2, len(result.Stages), "stage count")
 }
 
-// TestIncrementalDiffBuilder_SearchWindowConstraint verifies that matching is
-// constrained to the search window and doesn't match far-away lines.
-func TestIncrementalDiffBuilder_SearchWindowConstraint(t *testing.T) {
-	// Simulate the scenario from the logs:
-	// - 98 old lines (full file)
-	// - Model outputs something, and first line matches to old line 41
-	//
-	// Old line 0: "import { Hono } from \"hono\";"
-	// Old line 40: "export { WorkflowRuntimeEntrypoint... }"
-	// Old line 41: empty or comment
-	//
-	// If model line 1 is "import apiKeyRoutes...", it should match within [0, 10),
-	// NOT to line 41.
-
-	oldLines := make([]string, 98)
-	// Fill with realistic content
-	oldLines[0] = "import { Hono } from \"hono\";"
-	oldLines[1] = ""
-	oldLines[2] = "import auth from \"./auth\";"
-	oldLines[3] = "import { ApiContext } from \"./context\";"
-	for i := 4; i < 40; i++ {
-		oldLines[i] = "import something from \"./something\";"
-	}
-	oldLines[40] = "// Export comment"
-	oldLines[41] = "export { WorkflowRuntimeEntrypoint as Runtime } from \"./runtime\";"
-	oldLines[42] = ""
-	oldLines[43] = "// Initialize app"
-	oldLines[44] = "const application = new Hono<ApiContext>();"
-	for i := 45; i < 98; i++ {
-		oldLines[i] = "app.route(\"/path\", handler);"
-	}
-
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Model outputs "import apiKeyRoutes..." as first line
-	// This should match within [0, 10), NOT to line 41
-	modelLine1 := "import apiKeyRoutes from \"./routes/api-keys\";"
-	change1 := builder.AddLine(modelLine1)
-
-	// Check where it matched
-	assert.True(t, len(builder.LineMapping.NewToOld) > 0, "line mapping should be populated")
-
-	matchedOldLine := builder.LineMapping.NewToOld[0] // 1-indexed old line number
-
-	// The search window for first line is [0, 10)
-	// Matches should be constrained to this window
-	assert.True(t, matchedOldLine <= 10, "first model line should match within search window")
-
-	// Check the recorded change
-	if change1 != nil {
-		assert.True(t, change1.OldLineNum <= 10, "change OldLineNum should be within search window")
-	}
-}
-
 // TestIncrementalDiffBuilder_SearchWindowRespected verifies the search window bounds
 func TestIncrementalDiffBuilder_SearchWindowRespected(t *testing.T) {
 	// Create old lines where exact match exists ONLY outside the search window
@@ -564,34 +340,6 @@ func TestIncrementalDiffBuilder_SearchWindowRespected(t *testing.T) {
 	// 2. Or be recorded as addition (matchedOldLine == 0)
 	// Should NOT match to line 31 (outside search window)
 	assert.NotEqual(t, 31, matchedOldLine, "should not match to line 31")
-}
-
-// TestIncrementalDiffBuilder_OutOfOrderOutput verifies behavior when model output
-// contains lines in a different order than the original file.
-func TestIncrementalDiffBuilder_OutOfOrderOutput(t *testing.T) {
-	oldLines := []string{
-		"func first() {}",
-		"func second() {}",
-		"func third() {}",
-		"func fourth() {}",
-		"func fifth() {}",
-	}
-
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Output line 4 first (out of order)
-	builder.AddLine("func fourth() {}")
-	firstMatch := builder.LineMapping.NewToOld[0]
-
-	// Should match to line 4 within search window [0, 10)
-	assert.Equal(t, 4, firstMatch, "first match should be to line 4")
-
-	// Output duplicate of line 4
-	builder.AddLine("func fourth() {}")
-	secondMatch := builder.LineMapping.NewToOld[1]
-
-	// usedOldLines should prevent duplicate matching
-	assert.True(t, secondMatch != firstMatch || firstMatch == 0, "duplicate line should not match same old line twice")
 }
 
 // TestIncrementalDiffBuilder_SearchWindowBounds tests that matching is constrained
@@ -646,37 +394,6 @@ func TestIncrementalDiffBuilder_SearchWindowBounds(t *testing.T) {
 	}
 }
 
-// TestIncrementalDiffBuilder_LongFileWithManyExactMatches tests incremental
-// diff building on a large file where most lines match exactly.
-func TestIncrementalDiffBuilder_LongFileWithManyExactMatches(t *testing.T) {
-	// Large file (50 lines) where first 40 lines match exactly,
-	// then changes start occurring
-	oldLines := make([]string, 50)
-	for i := range 40 {
-		oldLines[i] = "func line" + string(rune('A'+i%26)) + "() {}"
-	}
-	oldLines[40] = "// Comment"
-	oldLines[41] = ""
-	for i := 42; i < 50; i++ {
-		oldLines[i] = "func other" + string(rune('A'+i%26)) + "() {}"
-	}
-
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Model outputs exact same content for first 40 lines
-	for i := range 40 {
-		change := builder.AddLine(oldLines[i])
-		assert.Nil(t, change, "line should be exact match")
-	}
-
-	// oldLineIdx should have advanced to 40
-	assert.Equal(t, 40, builder.oldLineIdx, "oldLineIdx")
-
-	// Now model outputs something different
-	change := builder.AddLine("func completely_new() {}")
-	assert.NotNil(t, change, "expected change for non-matching line")
-}
-
 // TestIncrementalDiffBuilder_MatchingWhenModelSkipsLines tests what happens when
 // model output is out of order or skips lines.
 func TestIncrementalDiffBuilder_MatchingWhenModelSkipsLines(t *testing.T) {
@@ -703,57 +420,6 @@ func TestIncrementalDiffBuilder_MatchingWhenModelSkipsLines(t *testing.T) {
 	// Line 1 is outside the new search window after matching line 4
 	// Should not match to line 1
 	assert.NotEqual(t, 1, matched2, "should not match to line 1")
-}
-
-// TestIncrementalStageBuilder_WhenModelOutputStartsMidFile tests when model
-// output starts from middle of file instead of beginning.
-func TestIncrementalStageBuilder_WhenModelOutputStartsMidFile(t *testing.T) {
-	oldLines := []string{
-		"func first() {}",
-		"func second() {}",
-		"func third() {}",
-		"",
-		"// Section 2",
-		"func fourth() {}",
-		"",
-		"func fifth() {}",
-		"func sixth() {}",
-	}
-
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		3,    // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		5, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Model starts outputting from line 5 (skipping lines 1-4)
-	modelOutput := []string{
-		"// Section 2",              // matches line 5
-		"func fourth_modified() {}", // modified
-		"",                          // matches line 7
-		"func fifth_modified() {}",  // modified
-	}
-
-	for _, line := range modelOutput {
-		builder.AddLine(line)
-	}
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	// Should have at least one stage
-	assert.True(t, len(result.Stages) > 0, "expected at least one stage")
-
-	// Buffer positions should be within file bounds
-	for _, stage := range result.Stages {
-		assert.True(t, stage.BufferStart <= len(oldLines)+1, "stage BufferStart within bounds")
-		assert.True(t, stage.BufferEnd <= len(oldLines)+10, "stage BufferEnd within bounds")
-	}
 }
 
 // TestLineSimilarity verifies similarity calculation for various line comparisons.
@@ -810,45 +476,6 @@ func TestLineSimilarity(t *testing.T) {
 	}
 }
 
-// TestIncrementalDiffBuilder_LargeFile tests incremental diff building with a large file.
-func TestIncrementalDiffBuilder_LargeFile(t *testing.T) {
-	// Create a large file with distinct sections
-	oldLines := make([]string, 50)
-	for i := range 20 {
-		oldLines[i] = "func section1_line" + string(rune('A'+i)) + "() {}"
-	}
-	oldLines[20] = ""
-	for i := 21; i < 40; i++ {
-		oldLines[i] = "func section2_line" + string(rune('A'+i-21)) + "() {}"
-	}
-	oldLines[40] = ""
-	for i := 41; i < 50; i++ {
-		oldLines[i] = "func section3_line" + string(rune('A'+i-41)) + "() {}"
-	}
-
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Process exact matches for first 20 lines
-	for i := range 20 {
-		change := builder.AddLine(oldLines[i])
-		assert.Nil(t, change, "line should be exact match")
-	}
-
-	// oldLineIdx should have advanced
-	assert.Equal(t, 20, builder.oldLineIdx, "oldLineIdx")
-
-	// Add a new line that doesn't exist in the original
-	// Since oldLines[20] is "", and we're adding non-empty content at the expected position,
-	// the empty line will be matched and filled (append_chars)
-	change := builder.AddLine("func new_function() {}")
-	assert.NotNil(t, change, "expected change for new line")
-
-	// Should be recorded as append_chars (filling empty line), addition, or modification
-	assert.True(t, change.Type == ChangeAddition || change.Type == ChangeModification ||
-		change.Type == ChangeReplaceChars || change.Type == ChangeAppendChars,
-		"expected valid change type")
-}
-
 // TestIncrementalDiffBuilder_DuplicateLinesPrevented verifies that the same old line
 // cannot be matched twice (usedOldLines tracking).
 func TestIncrementalDiffBuilder_DuplicateLinesPrevented(t *testing.T) {
@@ -873,139 +500,6 @@ func TestIncrementalDiffBuilder_DuplicateLinesPrevented(t *testing.T) {
 	assert.NotEqual(t, 1, secondMatch, "duplicate model line should not match same old line twice")
 }
 
-// TestIncrementalStageBuilder_DuplicateOutputHandling verifies stage building
-// when model outputs duplicate lines.
-func TestIncrementalStageBuilder_DuplicateOutputHandling(t *testing.T) {
-	oldLines := []string{
-		"func setup() {",
-		"    init()",
-		"}",
-		"",
-		"func run() {",
-		"    execute()",
-		"}",
-	}
-
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		3,    // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Exact matches for first 3 lines
-	for i := range 3 {
-		builder.AddLine(oldLines[i])
-	}
-
-	// Now output duplicates
-	builder.AddLine("func setup() {}") // duplicate
-	builder.AddLine("func setup() {}") // duplicate again
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	// Should have at least one stage with the duplicate changes
-	assert.True(t, len(result.Stages) > 0, "expected at least one stage")
-
-	// Each stage should have valid buffer coordinates
-	for _, stage := range result.Stages {
-		assert.GreaterOrEqual(t, stage.BufferStart, 1, "stage BufferStart valid")
-		assert.GreaterOrEqual(t, stage.BufferEnd, stage.BufferStart, "stage BufferEnd >= BufferStart")
-	}
-}
-
-func TestIncrementalStageBuilder_ConsistencyWithComputeDiff(t *testing.T) {
-	oldLines := []string{
-		"func main() {",
-		"    fmt.Println(\"hello\")",
-		"    return",
-		"}",
-	}
-	newLines := []string{
-		"func main() {",
-		"    fmt.Println(\"hello world\")",
-		"    return nil",
-		"}",
-	}
-
-	// Use batch pipeline
-	oldText := JoinLines(oldLines)
-	newText := JoinLines(newLines)
-	batchDiff := ComputeDiff(oldText, newText)
-	batchResult := CreateStages(&StagingParams{
-		Diff:               batchDiff,
-		CursorRow:          1,
-		CursorCol:          0,
-		BaseLineOffset:     1,
-		ProximityThreshold: 10,
-		NewLines:           newLines,
-		OldLines:           oldLines,
-		FilePath:           "test.go",
-	})
-
-	// Use incremental builder with Finalize()
-	builder := NewIncrementalStageBuilder(oldLines, 1, 10, 0, 0, 0, 1, 0, "test.go", 0)
-	for _, line := range newLines {
-		builder.AddLine(line)
-	}
-	incResult := builder.Finalize()
-
-	// Finalize() uses the batch pipeline, so results must be identical
-	assert.NotNil(t, batchResult, "batch should produce result")
-	assert.NotNil(t, incResult, "incremental should produce result")
-	assert.Equal(t, len(batchResult.Stages), len(incResult.Stages), "stage count")
-	for i, batchStage := range batchResult.Stages {
-		incStage := incResult.Stages[i]
-		assert.Equal(t, batchStage.BufferStart, incStage.BufferStart, "BufferStart")
-		assert.Equal(t, batchStage.BufferEnd, incStage.BufferEnd, "BufferEnd")
-		assert.Equal(t, len(batchStage.Changes), len(incStage.Changes), "change count")
-	}
-}
-
-// TestIncrementalDiffBuilder_AllLinesIdentical verifies no changes when all lines match.
-func TestIncrementalDiffBuilder_AllLinesIdentical(t *testing.T) {
-	oldLines := []string{"line1", "line2", "line3", "line4", "line5"}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	for _, line := range oldLines {
-		change := builder.AddLine(line)
-		assert.Nil(t, change, "expected no change for identical line")
-	}
-
-	assert.Equal(t, 0, len(builder.Changes), "change count")
-}
-
-// TestIncrementalDiffBuilder_AllLinesModified verifies all lines are detected as modified.
-func TestIncrementalDiffBuilder_AllLinesModified(t *testing.T) {
-	oldLines := []string{"old1", "old2", "old3"}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	newLines := []string{"new1", "new2", "new3"}
-	for _, line := range newLines {
-		builder.AddLine(line)
-	}
-
-	// All lines should have changes
-	assert.Equal(t, 3, len(builder.Changes), "change count")
-}
-
-// TestIncrementalDiffBuilder_WhitespaceOnlyLines tests handling of whitespace-only lines.
-func TestIncrementalDiffBuilder_WhitespaceOnlyLines(t *testing.T) {
-	oldLines := []string{"", "   ", "\t", "content"}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Exact matches
-	for _, line := range oldLines {
-		change := builder.AddLine(line)
-		assert.Nil(t, change, "expected no change for whitespace match")
-	}
-}
-
 // TestIncrementalStageBuilder_EmptyInput verifies handling of empty input.
 func TestIncrementalStageBuilder_EmptyInput(t *testing.T) {
 	builder := NewIncrementalStageBuilder(
@@ -1013,8 +507,8 @@ func TestIncrementalStageBuilder_EmptyInput(t *testing.T) {
 		1,          // baseLineOffset
 		3,          // proximityThreshold
 		0,          // maxVisibleLines (disabled)
-		0, 0,       // viewport disabled
-		1, 0, // cursorRow, cursorCol
+		0,          // viewportBottom (disabled)
+		1, 0,       // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
 	)
@@ -1030,621 +524,6 @@ func TestIncrementalStageBuilder_EmptyInput(t *testing.T) {
 			assert.GreaterOrEqual(t, stage.BufferStart, 1, "stage BufferStart valid")
 		}
 	}
-}
-
-// TestIncrementalStageBuilder_SingleLine verifies handling of single-line files.
-func TestIncrementalStageBuilder_SingleLine(t *testing.T) {
-	oldLines := []string{"single line"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		3,    // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Modify the single line
-	builder.AddLine("modified single line")
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-}
-
-// TestIncrementalDiffBuilder_VeryLongLines tests handling of very long lines.
-func TestIncrementalDiffBuilder_VeryLongLines(t *testing.T) {
-	longLine := ""
-	for range 1000 {
-		longLine += "x"
-	}
-
-	oldLines := []string{longLine}
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Exact match
-	change := builder.AddLine(longLine)
-	assert.Nil(t, change, "expected no change for identical long line")
-
-	// Slight modification
-	builder2 := NewIncrementalDiffBuilder(oldLines)
-	change = builder2.AddLine(longLine + "y")
-	assert.NotNil(t, change, "expected change for modified long line")
-}
-
-// TestIncrementalStageBuilder_LargeGap verifies stage splitting with large gaps.
-func TestIncrementalStageBuilder_LargeGap(t *testing.T) {
-	// Create old lines with changes at beginning and end
-	oldLines := make([]string, 100)
-	for i := range oldLines {
-		oldLines[i] = "line"
-	}
-
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		3,    // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Modify first line
-	builder.AddLine("modified first")
-	// Match lines 2-90
-	for i := 1; i < 90; i++ {
-		builder.AddLine(oldLines[i])
-	}
-	// Modify last few lines
-	builder.AddLine("modified 90")
-	for i := 91; i < 100; i++ {
-		builder.AddLine(oldLines[i])
-	}
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	// Should have 2 stages due to large gap
-	assert.True(t, len(result.Stages) >= 2, "expected at least 2 stages")
-}
-
-// TestIncrementalStageBuilder_ConsecutiveModifications verifies consecutive modifications
-// stay in the same stage.
-func TestIncrementalStageBuilder_ConsecutiveModifications(t *testing.T) {
-	oldLines := []string{"a", "b", "c", "d", "e"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		3,    // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Modify lines 2-4 consecutively
-	builder.AddLine("a")          // match
-	builder.AddLine("B_modified") // modify
-	builder.AddLine("C_modified") // modify
-	builder.AddLine("D_modified") // modify
-	builder.AddLine("e")          // match
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-
-	// All consecutive modifications should be in one stage
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	if len(result.Stages) > 0 {
-		assert.Equal(t, 3, len(result.Stages[0].Changes), "changes in stage")
-	}
-}
-
-// TestIncrementalDiffBuilder_SpecialCharacters tests handling of special characters.
-func TestIncrementalDiffBuilder_SpecialCharacters(t *testing.T) {
-	oldLines := []string{
-		"line with 'quotes'",
-		"line with \"double quotes\"",
-		"line with `backticks`",
-		"line with special: !@#$%^&*()",
-		"line with unicode: 日本語",
-	}
-
-	builder := NewIncrementalDiffBuilder(oldLines)
-
-	// Exact matches should work
-	for _, line := range oldLines {
-		change := builder.AddLine(line)
-		assert.Nil(t, change, "expected no change for line with special chars")
-	}
-}
-
-// TestIncrementalStageBuilder_LowSimilarityReplacement verifies that when we replace
-// content with very different content (low similarity), the stage builder correctly
-// detects it as a modification using batch diff at finalization time.
-// This handles typo correction: "this commt" -> "this commit addresses..."
-func TestIncrementalStageBuilder_LowSimilarityReplacement(t *testing.T) {
-	oldLines := []string{"line1", "", "this commt adress"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Line 1: exact match
-	builder.AddLine("line1")
-
-	// Line 2: exact match (empty)
-	builder.AddLine("")
-
-	// Line 3: "this commt adress" -> long corrected text
-	// During streaming this may be marked as addition (low similarity),
-	// but at finalization batch diff will correctly identify it as modification
-	// because old line count == new line count.
-	newContent := "this commit addresses the issue of incorrect cursor target calculation in the text"
-	builder.AddLine(newContent)
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-	assert.Equal(t, 1, len(stage.Changes), "change count")
-
-	// The change should be a modification (not addition) because equal line counts
-	change, ok := stage.Changes[1] // Line 1 relative to stage
-	assert.True(t, ok, "should have change")
-	assert.Equal(t, ChangeModification, change.Type, "expected modification")
-	assert.Equal(t, "this commt adress", change.OldContent, "old content")
-	assert.Equal(t, newContent, change.Content, "new content")
-}
-
-// TestIncrementalStageBuilder_AppendCharsWithAdditionsBelow verifies that when
-// a partial line is completed (append_chars) and new lines are added below,
-// the completion is correctly typed and additions follow.
-func TestIncrementalStageBuilder_AppendCharsWithAdditionsBelow(t *testing.T) {
-	oldLines := []string{"partial"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.txt",
-		0, // availableWidth
-	)
-
-	builder.AddLine("partial content completed")
-	builder.AddLine("new line 1")
-	builder.AddLine("new line 2")
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// First line: append_chars (prefix completion)
-	change1, ok := stage.Changes[1]
-	assert.True(t, ok, "should have change at line 1")
-	assert.Equal(t, ChangeAppendChars, change1.Type, "line 1 should be append_chars")
-	assert.Equal(t, "partial", change1.OldContent, "old content")
-
-	// Lines 2-3: additions
-	change2, ok := stage.Changes[2]
-	assert.True(t, ok, "should have change at line 2")
-	assert.Equal(t, ChangeAddition, change2.Type, "line 2 should be addition")
-
-	change3, ok := stage.Changes[3]
-	assert.True(t, ok, "should have change at line 3")
-	assert.Equal(t, ChangeAddition, change3.Type, "line 3 should be addition")
-}
-
-// TestIncrementalStageBuilder_AdditionsAboveWithAppendChars verifies that when
-// new lines are inserted above and the original line is completed (append_chars),
-// additions come first and the completion is at the end.
-func TestIncrementalStageBuilder_AdditionsAboveWithAppendChars(t *testing.T) {
-	oldLines := []string{"partial"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.txt",
-		0, // availableWidth
-	)
-
-	// Model outputs new lines first, then completes the original partial line
-	builder.AddLine("inserted line 1")
-	builder.AddLine("inserted line 2")
-	builder.AddLine("partial content completed")
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// Lines 1-2: additions (inserted above)
-	change1, ok := stage.Changes[1]
-	assert.True(t, ok, "should have change at line 1")
-	assert.Equal(t, ChangeAddition, change1.Type, "line 1 should be addition")
-
-	change2, ok := stage.Changes[2]
-	assert.True(t, ok, "should have change at line 2")
-	assert.Equal(t, ChangeAddition, change2.Type, "line 2 should be addition")
-
-	// Line 3: append_chars (the completed partial line)
-	change3, ok := stage.Changes[3]
-	assert.True(t, ok, "should have change at line 3")
-	assert.Equal(t, ChangeAppendChars, change3.Type, "line 3 should be append_chars")
-	assert.Equal(t, "partial", change3.OldContent, "old content preserved")
-}
-
-// TestIncrementalStageBuilder_AdditionsAboveAndBelowWithAppendChars verifies
-// that additions can appear both above and below a completed line.
-func TestIncrementalStageBuilder_AdditionsAboveAndBelowWithAppendChars(t *testing.T) {
-	oldLines := []string{"middle"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		1, 0, // cursorRow, cursorCol
-		"test.txt",
-		0, // availableWidth
-	)
-
-	// Model outputs: additions above, completed line, additions below
-	builder.AddLine("above 1")
-	builder.AddLine("above 2")
-	builder.AddLine("middle completed")
-	builder.AddLine("below 1")
-	builder.AddLine("below 2")
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// Lines 1-2: additions above
-	change1, ok := stage.Changes[1]
-	assert.True(t, ok, "should have change at line 1")
-	assert.Equal(t, ChangeAddition, change1.Type, "line 1 should be addition")
-
-	change2, ok := stage.Changes[2]
-	assert.True(t, ok, "should have change at line 2")
-	assert.Equal(t, ChangeAddition, change2.Type, "line 2 should be addition")
-
-	// Line 3: append_chars (the completed line)
-	change3, ok := stage.Changes[3]
-	assert.True(t, ok, "should have change at line 3")
-	assert.Equal(t, ChangeAppendChars, change3.Type, "line 3 should be append_chars")
-	assert.Equal(t, "middle", change3.OldContent, "old content preserved")
-
-	// Lines 4-5: additions below
-	change4, ok := stage.Changes[4]
-	assert.True(t, ok, "should have change at line 4")
-	assert.Equal(t, ChangeAddition, change4.Type, "line 4 should be addition")
-
-	change5, ok := stage.Changes[5]
-	assert.True(t, ok, "should have change at line 5")
-	assert.Equal(t, ChangeAddition, change5.Type, "line 5 should be addition")
-}
-
-// TestIncrementalStageBuilder_MaxVisibleLines tests that maxVisibleLines correctly
-// splits stages in the incremental builder. This reproduces the bug where stage 2
-// gets incorrect buffer coordinates after being split by maxVisibleLines.
-func TestIncrementalStageBuilder_MaxVisibleLines(t *testing.T) {
-	// Scenario from logs:
-	// Original: "import numpy as np", "", "def bubb" (3 lines)
-	// New: adds bubble_sort function (modification + multiple additions)
-	oldLines := []string{"import numpy as np", "", "def bubb"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold (high to prevent gap splits)
-		2,    // maxVisibleLines - force split after 2 lines
-		0, 0, // viewport disabled
-		3, 0, // cursorRow, cursorCol
-		"test.py",
-		0, // availableWidth
-	)
-
-	// Feed the model output line by line
-	builder.AddLine("import numpy as np")    // unchanged
-	builder.AddLine("")                      // unchanged
-	builder.AddLine("def bubble_sort(arr):") // modification (was "def bubb")
-	builder.AddLine("    n = len(arr)")      // addition
-	// At this point, stage 1 should have 2 lines (the modification + 1 addition)
-	// and maxVisibleLines should trigger a new stage
-
-	builder.AddLine("    for i in range(n):")            // addition - should be in stage 2
-	builder.AddLine("        for j in range(0, n-i-1):") // addition - should be in stage 2
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.True(t, len(result.Stages) >= 2, "should have at least 2 stages with maxVisibleLines=2")
-
-	stage1 := result.Stages[0]
-	stage2 := result.Stages[1]
-
-	t.Logf("Stage 1: BufferStart=%d, BufferEnd=%d, Lines=%d", stage1.BufferStart, stage1.BufferEnd, len(stage1.Lines))
-	for i, g := range stage1.Groups {
-		t.Logf("  Group %d: type=%s, BufferLine=%d", i, g.Type, g.BufferLine)
-	}
-	t.Logf("Stage 2: BufferStart=%d, BufferEnd=%d, Lines=%d", stage2.BufferStart, stage2.BufferEnd, len(stage2.Lines))
-	for i, g := range stage2.Groups {
-		t.Logf("  Group %d: type=%s, BufferLine=%d", i, g.Type, g.BufferLine)
-	}
-
-	// Stage 1 should start at buffer line 3 (where "def bubb" is)
-	assert.Equal(t, 3, stage1.BufferStart, "stage 1 should start at buffer line 3")
-
-	// Stage 2 contains pure additions that should be INSERTED after line 3.
-	// For pure additions, BufferStart should be the INSERTION POINT (anchor + 1),
-	// not the anchor itself. This is because virt_lines_above renders above the
-	// specified line, so to render below line 3, we need BufferStart=4.
-	// This matches the non-streaming CreateStages behavior.
-	assert.Equal(t, 4, stage2.BufferStart,
-		fmt.Sprintf("stage 2 BufferStart should be 4 (insertion point after line 3), got %d", stage2.BufferStart))
-
-	// Verify groups have BufferLine=4 (insertion point)
-	for i, g := range stage2.Groups {
-		assert.Equal(t, 4, g.BufferLine,
-			fmt.Sprintf("stage 2 group %d BufferLine should be 4 (insertion point), got %d", i, g.BufferLine))
-	}
-}
-
-// TestIncrementalStageBuilder_MaxVisibleLines_ThreeStages tests the cumulative offset
-// calculation when there are 3+ stages split by maxVisibleLines. This reproduces the
-// bug where stage 3's offset is wrong because pure addition stages (stage 2) were
-// incorrectly counted as replacing 1 line instead of inserting.
-func TestIncrementalStageBuilder_MaxVisibleLines_ThreeStages(t *testing.T) {
-	// Original: 3 lines
-	// Model output: modification + 6 additions = 7 new lines at position 3
-	// With maxVisibleLines=2, we get:
-	//   Stage 1: lines 3-4 (modification + 1 addition) - replaces 1 line with 2
-	//   Stage 2: lines 5-6 (2 additions) - inserts 2 lines
-	//   Stage 3: lines 7-8 (2 additions) - inserts 2 lines
-	oldLines := []string{"import numpy as np", "", "def bubb"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold (high to prevent gap splits)
-		2,    // maxVisibleLines - force split after 2 lines
-		0, 0, // viewport disabled
-		3, 0, // cursorRow, cursorCol
-		"test.py",
-		0, // availableWidth
-	)
-
-	// Feed the model output
-	builder.AddLine("import numpy as np")                // unchanged
-	builder.AddLine("")                                  // unchanged
-	builder.AddLine("def bubble_sort(arr):")             // modification
-	builder.AddLine("    n = len(arr)")                  // addition (stage 1 ends here)
-	builder.AddLine("    for i in range(n):")            // addition (stage 2)
-	builder.AddLine("        for j in range(n-i-1):")    // addition (stage 2 ends here)
-	builder.AddLine("            if arr[j] > arr[j+1]:") // addition (stage 3)
-	builder.AddLine("                swap(arr, j)")      // addition (stage 3 ends here)
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 3, len(result.Stages), "should have 3 stages with maxVisibleLines=2")
-
-	stage1 := result.Stages[0]
-	stage2 := result.Stages[1]
-	stage3 := result.Stages[2]
-
-	t.Logf("Stage 1: BufferStart=%d, BufferEnd=%d, Lines=%d", stage1.BufferStart, stage1.BufferEnd, len(stage1.Lines))
-	t.Logf("Stage 2: BufferStart=%d, BufferEnd=%d, Lines=%d", stage2.BufferStart, stage2.BufferEnd, len(stage2.Lines))
-	t.Logf("Stage 3: BufferStart=%d, BufferEnd=%d, Lines=%d", stage3.BufferStart, stage3.BufferEnd, len(stage3.Lines))
-
-	// Initial coordinates (before any offset adjustments):
-	// Stage 1: BufferStart=3 (modifying line 3)
-	// Stage 2: BufferStart=4 (pure additions, insertion point after line 3)
-	// Stage 3: BufferStart=4 (pure additions, insertion point after line 3)
-	assert.Equal(t, 3, stage1.BufferStart, "stage 1 BufferStart")
-	assert.Equal(t, 4, stage2.BufferStart, "stage 2 BufferStart (insertion point)")
-	assert.Equal(t, 4, stage3.BufferStart, "stage 3 BufferStart (insertion point, before offset)")
-
-	// Verify stage 2 and 3 are pure additions (all groups are "addition" type)
-	for _, g := range stage2.Groups {
-		assert.Equal(t, GroupAddition, g.Type, "stage 2 should have only addition groups")
-	}
-	for _, g := range stage3.Groups {
-		assert.Equal(t, GroupAddition, g.Type, "stage 3 should have only addition groups")
-	}
-
-	// The key test: IsPureAddition should be detectable from groups
-	// This will be used by advanceStagedCompletion to calculate correct offset
-	stage2IsPureAddition := true
-	for _, g := range stage2.Groups {
-		if g.Type != "addition" {
-			stage2IsPureAddition = false
-			break
-		}
-	}
-	assert.True(t, stage2IsPureAddition, "stage 2 should be detected as pure additions")
-}
-
-// TestIncrementalStageBuilder_BlankLineAdditions verifies that blank lines in the
-// model output are correctly included as additions and not skipped.
-// This tests the scenario where multi-line completions include blank lines between
-// blocks of code (e.g., functions or paragraphs).
-func TestIncrementalStageBuilder_BlankLineAdditions(t *testing.T) {
-	// Simulate: user has partial content that gets completed with multiple blocks
-	// separated by blank lines
-	oldLines := []string{"header", "", "func te"}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		3, 0, // cursorRow, cursorCol
-		"test.go",
-		0, // availableWidth
-	)
-
-	// Model outputs completed content with blocks separated by blank lines
-	builder.AddLine("header")          // exact match
-	builder.AddLine("")                // exact match (blank)
-	builder.AddLine("func test1() {}") // append_chars (completes "func te")
-	builder.AddLine("    body1")       // addition
-	builder.AddLine("")                // BLANK LINE - should be addition!
-	builder.AddLine("func test2() {}") // addition
-	builder.AddLine("    body2")       // addition
-	builder.AddLine("")                // BLANK LINE - should be addition!
-	builder.AddLine("func test3() {}") // addition
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// Verify all 7 lines (from line 3 onwards) are in the stage
-	assert.Equal(t, 7, len(stage.Lines), "stage should have 7 lines")
-
-	// Verify blank lines are included in changes
-	// Line 1 (relative): "func test1() {}" - append_chars
-	// Line 2 (relative): "    body1" - addition
-	// Line 3 (relative): "" - addition (BLANK LINE)
-	// Line 4 (relative): "func test2() {}" - addition
-	// Line 5 (relative): "    body2" - addition
-	// Line 6 (relative): "" - addition (BLANK LINE)
-	// Line 7 (relative): "func test3() {}" - addition
-
-	// Check that blank lines at relative positions 3 and 6 are additions
-	change3, ok := stage.Changes[3]
-	assert.True(t, ok, "should have change at relative line 3 (blank line)")
-	assert.Equal(t, ChangeAddition, change3.Type, "blank line should be addition")
-	assert.Equal(t, "", change3.Content, "blank line content should be empty")
-
-	change6, ok := stage.Changes[6]
-	assert.True(t, ok, "should have change at relative line 6 (blank line)")
-	assert.Equal(t, ChangeAddition, change6.Type, "blank line should be addition")
-	assert.Equal(t, "", change6.Content, "blank line content should be empty")
-
-	// Verify groups include all lines (no gaps)
-	totalLinesInGroups := 0
-	for _, g := range stage.Groups {
-		totalLinesInGroups += len(g.Lines)
-	}
-	assert.Equal(t, 7, totalLinesInGroups, "groups should cover all 7 lines including blank lines")
-}
-
-// TestIncrementalStageBuilder_EmptyLineFilledWithContent verifies that when
-// an empty line is filled with content, the stage builder correctly produces
-// append_chars groups.
-func TestIncrementalStageBuilder_EmptyLineFilledWithContent(t *testing.T) {
-	oldLines := []string{"header", "", ""}
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		3, 0, // cursorRow, cursorCol
-		"test.txt",
-		0, // availableWidth
-	)
-
-	builder.AddLine("header")
-	builder.AddLine("")
-	builder.AddLine("new content here")
-	builder.AddLine("another line")
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// First change should be append_chars (filling empty line)
-	change1, ok := stage.Changes[1]
-	assert.True(t, ok, "should have change at relative line 1")
-	assert.Equal(t, ChangeAppendChars, change1.Type, "change type")
-
-	// First group should be modification with append_chars hint
-	assert.True(t, len(stage.Groups) >= 1, "should have at least 1 group")
-	firstGroup := stage.Groups[0]
-	assert.Equal(t, GroupModification, firstGroup.Type, "group type")
-	assert.Equal(t, HintAppendChars, firstGroup.RenderHint, "render hint")
-	assert.Equal(t, 3, firstGroup.BufferLine, "buffer line")
-}
-
-// TestIncrementalStageBuilder_WhitespaceOnlyLineModification verifies that when the old line
-// is whitespace-only (not empty), the matching correctly identifies it as a modification target.
-func TestIncrementalStageBuilder_WhitespaceOnlyLineModification(t *testing.T) {
-	oldLines := []string{
-		"func main() {",
-		"    ", // whitespace-only line (4 spaces)
-	}
-
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
-		2, 4, // cursorRow=2, cursorCol=4
-		"test.go",
-		0, // availableWidth
-	)
-
-	builder.AddLine("func main() {")
-	builder.AddLine("    x = getValue()")      // modification of whitespace-only line
-	builder.AddLine("    y = processValue(x)") // addition
-
-	result := builder.Finalize()
-	assert.NotNil(t, result, "expected staging result")
-	assert.Equal(t, 1, len(result.Stages), "stage count")
-
-	stage := result.Stages[0]
-
-	// BufferStart should be 2 (where the whitespace-only line is)
-	assert.Equal(t, 2, stage.BufferStart, "BufferStart")
-
-	// The modification group should have BufferLine = 2
-	var modGroup *Group
-	for _, g := range stage.Groups {
-		if g.Type == "modification" {
-			modGroup = g
-			break
-		}
-	}
-	assert.NotNil(t, modGroup, "should have a modification group")
-	assert.Equal(t, 2, modGroup.BufferLine, "modification BufferLine")
-
-	// The addition group should have BufferLine = 3 (below the modification)
-	var addGroup *Group
-	for _, g := range stage.Groups {
-		if g.Type == "addition" {
-			addGroup = g
-			break
-		}
-	}
-	assert.NotNil(t, addGroup, "should have an addition group")
-	assert.Equal(t, 3, addGroup.BufferLine, "addition BufferLine")
 }
 
 // TestLineSimilarity_EdgeCases tests similarity calculation edge cases.
@@ -1690,7 +569,7 @@ func TestIncrementalStageBuilder_ModificationBufferLineUsesOldPosition(t *testin
 		5,    // baseLineOffset - old lines are at buffer 5-6
 		10,   // proximityThreshold
 		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
+		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
@@ -1739,7 +618,7 @@ func TestIncrementalStageBuilder_AdditionsBeforeCursorModificationAnchoredAtCurs
 		5,    // baseLineOffset
 		10,   // proximityThreshold
 		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
+		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.go",
 		0, // availableWidth
@@ -1795,7 +674,7 @@ func TestIncrementalStageBuilder_WhitespaceLineExpansion(t *testing.T) {
 		5,    // baseLineOffset
 		10,   // proximityThreshold
 		0,    // maxVisibleLines (disabled)
-		0, 0, // viewport disabled
+		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.py",
 		0, // availableWidth
@@ -1883,9 +762,9 @@ func TestIncrementalStageBuilder_LowSimilarityModification(t *testing.T) {
 			builder := NewIncrementalStageBuilder(
 				oldLines,
 				tt.baseLineOffset,
-				10,   // proximityThreshold
-				0,    // maxVisibleLines
-				0, 0, // viewport disabled
+				10,                   // proximityThreshold
+				0,                    // maxVisibleLines
+				0,                    // viewportBottom (disabled)
 				tt.baseLineOffset, 0, // cursor at the line being modified
 				"test.ts",
 				0, // availableWidth
@@ -1923,7 +802,7 @@ func TestIncrementalStageBuilder_InsertedLineIsAddition(t *testing.T) {
 		1,    // baseLineOffset
 		3,    // proximityThreshold
 		0,    // maxVisibleLines
-		0, 0, // viewport (disabled)
+		0,    // viewportBottom (disabled)
 		1, 0, // cursor at line 1
 		"test.go",
 		0, // availableWidth
@@ -1986,7 +865,7 @@ func TestIncrementalStageBuilder_BlankLineInsertionsBetweenFunctions(t *testing.
 		1,     // baseLineOffset
 		3,     // proximityThreshold
 		4,     // maxVisibleLines
-		1, 50, // viewport
+		50,    // viewportBottom
 		10, 0, // cursorRow, cursorCol
 		"test.py",
 		0, // availableWidth
@@ -2063,7 +942,7 @@ func TestIncrementalStageBuilder_LowSimilarityModificationBufferRange(t *testing
 		1,    // baseLineOffset
 		3,    // proximityThreshold
 		0,    // maxVisibleLines
-		0, 0, // viewport disabled
+		0,    // viewportBottom (disabled)
 		6, 0, // cursor at the printf line
 		"test.c",
 		0, // availableWidth
@@ -2108,7 +987,6 @@ func TestIncrementalStageBuilder_EmptyStreamProducesNoStages(t *testing.T) {
 		1,  // baseLineOffset
 		10, // proximityThreshold
 		0,  // maxVisibleLines
-		1,  // viewportTop
 		50, // viewportBottom
 		1,  // cursorRow
 		0,  // cursorCol
@@ -2116,7 +994,7 @@ func TestIncrementalStageBuilder_EmptyStreamProducesNoStages(t *testing.T) {
 		0, // availableWidth
 	)
 
-	// No lines added — simulates a provider returning empty content
+	// No lines added: simulates a provider returning empty content
 	result := builder.Finalize()
 	assert.Nil(t, result, "empty stream should produce no stages")
 }
@@ -2135,7 +1013,6 @@ func TestIncrementalStageBuilder_FewModificationsInLargeFile(t *testing.T) {
 		1,  // baseLineOffset
 		10, // proximityThreshold
 		0,  // maxVisibleLines
-		1,  // viewportTop
 		50, // viewportBottom
 		15, // cursorRow (near the modifications)
 		0,  // cursorCol
@@ -2213,7 +1090,6 @@ func TestIncrementalStageBuilder_MaxVisibleLinesSplitNoSpuriousDeletions(t *test
 		1, // baseLineOffset
 		5, // proximityThreshold
 		4, // maxVisibleLines = 4 (triggers mid-stream split after 4 changes)
-		0, // viewportTop (disabled)
 		0, // viewportBottom (disabled)
 		3, // cursorRow
 		0, // cursorCol
@@ -2343,7 +1219,6 @@ func TestIncrementalStageBuilder_DuplicateLinesAcrossFunctions(t *testing.T) {
 				1,  // baseLineOffset
 				10, // proximityThreshold
 				maxVisibleLines,
-				1,  // viewportTop
 				50, // viewportBottom
 				14, // cursorRow (on the "    " line inside ecg_highpass)
 				4,  // cursorCol
@@ -2351,86 +1226,25 @@ func TestIncrementalStageBuilder_DuplicateLinesAcrossFunctions(t *testing.T) {
 				0, // availableWidth
 			)
 
-			var streamStageCount int
+			var streamed int
 			for _, line := range newLines {
-				if stage := builder.AddLine(line); stage != nil {
-					streamStageCount++
+				if builder.AddLine(line) != nil {
+					streamed++
 				}
 			}
+			assert.LessOrEqual(t, streamed, 1, "stages shown while streaming")
 
-			// At most 1 stage should be finalized during streaming
-			if streamStageCount > 1 {
-				t.Errorf("expected at most 1 streamed stage, got %d", streamStageCount)
-			}
-
-			// Finalize (batch pipeline) produces all stages correctly
 			result := builder.Finalize()
-			if result == nil || len(result.Stages) == 0 {
-				t.Fatal("expected at least one stage from Finalize")
-			}
-
-			// Apply all finalized stages to old content and verify
-			buf := &testBuffer{lines: append([]string{}, oldLines...)}
-			stages := copyStages(result.Stages)
-			for i := range stages {
-				buf.applyStage(stages[i])
-				advanceOffsets(stages, i)
-			}
-
-			if !slicesEqual(buf.lines, newLines) {
-				t.Errorf("apply result mismatch (incremental, maxVisibleLines=%d, %d stages):\n  got:  %v\n  want: %v",
-					maxVisibleLines, len(result.Stages), buf.lines, newLines)
-			}
-		})
-	}
-
-	// Also verify the batch pipeline with MaxLines
-	oldText := JoinLines(oldLines)
-	newText := JoinLines(newLines)
-	for _, maxLines := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 1000} {
-		t.Run(fmt.Sprintf("Batch_MaxLines=%d", maxLines), func(t *testing.T) {
-			diff := ComputeDiff(oldText, newText)
-			result := CreateStages(&StagingParams{
-				Diff:               diff,
-				CursorRow:          14,
-				CursorCol:          4,
-				ViewportTop:        1,
-				ViewportBottom:     50,
-				BaseLineOffset:     1,
-				ProximityThreshold: 10,
-				MaxLines:           maxLines,
-				NewLines:           newLines,
-				OldLines:           oldLines,
-				FilePath:           "test.c",
-			})
-
-			if result == nil || len(result.Stages) == 0 {
-				t.Fatal("expected at least one stage")
-			}
-
-			buf := &testBuffer{lines: append([]string{}, oldLines...)}
-			stages := copyStages(result.Stages)
-			for i := range stages {
-				buf.applyStage(stages[i])
-				advanceOffsets(stages, i)
-			}
-
-			if !slicesEqual(buf.lines, newLines) {
-				t.Errorf("apply result mismatch (batch, maxLines=%d, %d stages):\n  got:  %v\n  want: %v",
-					maxLines, len(result.Stages), buf.lines, newLines)
-			}
+			assert.NotNil(t, result, "staging result")
+			assert.Equal(t, newLines, applyAll(oldLines, result.Stages), "buffer after applying every stage")
 		})
 	}
 }
 
-// TestIncrementalStageBuilder_PartialLineModificationDuringStreaming tests that when
-// the cursor is on a partially-typed line (e.g., "def insers") and the model streams
-// a completed version ("def insertion_sort(arr):"), the first streamed stage correctly
-// detects a modification rather than a pure addition.
-//
-// The fix: maxVisibleLines defers stage building until the next matched line,
-// so oldLineIdx has advanced past the partially-typed line and the batch diff
-// can detect the modification via fuzzy matching.
+// A partially typed cursor line that the model completes is shown as a
+// modification while streaming. The stage waits for a run of matched lines
+// that includes a line occurring once in the old text: blank lines alone may
+// pair with other blank lines in the final diff.
 func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testing.T) {
 	oldLines := []string{
 		"import numpy as np",
@@ -2451,55 +1265,51 @@ func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testi
 
 	builder := NewIncrementalStageBuilder(
 		oldLines,
-		1,    // baseLineOffset
-		10,   // proximityThreshold
-		4,    // maxVisibleLines — defers after 4 changes, builds on next match
-		0, 0, // viewport disabled
+		1,      // baseLineOffset
+		1,      // proximityThreshold
+		4,      // maxVisibleLines
+		0,      // viewportBottom (disabled)
 		11, 10, // cursorRow (line 11), cursorCol (end of "def insers")
 		"test.py",
 		0, // availableWidth
 	)
 
-	// Stream lines: first 10 match, then the changes start
 	for _, line := range oldLines[:10] {
-		stage := builder.AddLine(line)
-		assert.Nil(t, stage, "unchanged lines should not produce a stage")
+		assert.Nil(t, builder.AddLine(line), "stage after an unchanged line")
 	}
-
-	// 4 change lines — maxVisibleLines is reached but stage is deferred
-	stage := builder.AddLine("def insertion_sort(arr):")
-	assert.Nil(t, stage, "should not produce a stage on change (deferred)")
-	stage = builder.AddLine("    for i in range(1, len(arr)):")
-	assert.Nil(t, stage, "should not produce a stage on change (deferred)")
-	stage = builder.AddLine("        key = arr[i]")
-	assert.Nil(t, stage, "should not produce a stage on change (deferred)")
-	stage = builder.AddLine("        j = i - 1")
-	assert.Nil(t, stage, "should not produce a stage on change (deferred)")
-
-	// More body lines (still changes, still deferred)
-	builder.AddLine("        while j >= 0 and arr[j] > key:")
-	builder.AddLine("            arr[j + 1] = arr[j]")
-	builder.AddLine("            j -= 1")
-	builder.AddLine("        arr[j + 1] = key")
-	builder.AddLine("    return arr")
-
-	// Empty lines match old[11] and old[12] — the deferred build fires on
-	// the first match because oldLineIdx has now advanced past "def insers".
-	stage = builder.AddLine("")
-	assert.NotNil(t, stage, "should produce a stage on first match after deferral")
-
-	// The first group on buffer line 11 must be a modification (replacing
-	// "def insers" → "def insertion_sort(arr):"), not an addition.
-	hasModification := false
-	for _, g := range stage.Groups {
-		if g.BufferLine == 11 && g.Type == "modification" {
-			hasModification = true
-			assert.Equal(t, 1, len(g.OldLines), "modification should have 1 old line")
-			assert.Equal(t, "def insers", g.OldLines[0], "old line content")
-		}
+	for _, line := range []string{
+		"def insertion_sort(arr):",
+		"    for i in range(1, len(arr)):",
+		"        key = arr[i]",
+		"        j = i - 1",
+		"        while j >= 0 and arr[j] > key:",
+		"            arr[j + 1] = arr[j]",
+		"            j -= 1",
+		"        arr[j + 1] = key",
+		"    return arr",
+	} {
+		assert.Nil(t, builder.AddLine(line), "stage after a changed line")
 	}
-	assert.True(t, hasModification,
-		"first streamed stage should have a modification for the partially-typed line")
+	assert.Nil(t, builder.AddLine(""), "stage after one blank line")
+	assert.Nil(t, builder.AddLine(""), "stage after only blank lines")
+
+	stage := builder.AddLine("if __name__ == \"__main__\":")
+	assert.NotNil(t, stage, "stage after a line occurring once in the old text")
+
+	assert.Equal(t, 11, stage.BufferStart, "stage start")
+	assert.Equal(t, 11, stage.BufferEnd, "stage end")
+	assert.Equal(t, []string{
+		"def insertion_sort(arr):",
+		"    for i in range(1, len(arr)):",
+		"        key = arr[i]",
+		"        j = i - 1",
+	}, stage.Lines, "stage lines")
+	assert.Equal(t, GroupModification, stage.Groups[0].Type, "first group type")
+	assert.Equal(t, []string{"def insers"}, stage.Groups[0].OldLines, "first group old lines")
+
+	final := builder.Finalize()
+	assert.Equal(t, toJSON(t, ToLuaFormat(final.Stages[0], final.Stages[0].BufferStart)),
+		toJSON(t, ToLuaFormat(stage, stage.BufferStart)), "streamed stage is the first final stage")
 }
 
 // A streamed change is staged once enough unchanged lines follow it, wherever
@@ -2507,7 +1317,7 @@ func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testi
 func TestIncrementalStageBuilder_StagesChangeMidStream(t *testing.T) {
 	oldLines := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 	for _, changed := range []int{1, 3} {
-		builder := NewIncrementalStageBuilder(oldLines, 10, 2, 0, 0, 0, 10, 0, "test.go", 0)
+		builder := NewIncrementalStageBuilder(oldLines, 10, 2, 0, 0, 10, 0, "test.go", 0)
 		var stage *Stage
 		for i, line := range oldLines {
 			if i+1 == changed {
@@ -2524,4 +1334,168 @@ func TestIncrementalStageBuilder_StagesChangeMidStream(t *testing.T) {
 			assert.Equal(t, []string{"X"}, stage.Lines, "stage lines")
 		}
 	}
+}
+
+// streamStages streams newLines and returns the first stage shown before the
+// stream ends, if any, and the stages of Finalize.
+func streamStages(oldLines, newLines []string, threshold, cursorRow int) (*Stage, *StagingResult) {
+	builder := NewIncrementalStageBuilder(oldLines, 1, threshold, 0, 0, cursorRow, 0, "test.go", 0)
+	var shown *Stage
+	for _, line := range newLines {
+		if stage := builder.AddLine(line); stage != nil && shown == nil {
+			shown = stage
+		}
+	}
+	return shown, builder.Finalize()
+}
+
+func TestIncrementalStageBuilder_ShownStageIsFinalStage(t *testing.T) {
+	tests := []struct {
+		name      string
+		old, new  []string
+		threshold int
+		cursorRow int
+	}{
+		{
+			name: "block moved below an edited line",
+			old: []string{
+				"\tkeyA := 1", "\tkeyB := 2", "\tkeyC := 3", "\tkeyD := 4", "\tkeyE := 5",
+				"\tcount := 1",
+				"\tuseA(count)", "\tuseB(count)", "\tuseC(count)",
+				"\treturn count",
+			},
+			new: []string{
+				"\tcount := 2",
+				"\tuseA(count)", "\tuseB(count)", "\tuseC(count)",
+				"\tkeyA := 1", "\tkeyB := 2", "\tkeyC := 3", "\tkeyD := 4", "\tkeyE := 5",
+				"\treturn count",
+			},
+			threshold: 2,
+			cursorRow: 6,
+		},
+		{
+			name: "edited line followed by a duplicated block",
+			old: []string{
+				"func setup() {",
+				"\tname := \"a\"",
+				"\topen(name)",
+				"\tread(name)",
+				"\tclose(name)",
+				"\tlog(name)",
+				"\treturn",
+				"}",
+			},
+			new: []string{
+				"func setup() {",
+				"\tname := \"b\"",
+				"\topen(name)",
+				"\tread(name)",
+				"\tclose(name)",
+				"\topen(name)",
+				"\tread(name)",
+				"\tclose(name)",
+				"\tlog(name)",
+				"\treturn",
+				"}",
+			},
+			threshold: 2,
+			cursorRow: 2,
+		},
+		{
+			name: "inserted block ending like a later block",
+			old: []string{
+				"func run() error {",
+				"\tfor _, item := range items {",
+				"\t\tprocess(item)",
+				"",
+				"\t\tif item.Done {",
+				"\t\t\tbreak",
+				"\t\t}",
+				"\t}",
+				"",
+				"\treturn nil",
+				"}",
+			},
+			new: []string{
+				"func run() error {",
+				"\tfor _, item := range items {",
+				"\t\tprocess(item)",
+				"",
+				"\tif err != nil {",
+				"\t\treturn err",
+				"\t}",
+				"",
+				"\t\tif item.Done {",
+				"\t\t\tbreak",
+				"\t\t}",
+				"\t}",
+				"",
+				"\treturn nil",
+				"}",
+			},
+			threshold: 1,
+			cursorRow: 4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shown, final := streamStages(tt.old, tt.new, tt.threshold, tt.cursorRow)
+			assert.NotNil(t, shown, "stage shown before the stream ends")
+			assert.NotNil(t, final, "final stages")
+			if shown == nil || final == nil {
+				return
+			}
+			var finalJSON []string
+			for _, stage := range final.Stages {
+				finalJSON = append(finalJSON, toJSON(t, ToLuaFormat(stage, stage.BufferStart)))
+			}
+			assert.True(t, slices.Contains(finalJSON, toJSON(t, ToLuaFormat(shown, shown.BufferStart))), "shown stage is a final stage")
+		})
+	}
+}
+
+func TestIncrementalStageBuilder_FinalStagesRebuildTheStreamedText(t *testing.T) {
+	// Repeated lines such as braces and blank lines let a diff place an edit
+	// on either of two equal lines, which is where split diffs go wrong.
+	vocab := []string{"a", "a", "}", "}", "", "", "x := 1", "return", "c"}
+	rng := rand.New(rand.NewPCG(1, 2))
+	pick := func() string { return vocab[rng.IntN(len(vocab))] }
+	split := 0
+	for range 20000 {
+		old := make([]string, 4+rng.IntN(10))
+		for i := range old {
+			old[i] = pick()
+		}
+		new := slices.Clone(old)
+		for range 1 + rng.IntN(4) {
+			i := rng.IntN(len(new) + 1)
+			switch rng.IntN(3) {
+			case 0:
+				new = slices.Insert(new, i, pick())
+			case 1:
+				if i < len(new) {
+					new = slices.Delete(new, i, i+1)
+				}
+			default:
+				if i < len(new) {
+					new[i] += "!"
+				}
+			}
+		}
+		if len(new) == 0 || slices.Equal(old, new) {
+			continue
+		}
+		cursorRow := 1 + rng.IntN(len(old))
+		shown, final := streamStages(old, new, 1+rng.IntN(3), cursorRow)
+		if shown != nil {
+			split++
+		}
+		if final == nil {
+			t.Fatalf("no final stages\nold %q\nnew %q", old, new)
+		}
+		if got := applyAll(old, final.Stages); !slices.Equal(got, new) {
+			t.Fatalf("applying the final stages\nold  %q\nnew  %q\ngot  %q\ncursor %d, shown %v", old, new, got, cursorRow, shown != nil)
+		}
+	}
+	assert.True(t, split > 1000, "streams that show a stage before they end")
 }

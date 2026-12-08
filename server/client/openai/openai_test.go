@@ -4,6 +4,7 @@ import (
 	"context"
 	"cursortab/assert"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,184 +13,83 @@ import (
 	"time"
 )
 
-func TestDoCompletion_Success(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "POST", r.Method, "HTTP method")
-		assert.Equal(t, "application/json", r.Header.Get("Content-Type"), "Content-Type header")
+func TestDoCompletion(t *testing.T) {
+	for _, apiKey := range []string{"", "sk-test-api-key"} {
+		t.Run("api key "+apiKey, func(t *testing.T) {
+			var auth string
+			var sent CompletionRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "POST", r.Method, "HTTP method")
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"), "Content-Type header")
+				auth = r.Header.Get("Authorization")
+				json.NewDecoder(r.Body).Decode(&sent)
+				io.WriteString(w, `{"id":"test-id","choices":[{"index":0,"text":"completion text","finish_reason":"stop"}]}`)
+			}))
+			defer server.Close()
+			req := &CompletionRequest{Model: "test-model", Prompt: "hello", Stream: true}
 
-		body, _ := io.ReadAll(r.Body)
-		var req CompletionRequest
-		json.Unmarshal(body, &req)
+			resp, err := NewClient(server.URL, "", apiKey).DoCompletion(context.Background(), req)
 
-		assert.False(t, req.Stream, "Stream should be false")
-
-		resp := CompletionResponse{
-			ID:    "test-id",
-			Model: req.Model,
-			Choices: []struct {
-				Index        int    `json:"index"`
-				Text         string `json:"text"`
-				Logprobs     any    `json:"logprobs"`
-				FinishReason string `json:"finish_reason"`
-			}{
-				{Index: 0, Text: "completion text", FinishReason: "stop"},
-			},
-		}
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	resp, err := client.DoCompletion(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	})
-
-	assert.NoError(t, err, "DoCompletion")
-	assert.Equal(t, "test-id", resp.ID, "ID")
-	assert.Equal(t, 1, len(resp.Choices), "Choices length")
-	assert.Equal(t, "completion text", resp.Choices[0].Text, "Text")
+			assert.NoError(t, err, "DoCompletion")
+			assert.Equal(t, "test-id", resp.ID, "ID")
+			assert.Equal(t, 1, len(resp.Choices), "Choices length")
+			assert.Equal(t, "completion text", resp.Choices[0].Text, "Text")
+			assert.False(t, sent.Stream, "request is sent without streaming")
+			assert.True(t, req.Stream, "caller request stream flag stays unchanged")
+			if apiKey == "" {
+				assert.Equal(t, "", auth, "no Authorization header")
+			} else {
+				assert.Equal(t, "Bearer "+apiKey, auth, "Authorization header")
+			}
+		})
+	}
 }
 
-func TestDoCompletion_DoesNotMutateRequestStream(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := CompletionResponse{
-			Choices: []struct {
-				Index        int    `json:"index"`
-				Text         string `json:"text"`
-				Logprobs     any    `json:"logprobs"`
-				FinishReason string `json:"finish_reason"`
-			}{{Index: 0, Text: "completion text", FinishReason: "stop"}},
-		}
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
+func TestDoCompletion_Errors(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"HTTP error status", http.StatusInternalServerError, "server error", "500"},
+		{"invalid JSON", http.StatusOK, "not json", ""},
+		{"error body", http.StatusOK, `{"error":{"message":"context length exceeded"}}`, "context length exceeded"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
 
-	client := NewClient(server.URL, "", "")
-	req := &CompletionRequest{Model: "test-model", Prompt: "hello", Stream: true}
+			_, err := NewClient(server.URL, "", "").DoCompletion(context.Background(), &CompletionRequest{Prompt: "hello"})
 
-	_, err := client.DoCompletion(context.Background(), req)
-
-	assert.NoError(t, err, "DoCompletion")
-	assert.True(t, req.Stream, "caller request stream flag should stay unchanged")
+			assert.Error(t, err, "DoCompletion")
+			if err != nil {
+				assert.Contains(t, err.Error(), tt.wantErr, "error message")
+			}
+		})
+	}
 }
 
-func TestDoCompletion_HTTPError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte("server error"))
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	_, err := client.DoCompletion(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	})
-
-	assert.Error(t, err, "Expected error for HTTP 500")
-	assert.True(t, strings.Contains(err.Error(), "500"), "Error should mention status code")
-}
-
-func TestDoCompletion_InvalidJSON(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("not json"))
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	_, err := client.DoCompletion(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	})
-
-	assert.Error(t, err, "Expected error for invalid JSON")
-}
-
-func TestDoCompletion_WithAPIKey(t *testing.T) {
-	var capturedAuth string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedAuth = r.Header.Get("Authorization")
-		resp := CompletionResponse{
-			ID: "test-id",
-			Choices: []struct {
-				Index        int    `json:"index"`
-				Text         string `json:"text"`
-				Logprobs     any    `json:"logprobs"`
-				FinishReason string `json:"finish_reason"`
-			}{
-				{Index: 0, Text: "completion", FinishReason: "stop"},
-			},
-		}
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "sk-test-api-key")
-	ctx := context.Background()
-
-	_, err := client.DoCompletion(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	})
-
-	assert.NoError(t, err, "DoCompletion")
-	assert.Equal(t, "Bearer sk-test-api-key", capturedAuth, "Authorization header")
-}
-
-func TestDoCompletion_WithoutAPIKey(t *testing.T) {
-	var hasAuthHeader bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hasAuthHeader = r.Header.Get("Authorization") != ""
-		resp := CompletionResponse{
-			ID: "test-id",
-			Choices: []struct {
-				Index        int    `json:"index"`
-				Text         string `json:"text"`
-				Logprobs     any    `json:"logprobs"`
-				FinishReason string `json:"finish_reason"`
-			}{
-				{Index: 0, Text: "completion", FinishReason: "stop"},
-			},
-		}
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	_, err := client.DoCompletion(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	})
-
-	assert.NoError(t, err, "DoCompletion")
-	assert.False(t, hasAuthHeader, "Authorization header should not be set")
-}
-
-func TestDoLineStream_Basic(t *testing.T) {
+func TestDoLineStream(t *testing.T) {
+	var auth string
+	var sent CompletionRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "text/event-stream", r.Header.Get("Accept"), "Accept header")
+		auth = r.Header.Get("Authorization")
+		json.NewDecoder(r.Body).Decode(&sent)
 
 		flusher, ok := w.(http.Flusher)
 		assert.True(t, ok, "ResponseWriter should support Flusher")
-
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-
-		// Send SSE events
-		events := []string{
+		for _, evt := range []string{
 			`{"id":"1","choices":[{"text":"line 1\n","index":0}]}`,
 			`{"id":"2","choices":[{"text":"line 2\n","index":0}]}`,
-		}
-		for _, evt := range events {
+		} {
 			w.Write([]byte("data: " + evt + "\n\n"))
 			flusher.Flush()
 		}
@@ -197,26 +97,20 @@ func TestDoLineStream_Basic(t *testing.T) {
 		flusher.Flush()
 	}))
 	defer server.Close()
+	req := &CompletionRequest{Model: "test-model", Prompt: "hello"}
 
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	stream := client.DoLineStream(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	}, 0)
-
+	stream := NewClient(server.URL, "", "sk-line-stream-key").DoLineStream(context.Background(), req, 0)
 	var lines []string
 	for line := range stream.LinesChan() {
 		lines = append(lines, line)
 	}
-
 	result := <-stream.DoneChan()
 
-	assert.Equal(t, 2, len(lines), "lines length")
-	assert.Equal(t, "line 1", lines[0], "first line")
-	assert.Equal(t, "line 2", lines[1], "second line")
+	assert.Equal(t, []string{"line 1", "line 2"}, lines, "lines")
 	assert.Equal(t, "line 1\nline 2\n", result.Text, "result text")
+	assert.Equal(t, "Bearer sk-line-stream-key", auth, "Authorization header")
+	assert.True(t, sent.Stream, "request is sent streaming")
+	assert.False(t, req.Stream, "caller request stream flag stays unchanged")
 }
 
 func TestDoLineStream_UnexpectedEOF(t *testing.T) {
@@ -346,64 +240,66 @@ func TestDoLineStream_StopTokenAcrossChunks(t *testing.T) {
 	assert.Equal(t, "hello", result.Text, "Text")
 }
 
-func TestDoLineStream_DoesNotMutateRequestStream(t *testing.T) {
+func TestDoLineStream_StopTokenKeepsMultibyteCharacters(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		flusher, _ := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 
-		w.Write([]byte("data: {\"id\":\"1\",\"choices\":[{\"text\":\"line\\n\",\"index\":0}]}\n\n"))
-		flusher.Flush()
-		w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	req := &CompletionRequest{Model: "test-model", Prompt: "hello", Stream: false}
-
-	stream := client.DoLineStream(context.Background(), req, 0)
-	for range stream.LinesChan() {
-	}
-	<-stream.DoneChan()
-
-	assert.False(t, req.Stream, "caller request stream flag should stay unchanged")
-}
-
-func TestDoLineStream_Cancel(t *testing.T) {
-	started := make(chan bool)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-
-		close(started)
-		for range 100 {
-			evt := `{"id":"1","choices":[{"text":"x","index":0}]}`
+		events := []string{
+			`{"id":"1","choices":[{"text":"café","index":0}]}`,
+			`{"id":"2","choices":[{"text":"\nüber","index":0}]}`,
+			`{"id":"3","choices":[{"text":"##","index":0}]}`,
+		}
+		for _, evt := range events {
 			w.Write([]byte("data: " + evt + "\n\n"))
 			flusher.Flush()
-			time.Sleep(50 * time.Millisecond)
 		}
 	}))
 	defer server.Close()
 
 	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	stream := client.DoLineStream(ctx, &CompletionRequest{
+	stream := client.DoLineStream(context.Background(), &CompletionRequest{
 		Model:  "test-model",
 		Prompt: "hello",
+		Stop:   []string{"##"},
 	}, 0)
 
-	// Wait for server to start sending data
+	var lines []string
+	for line := range stream.LinesChan() {
+		lines = append(lines, line)
+	}
+	result := <-stream.DoneChan()
+
+	assert.Equal(t, []string{"café", "über"}, lines, "lines")
+	assert.Equal(t, "café\nüber", result.Text, "Text")
+}
+
+func TestDoLineStream_CancelReleasesTheConnection(t *testing.T) {
+	started := make(chan struct{})
+	released := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"text\":\"x\"}]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-r.Context().Done()
+		close(released)
+	}))
+	defer server.Close()
+
+	stream := NewClient(server.URL, "", "").DoLineStream(context.Background(), &CompletionRequest{Prompt: "hello"}, 0)
 	<-started
-	time.Sleep(50 * time.Millisecond)
 	stream.Cancel()
 
 	result := <-stream.DoneChan()
-
-	// Result should indicate the stream was stopped (either cancelled or incomplete)
-	assert.True(t, result.FinishReason == "cancelled" || result.FinishReason == "", "FinishReason should be cancelled or empty")
+	assert.Equal(t, "cancelled", result.FinishReason, "finish reason")
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server still holds the request after cancel")
+	}
 }
 
 func TestDoLineStream_HTTPError(t *testing.T) {
@@ -465,69 +361,6 @@ func TestDoLineStream_ReturnsInvalidJSONError(t *testing.T) {
 	assert.Error(t, result.Err, "invalid JSON error")
 }
 
-func TestDoLineStream_SkipsComments(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-
-		w.Write([]byte(": this is a comment\n\n"))
-		flusher.Flush()
-		w.Write([]byte("data: {\"id\":\"1\",\"choices\":[{\"text\":\"text\\n\",\"index\":0}]}\n\n"))
-		flusher.Flush()
-		w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "")
-	ctx := context.Background()
-
-	stream := client.DoLineStream(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	}, 0)
-
-	var lines []string
-	for line := range stream.LinesChan() {
-		lines = append(lines, line)
-	}
-
-	<-stream.DoneChan()
-
-	assert.Equal(t, 1, len(lines), "lines length (comments skip)")
-}
-
-func TestDoLineStream_WithAPIKey(t *testing.T) {
-	var capturedAuth string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedAuth = r.Header.Get("Authorization")
-		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-
-		w.Write([]byte("data: {\"id\":\"1\",\"choices\":[{\"text\":\"line\\n\",\"index\":0}]}\n\n"))
-		flusher.Flush()
-		w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "", "sk-line-stream-key")
-	ctx := context.Background()
-
-	stream := client.DoLineStream(ctx, &CompletionRequest{
-		Model:  "test-model",
-		Prompt: "hello",
-	}, 0)
-
-	for range stream.LinesChan() {
-	}
-	<-stream.DoneChan()
-
-	assert.Equal(t, "Bearer sk-line-stream-key", capturedAuth, "Authorization header")
-}
-
 // TopP of 0 means "leave the provider default", so the field must be absent
 // from the wire rather than sent as 0.
 func TestCompletionRequest_TopP(t *testing.T) {
@@ -541,4 +374,97 @@ func TestCompletionRequest_TopP(t *testing.T) {
 
 	assert.Nil(t, marshal(&CompletionRequest{Prompt: "hello"})["top_p"], "top_p omitted when unset")
 	assert.Equal(t, 1.0, marshal(&CompletionRequest{Prompt: "hello", TopP: 1.0})["top_p"], "top_p sent when set")
+}
+
+// streamRaw serves body as the event stream of a completion request and
+// returns the lines and the result the client reads from it.
+func streamRaw(t *testing.T, body string) ([]string, CompletionResult) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	stream := NewClient(server.URL, "", "").DoLineStream(context.Background(), &CompletionRequest{Prompt: "hello"}, 0)
+	var lines []string
+	for line := range stream.LinesChan() {
+		lines = append(lines, line)
+	}
+	return lines, <-stream.DoneChan()
+}
+
+func TestDoLineStream_ErrorEventFailsTheStream(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"error object after a line", "data: {\"choices\":[{\"text\":\"partial\\n\"}]}\n\n" +
+			"data: {\"error\":{\"object\":\"error\",\"message\":\"slot unavailable\",\"code\":503}}\n\n" +
+			"data: [DONE]\n\n", "slot unavailable"},
+		{"error string", "data: {\"error\":\"model overloaded\"}\n\ndata: [DONE]\n\n", "model overloaded"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, result := streamRaw(t, tt.body)
+
+			assert.Error(t, result.Err, "error event")
+			if result.Err != nil {
+				assert.Contains(t, result.Err.Error(), tt.wantErr, "error message")
+			}
+			assert.Equal(t, "error", result.FinishReason, "finish reason")
+		})
+	}
+}
+
+func TestDoLineStream_ParsesSSEFieldVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"data without a space", "data:{\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata:[DONE]\n\n"},
+		{"CRLF line endings", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\r\n\r\ndata: [DONE]\r\n\r\n"},
+		{"CR line endings", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\r\rdata: [DONE]\r\r"},
+		{"event split over data lines", "data: {\"choices\":\ndata: [{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
+		{"other fields and comments", ": keep-alive\nevent: completion\nid: 7\nretry: 100\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
+		{"no blank line before EOF", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n"},
+		{"comment-only event", ": keep-alive\n\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, result := streamRaw(t, tt.body)
+
+			assert.NoError(t, result.Err, "stream")
+			assert.Equal(t, []string{"a", "b"}, lines, "lines")
+			assert.Equal(t, "a\nb\n", result.Text, "text")
+		})
+	}
+}
+
+func TestDoLineStream_ReadsEventsLongerThanABuffer(t *testing.T) {
+	long := strings.Repeat("x", 256*1024)
+	lines, result := streamRaw(t, "data: {\"choices\":[{\"text\":\""+long+"\\n\"}]}\n\ndata: [DONE]\n\n")
+
+	assert.NoError(t, result.Err, "stream")
+	assert.Equal(t, []string{long}, lines, "lines")
+}
+
+func TestDoLineStream_LineCutOffByEOFIsDropped(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"cut off in its data", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: {\"choices\":[{\"te"},
+		{"cut off after its complete lines", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: {\"choices\":\ndata: [{\"te"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, result := streamRaw(t, tt.body)
+
+			assert.Equal(t, []string{"a"}, lines, "lines")
+			assert.True(t, errors.Is(result.Err, io.ErrUnexpectedEOF), "stream ended early")
+			assert.Equal(t, "error", result.FinishReason, "finish reason")
+		})
+	}
 }

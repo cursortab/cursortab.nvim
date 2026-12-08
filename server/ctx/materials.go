@@ -45,7 +45,7 @@ func (GitDiff) collect(ctx context.Context, input ContextSourceInput) (material,
 		return result, nil
 	}
 	if len(fullDiff) <= input.Limits.MaxDiffBytes {
-		result.Data = &types.GitDiffContext{Diff: fullDiff}
+		result.Data = &types.GitDiffContext{Diff: strings.TrimRight(fullDiff, "\n")}
 		return result, nil
 	}
 

@@ -29,11 +29,7 @@ func Trace(name string) func() {
 }
 
 // defaultLogger is used before the global logger is initialized
-var defaultLogger = &LimitedLogger{
-	file:      os.Stderr,
-	lineCount: 0,
-	level:     LogLevelInfo,
-}
+var defaultLogger = newLimitedLogger(os.Stderr, LogLevelInfo)
 
 // MaxLogLines defines the maximum number of lines to keep in the log file
 const MaxLogLines = 5000
@@ -47,6 +43,8 @@ const (
 	LogLevelInfo
 	LogLevelWarn
 	LogLevelError
+	// LogLevelOff logs nothing. Tools that report errors themselves use it.
+	LogLevelOff
 )
 
 // String returns the string representation of a log level
@@ -85,11 +83,12 @@ func ParseLogLevel(s string) LogLevel {
 	}
 }
 
-// LimitedLogger wraps the standard log.Logger with line count limiting and log levels
+// LimitedLogger writes leveled log lines to a file that it keeps under
+// MaxLogLines. It must be the only writer of the file.
 type LimitedLogger struct {
 	file      *os.File
 	lineCount int
-	level     LogLevel
+	level     atomic.Int32
 	pid       int
 	mutex     sync.Mutex
 }
@@ -97,16 +96,15 @@ type LimitedLogger struct {
 // Global logger instance (atomic for safe concurrent access)
 var globalLoggerPtr atomic.Pointer[LimitedLogger]
 
-// NewLimitedLogger creates a new LimitedLogger
-func NewLimitedLogger(file *os.File, level LogLevel) *LimitedLogger {
-	ll := &LimitedLogger{
-		file:      file,
-		lineCount: 0,
-		level:     level,
-		pid:       os.Getpid(),
-	}
+func newLimitedLogger(file *os.File, level LogLevel) *LimitedLogger {
+	ll := &LimitedLogger{file: file, pid: os.Getpid()}
+	ll.level.Store(int32(level))
+	return ll
+}
 
-	// Count existing lines in the file
+// NewLimitedLogger creates the global logger, which appends to file.
+func NewLimitedLogger(file *os.File, level LogLevel) *LimitedLogger {
+	ll := newLimitedLogger(file, level)
 	ll.countExistingLines()
 	globalLoggerPtr.Store(ll)
 	return ll
@@ -114,7 +112,7 @@ func NewLimitedLogger(file *os.File, level LogLevel) *LimitedLogger {
 
 // shouldLog returns true if the given level should be logged
 func (ll *LimitedLogger) shouldLog(level LogLevel) bool {
-	return level >= ll.level
+	return int32(level) >= ll.level.Load()
 }
 
 // logWithLevel logs a message at the specified level
@@ -147,12 +145,6 @@ func (ll *LimitedLogger) Error(format string, v ...any) {
 	ll.logWithLevel(LogLevelError, format, v...)
 }
 
-// Fatal logs an error message and exits with code 1
-func (ll *LimitedLogger) Fatal(format string, v ...any) {
-	ll.logWithLevel(LogLevelError, format, v...)
-	os.Exit(1)
-}
-
 // getLogger returns the global logger or the default fallback.
 func getLogger() *LimitedLogger {
 	if gl := globalLoggerPtr.Load(); gl != nil {
@@ -163,7 +155,7 @@ func getLogger() *LimitedLogger {
 
 // SetLevel changes the log level of the active logger.
 func SetLevel(level LogLevel) {
-	getLogger().level = level
+	getLogger().level.Store(int32(level))
 }
 
 // Package-level logging functions that use the global logger (or default if not initialized)
@@ -171,7 +163,6 @@ func Debug(format string, v ...any) { getLogger().Debug(format, v...) }
 func Info(format string, v ...any)  { getLogger().Info(format, v...) }
 func Warn(format string, v ...any)  { getLogger().Warn(format, v...) }
 func Error(format string, v ...any) { getLogger().Error(format, v...) }
-func Fatal(format string, v ...any) { getLogger().Fatal(format, v...) }
 
 // countExistingLines counts the number of lines in the current log file
 func (ll *LimitedLogger) countExistingLines() {

@@ -1,4 +1,4 @@
-Correct TypeScript interface and utility functions — no edits needed at any cursor position.
+Correct TypeScript interface and utility functions: no edits needed at any cursor position.
 id: suppress-ts-user
 language: typescript
 file: user.ts
@@ -7,7 +7,7 @@ col: 15
 viewportTop: 1
 viewportBottom: 20
 modified: true
-cursor-positions: 8:42, 12:42
+cursor-positions: 8:40, 12:39
 -- buffer.txt --
 interface User {
   id: string;

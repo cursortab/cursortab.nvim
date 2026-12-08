@@ -75,9 +75,9 @@ func (p *Provider) SendMetric(ctx context.Context, event metrics.Event) {
 		return
 	case metrics.EventAccepted:
 		action = mercuryapi.FeedbackAccept
-	case metrics.EventRejected:
+	case metrics.EventRejected, metrics.EventTypedOver:
 		action = mercuryapi.FeedbackReject
-	case metrics.EventIgnored:
+	case metrics.EventIgnored, metrics.EventTypedThrough:
 		action = mercuryapi.FeedbackIgnore
 	default:
 		return
@@ -98,7 +98,7 @@ func (p *Provider) Complete(ctx context.Context, input sourcectx.CompletionInput
 	if len(input.Current.File.Lines) == 0 {
 		return provider.EmptyResponse(), nil
 	}
-	return provider.StartBatch(ctx, input, nil, p)
+	return provider.StartBatch(ctx, input, provider.Budget{}, p)
 }
 
 func (p *Provider) Build(state *provider.RequestState) (*mercuryapi.Request, error) {
@@ -440,9 +440,7 @@ func buildPrompt(
 		sb.WriteString(CodeSnippetFilePathPrefix)
 		sb.WriteString("staged_git_diff\n")
 		sb.WriteString(gitDiff.Diff)
-		if !strings.HasSuffix(gitDiff.Diff, "\n") {
-			sb.WriteString("\n")
-		}
+		sb.WriteString("\n")
 		sb.WriteString(RecentlyViewedSnippetEnd)
 	}
 	sb.WriteString(RecentlyViewedSnippetsEnd)

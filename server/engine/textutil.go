@@ -1,37 +1,9 @@
 package engine
 
-import "strings"
-
-// extToLanguage maps file extensions to language identifiers for metrics.
-var extToLanguage = map[string]string{
-	".js":   "javascript",
-	".mjs":  "javascript",
-	".cjs":  "javascript",
-	".jsx":  "javascriptreact",
-	".ts":   "typescript",
-	".tsx":  "typescriptreact",
-	".py":   "python",
-	".vue":  "vue",
-	".php":  "php",
-	".dart": "dart",
-	".go":   "go",
-	".css":  "css",
-	".cpp":  "cpp",
-	".cc":   "cpp",
-	".cxx":  "cpp",
-	".h":    "cpp",
-	".hpp":  "cpp",
-	".html": "html",
-	".htm":  "html",
-	".scss": "scss",
-	".md":   "markdown",
-	".cs":   "csharp",
-	".java": "java",
-	".json": "json",
-	".rs":   "rust",
-	".rb":   "ruby",
-	".c":    "c",
-}
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // currentLine returns the line at the given 1-based row with col clamped.
 func currentLine(lines []string, row, col int) (string, int) {
@@ -67,14 +39,12 @@ func byteOffset(lines []string, row, col int) int {
 	return offset
 }
 
-// lastNonWSChar returns the last non-whitespace character before col.
-func lastNonWSChar(line string, col int) (byte, bool) {
-	for i := col - 1; i >= 0; i-- {
-		if line[i] != ' ' && line[i] != '\t' {
-			return line[i], true
-		}
+// lastRune returns the last character of s, or "" if s is empty.
+func lastRune(s string) string {
+	if r, size := utf8.DecodeLastRuneInString(s); size > 0 {
+		return string(r)
 	}
-	return 0, false
+	return ""
 }
 
 // afterCursorIsWhitespace returns true if all text after the cursor is whitespace.

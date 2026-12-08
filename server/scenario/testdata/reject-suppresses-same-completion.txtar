@@ -1,0 +1,26 @@
+Esc hides the completion, and a request the editor starts does not show the same completion again.
+row: 2
+col: 2
+viewportTop: 1
+viewportBottom: 20
+-- buffer.txt --
+function add(a, b) {
+  
+}
+-- steps --
+respond 2-2
+  | "  return a + b;"
+respond 2-2
+  | "  return a + b;"
+type "r"
+expect shown requests=1
+  display:
+    | modification 2 append_chars
+reject
+expect hidden target=none state=Idle
+request-completion
+expect hidden target=none state=Idle requests=2
+  buffer:
+    | "function add(a, b) {"
+    | "  r"
+    | "}"

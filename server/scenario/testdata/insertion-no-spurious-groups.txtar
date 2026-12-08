@@ -1,7 +1,7 @@
 After accepting a completion that inserts lines below the cursor, a completion whose end line is stale does not treat the accepted lines as changes.
 provider: scripted
 row: 5
-col: 23
+col: 22
 viewportTop: 1
 viewportBottom: 20
 -- buffer.txt --

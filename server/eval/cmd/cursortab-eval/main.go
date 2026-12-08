@@ -1,13 +1,16 @@
 // cursortab-eval runs the cursortab evaluation harness.
 //
-// Two subcommands:
+// Subcommands:
 //
-//	record   Hit real provider APIs and capture responses as cassettes.
-//	run      Replay cassettes through the engine and emit quality reports.
+//	run              Replay cassettes through the engine and report quality.
+//	record           Hit real provider APIs and capture responses as cassettes.
+//	record-copilot   Record Copilot cassettes by driving a running Neovim.
 //
-// Cassettes live inside each scenario .txtar under the cassette/<provider>.ndjson
-// section. Recording is the only time this tool touches the network — run is
-// fully offline and deterministic.
+// Cassettes live in a directory next to each scenario .txtar, one
+// <target>.ndjson per target holding the interactions of every cursor
+// position.
+// Recording is the only time this tool touches the network: run is fully
+// offline and deterministic.
 package main
 
 import (
@@ -18,9 +21,9 @@ import (
 )
 
 func main() {
-	// Suppress engine lifecycle logs — the eval harness creates/destroys
-	// hundreds of engines and the start/stop noise drowns the report.
-	logger.SetLevel(logger.LogLevelError)
+	// The harness runs hundreds of engines and reports their errors in the
+	// report, so engine logs would only drown it.
+	logger.SetLevel(logger.LogLevelOff)
 
 	if len(os.Args) < 2 {
 		usage()
@@ -36,8 +39,6 @@ func main() {
 		err = recordCmd(args)
 	case "record-copilot":
 		err = recordCopilotCmd(args)
-	case "record-windsurf":
-		err = recordWindsurfCmd(args)
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -61,7 +62,6 @@ COMMANDS:
   run              Replay cassettes and emit quality reports
   record           Hit real provider APIs and capture cassettes (HTTP targets)
   record-copilot   Drive an external nvim session to capture Copilot NES cassettes
-  record-windsurf  Drive an external nvim session to capture Windsurf cassettes
   help             Show this help
 
 Run "cursortab-eval <command> --help" for command-specific flags.`)

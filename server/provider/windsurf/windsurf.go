@@ -1,74 +1,9 @@
 // Package windsurf implements the Windsurf completion provider.
 //
-// This provider communicates with the Windsurf local language server
-// over HTTP. The port is assigned randomly at runtime when the Neovim Codeium
-// extension starts; we discover it via lua/cursortab/bridge.lua which probes the
-// extension's internal state (codeium.s.port, codeium.s.healthy, api_key).
-//
-// The server exposes a JSON API endpoint:
-//
-//	POST http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetCompletions
-//
-// Example request:
-//
-//	{
-//	  "metadata": {
-//	    "api_key": "<api_key>",
-//	    "ide_name": "neovim",
-//	    "ide_version": "0.10.0",
-//	    "extension_name": "neovim",
-//	    "extension_version": "1.20.9",
-//	    "request_id": 1
-//	  },
-//	  "editor_options": { "tab_size": 4, "insert_spaces": true },
-//	  "document": {
-//	    "text": "package main\n\nfunc main() {\n\tfmt.Println(",
-//	    "editor_language": "go",
-//	    "language": 9,
-//	    "cursor_position": { "row": 3, "col": 13 },
-//	    "absolute_uri": "file:///tmp/main.go",
-//	    "workspace_uri": "file:///tmp",
-//	    "line_ending": "\n"
-//	  }
-//	}
-//
-// Example response:
-//
-//	{
-//	  "state": { "state": "CODEIUM_STATE_SUCCESS", "message": "Generated 3 completions" },
-//	  "completionItems": [{
-//	    "completion": {
-//	      "completionId": "7decfce5-...",
-//	      "text": "\tfmt.Println(\"Hello, World!\")",
-//	      "stop": "\n",
-//	      "score": -0.97,
-//	      "tokens": ["1","9906","11","4435","23849"],
-//	      "decodedTokens": ["\"","Hello",","," World","!\")\n"],
-//	      "probabilities": [0.85,0.60,0.46,0.70,0.66],
-//	      "adjustedProbabilities": [0,0,0,0,0],
-//	      "generatedLength": "5",
-//	      "stopReason": "STOP_REASON_STOP_PATTERN",
-//	      "originalText": "\"Hello, World!\")\n"
-//	    },
-//	    "range": {
-//	      "startOffset": "28",
-//	      "endOffset": "41",
-//	      "startPosition": { "row": "3" },
-//	      "endPosition": { "row": "3", "col": "13" }
-//	    },
-//	    "source": "COMPLETION_SOURCE_TYPING_AS_SUGGESTED",
-//	    "completionParts": [{
-//	      "text": "\"Hello, World!\")",
-//	      "offset": "41",
-//	      "type": "COMPLETION_PART_TYPE_INLINE",
-//	      "prefix": "\tfmt.Println(",
-//	      "line": "3"
-//	    }]
-//	  }],
-//	  "filteredCompletionItems": [...],
-//	  "promptId": "8418cdd3-...",
-//	  "codeRanges": [{ "source": "CODE_SOURCE_BASE", "endOffset": "42" }]
-//	}
+// The provider posts to the Windsurf local language server at
+// http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetCompletions.
+// The port is assigned randomly when the Neovim Codeium extension starts;
+// lua/cursortab/bridge.lua discovers it from the extension's internal state.
 package windsurf
 
 import (
@@ -78,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -322,10 +256,14 @@ func (p *Provider) SetHTTPTransport(rt http.RoundTripper) {
 }
 
 func (p *Provider) Complete(reqCtx context.Context, input ctx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(reqCtx, input, nil, p)
+	return provider.StartBatch(reqCtx, input, provider.Budget{}, p)
 }
 
 func (p *Provider) Build(state *provider.RequestState) (*windsurfRequestPayload, error) {
+	if state.Input.Current.URI() == "" {
+		logger.Debug("windsurf: skipping buffer without a name")
+		return &windsurfRequestPayload{}, nil
+	}
 	info, ready, err := p.windsurfInfo()
 	if err != nil {
 		return nil, err
@@ -351,11 +289,9 @@ func (p *Provider) windsurfInfo() (*buffer.WindsurfInfo, bool, error) {
 func (p *Provider) build(state *provider.RequestState, info *buffer.WindsurfInfo) (*windsurfRequestPayload, error) {
 	current := state.Input.Current
 
-	wsReq := buildWindsurfRequest(info, current, p.nextRequestID())
-
-	body, err := json.Marshal(wsReq)
+	body, err := RequestBody(info, current, p.nextRequestID())
 	if err != nil {
-		return nil, fmt.Errorf("marshal windsurf request: %w", err)
+		return nil, err
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetCompletions", info.Port)
@@ -411,14 +347,18 @@ func (p *Provider) Parse(state *provider.RequestState, result *windsurfRawResult
 	return p.convertResponse(result.response, state.Input.Current)
 }
 
+// RequestBody returns the body of the completion request for current.
+func RequestBody(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot, reqID int) ([]byte, error) {
+	body, err := json.Marshal(buildWindsurfRequest(info, current, reqID))
+	if err != nil {
+		return nil, fmt.Errorf("marshal windsurf request: %w", err)
+	}
+	return body, nil
+}
+
 func buildWindsurfRequest(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot, reqID int) windsurfRequest {
 	lineEnding := "\n"
 	language := resolveLanguage(current.File.Path)
-	absWorkspacePath, _ := filepath.Abs(current.WorkspacePath)
-	absFilePath := filepath.Clean(current.File.Path)
-	if !filepath.IsAbs(absFilePath) {
-		absFilePath = filepath.Join(absWorkspacePath, absFilePath)
-	}
 
 	return windsurfRequest{
 		Metadata: windsurfMetadata{
@@ -441,8 +381,8 @@ func buildWindsurfRequest(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot
 				Row: current.Cursor.Row - 1,
 				Col: current.Cursor.Col,
 			},
-			AbsoluteURI:  "file://" + absFilePath,
-			WorkspaceURI: "file://" + absWorkspacePath,
+			AbsoluteURI:  current.URI(),
+			WorkspaceURI: ctx.FileURI(current.WorkspacePath),
 			LineEnding:   lineEnding,
 		},
 	}

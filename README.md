@@ -110,9 +110,9 @@ better ([details](CONTRIBUTING.md#scoring)).
 | zeta-2.1             | zeta-2.1   |     0.57 |      433 |      751 |
 | mercuryapi           | mercuryapi |     0.54 |      343 |      707 |
 | sweep-next-edit-7B   | sweep      |     0.36 |      373 |      749 |
-| sweep-next-edit-1.5B | sweep      |     0.34 |       82 |      179 |
+| sweep-next-edit-1.5B | sweep      |     0.33 |       82 |      179 |
 | copilot              | copilot    |     0.22 |      419 |     2281 |
-| sweep-next-edit-0.5B | sweep      |     0.21 |   **53** |  **127** |
+| sweep-next-edit-0.5B | sweep      |     0.17 |   **53** |  **127** |
 
 Local models were served by llama.cpp (Zeta-2.1 as `zeta-2.1.Q8_0.gguf`).
 Latency depends on hardware, network, and load.

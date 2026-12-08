@@ -249,6 +249,12 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		transport = recorder
 	}
 
+	// Cassettes hold whole answers: a provider that streams gets its answer
+	// whole, as one event.
+	if transport != nil {
+		transport = cassette.BatchStreams{Inner: transport}
+	}
+
 	var requests func() int
 	if copilotLSP != nil {
 		requests = replayer.Requests
@@ -268,7 +274,7 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		to.Error = err
 		return to
 	}
-	s := newSession(sc, buf, recordedProvider{Provider: prov}, engine.Config{
+	s := newSession(sc, buf, evalProvider(prov), engine.Config{
 		ProviderName:        t.Name,
 		MaxDiffTokens:       configs[t.Name].MaxDiffHistoryTokens,
 		CompletionTimeout:   30 * time.Second,

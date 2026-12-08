@@ -170,11 +170,26 @@ func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return res, nil
 }
 
-// recordedProvider replays an evaluation target as its cassette recorded
-// it: whole responses, so it never streams, and only the requests of
-// request-completion steps, so it never prefetches.
+// recordedProvider runs an evaluation target as its cassette records it:
+// only the requests of request-completion steps, so it never prefetches.
 type recordedProvider struct {
 	engine.Provider
 }
 
 func (p recordedProvider) CanPrefetchFromSyntheticCurrent() bool { return false }
+
+// streamingRecordedProvider is a recordedProvider that streams, as the
+// target does for the user.
+type streamingRecordedProvider struct {
+	recordedProvider
+	engine.StreamingProvider
+}
+
+// evalProvider runs prov as an evaluation target.
+func evalProvider(prov engine.Provider) engine.Provider {
+	recorded := recordedProvider{Provider: prov}
+	if stream, ok := prov.(engine.StreamingProvider); ok {
+		return streamingRecordedProvider{recordedProvider: recorded, StreamingProvider: stream}
+	}
+	return recorded
+}

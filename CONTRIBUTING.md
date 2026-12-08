@@ -179,10 +179,12 @@ with the interaction of step n when its request body is the recorded one, up to
 key order. Recording redacts the URL and the auth headers, but stores request
 bodies as sent, so a provider must not put secrets in its body. A run that gets
 a response other than 2xx is not recorded: providers turn it into no completion.
-Cassettes pin a `model_version`; replay fails if it does not match the target
-model (override with `--strict-model=false` for local iteration). Cassettes are
-not the prompt check: the golden prompt tests in `server/provider/*/testdata`
-are.
+Cassettes hold whole answers: a provider that streams sends its requests without
+streaming and gets the answer back as one event, when recording and replaying
+alike, so the engine shows its stages as it does for the user. Cassettes pin a
+`model_version`; replay fails if it does not match the target model (override
+with `--strict-model=false` for local iteration). Cassettes are not the prompt
+check: the golden prompt tests in `server/provider/*/testdata` are.
 
 Each target runs with the provider config the plugin gives its user, kept in
 `server/scenario/target_configs.json`; the target overrides only its model and
@@ -230,11 +232,11 @@ git diff server/eval/baseline.json     # review changes
 git add server/eval/baseline.json      # commit alongside your code changes
 ```
 
-A lower score, or more stale or missing runs, is a regression: `just eval` exits
-1 and leaves the baseline as it is. Fix it, or pass `--accept` once the
-regression is intended (e.g. a prompt change, until its runs are re-recorded).
-CI runs `just eval-check`, which fails on any difference from the committed
-baseline.
+A lower score, or more stale, missing or failed runs, is a regression:
+`just eval` exits 1 and leaves the baseline as it is. Fix it, or pass `--accept`
+once the regression is intended (e.g. a prompt change, until its runs are
+re-recorded). CI runs `just eval-check`, which fails on any difference from the
+committed baseline.
 
 ### Recording
 

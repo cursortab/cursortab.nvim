@@ -20,8 +20,8 @@
     "errors": 0
   },
   "sweep-next-edit-0.5B": {
-    "score": 0.2099557428607569,
-    "deltaChrF": 29.681243410374858,
+    "score": 0.1651151840574792,
+    "deltaChrF": 23.34217631764958,
     "showRate": 0.56,
     "quietRate": 0.96,
     "scored": 50,
@@ -30,8 +30,8 @@
     "errors": 0
   },
   "sweep-next-edit-1.5B": {
-    "score": 0.33530656641226403,
-    "deltaChrF": 43.706404044379326,
+    "score": 0.3335769979509302,
+    "deltaChrF": 43.48095895750761,
     "showRate": 0.68,
     "quietRate": 0.88,
     "scored": 50,
@@ -40,8 +40,8 @@
     "errors": 0
   },
   "sweep-next-edit-7B": {
-    "score": 0.3571157107315678,
-    "deltaChrF": 47.61542809754238,
+    "score": 0.3554425324458704,
+    "deltaChrF": 47.39233765944939,
     "showRate": 0.6,
     "quietRate": 1,
     "scored": 50,
@@ -50,8 +50,8 @@
     "errors": 0
   },
   "zeta": {
-    "score": 0.5888200394130529,
-    "deltaChrF": 64.12339444365634,
+    "score": 0.5851191677243519,
+    "deltaChrF": 63.720363909375436,
     "showRate": 0.88,
     "quietRate": 0.96,
     "scored": 50,

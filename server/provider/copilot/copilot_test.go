@@ -16,21 +16,21 @@ type mockLSPBuffer struct {
 	clientErr   error
 	didFocusErr error
 
-	didFocusURIs []string
-	nesRequests  []int64
-	handler      func(reqID int64, editsJSON string, errMsg string)
+	didFocus    int
+	nesRequests []int64
+	handler     func(reqID int64, editsJSON string, errMsg string)
 }
 
 func (m *mockLSPBuffer) GetCopilotClient() (*buffer.CopilotClientInfo, error) {
 	return m.client, m.clientErr
 }
 
-func (m *mockLSPBuffer) SendCopilotDidFocus(uri string) error {
-	m.didFocusURIs = append(m.didFocusURIs, uri)
+func (m *mockLSPBuffer) SendCopilotDidFocus() error {
+	m.didFocus++
 	return m.didFocusErr
 }
 
-func (m *mockLSPBuffer) SendCopilotNESRequest(reqID int64, _ string) error {
+func (m *mockLSPBuffer) SendCopilotNESRequest(reqID int64) error {
 	m.nesRequests = append(m.nesRequests, reqID)
 	if m.handler != nil {
 		m.handler(reqID, "[]", "")
@@ -174,20 +174,20 @@ func TestCall_DidFocusErrorReturnsError(t *testing.T) {
 	}
 	p := NewProvider(buf)
 
-	_, err := p.Call(context.Background(), copilotRequest{uri: "file:///x.go"})
+	_, err := p.Call(context.Background(), copilotRequest{path: "x.go"})
 
 	assert.Error(t, err, "didFocus failure")
 	assert.Contains(t, err.Error(), "didFocus", "error names didFocus")
 	assert.Equal(t, 0, len(buf.nesRequests), "NES request not sent")
-	assert.Equal(t, "", p.lastFocusedURI, "focus cache unchanged")
+	assert.Equal(t, "", p.lastFocusedPath, "focus cache unchanged")
 }
 
-func TestCall_DidFocusOnlySentForNewURI(t *testing.T) {
+func TestCall_DidFocusOnlySentForANewFile(t *testing.T) {
 	buf := &mockLSPBuffer{
 		client: &buffer.CopilotClientInfo{ID: 1},
 	}
 	p := NewProvider(buf)
-	req := copilotRequest{uri: "file:///x.go"}
+	req := copilotRequest{path: "x.go"}
 
 	_, err := p.Call(context.Background(), req)
 	assert.NoError(t, err, "first call")
@@ -195,9 +195,9 @@ func TestCall_DidFocusOnlySentForNewURI(t *testing.T) {
 	_, err = p.Call(context.Background(), req)
 	assert.NoError(t, err, "second call")
 
-	assert.Equal(t, []string{"file:///x.go"}, buf.didFocusURIs, "focus sent once")
+	assert.Equal(t, 1, buf.didFocus, "focus sent once")
 	assert.Equal(t, 2, len(buf.nesRequests), "NES request sent for each call")
-	assert.Equal(t, "file:///x.go", p.lastFocusedURI, "focus cache updated")
+	assert.Equal(t, "x.go", p.lastFocusedPath, "focus cache updated")
 }
 
 // A buffer without a name has no document for Copilot to complete.
@@ -209,7 +209,7 @@ func TestCompleteSkipsBufferWithoutName(t *testing.T) {
 
 	assert.NoError(t, err, "complete")
 	assert.Nil(t, resp.Completion, "completion")
-	assert.Equal(t, 0, len(buf.didFocusURIs), "didFocus sent")
+	assert.Equal(t, 0, buf.didFocus, "didFocus sent")
 	assert.Equal(t, 0, len(buf.nesRequests), "NES requests sent")
 }
 

@@ -51,9 +51,8 @@ type CursorPosition struct {
 	Col int
 }
 
-// URI returns the document URI of the file as vim.uri_from_bufnr builds it,
-// so that it names the same document as the language servers attached to
-// Neovim. A buffer name with a URL scheme, such as oil:///src, is its own
+// URI returns the document URI of the file, built as vim.uri_from_bufnr
+// builds it. A buffer name with a URL scheme, such as oil:///src, is its own
 // URI, and a path relative to the workspace is joined to it. A buffer
 // without a name has no URI: it returns "".
 func (c CurrentSnapshot) URI() string {

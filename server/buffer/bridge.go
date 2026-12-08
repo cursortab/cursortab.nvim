@@ -29,31 +29,31 @@ func (b *NvimBuffer) GetCopilotClient() (*CopilotClientInfo, error) {
 	}, nil
 }
 
-func (b *NvimBuffer) SendCopilotDidFocus(uri string) error {
+func (b *NvimBuffer) SendCopilotDidFocus() error {
 	batch := b.client.NewBatch()
 	batch.ExecLua(`
 		return require('cursortab.bridge').send_lsp_event(
 			{ 'copilot', 'GitHub Copilot' },
 			'textDocument/didFocus',
-			{ textDocument = { uri = ... } }
+			{ textDocument = { uri = vim.uri_from_bufnr(0) } }
 		)
-	`, nil, uri)
+	`, nil)
 
 	return batch.Execute()
 }
 
-func (b *NvimBuffer) SendCopilotNESRequest(reqID int64, uri string) error {
+func (b *NvimBuffer) SendCopilotNESRequest(reqID int64) error {
 	chanID := b.client.ChannelID()
 
 	batch := b.client.NewBatch()
 
 	batch.ExecLua(`
-		local chanID, reqID, uri = ...
+		local chanID, reqID = ...
 		require('cursortab.bridge').send_copilot_nes_request(
 			{'copilot', 'GitHub Copilot'},
-			{ chanID = chanID, reqID = reqID, uri = uri }
+			{ chanID = chanID, reqID = reqID }
 		)
-	`, nil, chanID, reqID, uri)
+	`, nil, chanID, reqID)
 
 	return batch.Execute()
 }

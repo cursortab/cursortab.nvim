@@ -6,8 +6,7 @@ import (
 	"cursortab/assert"
 )
 
-// URI must match vim.uri_from_bufnr, which language servers attached to
-// Neovim use as the document identity.
+// URI is built as vim.uri_from_bufnr builds it.
 func TestCurrentSnapshotURI(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -53,12 +53,12 @@ func (c *cassetteCopilotLSP) GetCopilotClient() (*buffer.CopilotClientInfo, erro
 }
 
 // SendCopilotDidFocus implements copilot.LSPBuffer: no-op.
-func (c *cassetteCopilotLSP) SendCopilotDidFocus(uri string) error { return nil }
+func (c *cassetteCopilotLSP) SendCopilotDidFocus() error { return nil }
 
 // SendCopilotNESRequest implements copilot.LSPBuffer. Instead of dispatching
 // over Neovim RPC, it answers with the recorded interaction from a
 // goroutine, as the LSP answers asynchronously.
-func (c *cassetteCopilotLSP) SendCopilotNESRequest(reqID int64, uri string) error {
+func (c *cassetteCopilotLSP) SendCopilotNESRequest(reqID int64) error {
 	c.mu.Lock()
 	handler := c.handler
 	c.mu.Unlock()

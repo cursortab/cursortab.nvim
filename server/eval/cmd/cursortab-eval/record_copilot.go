@@ -164,6 +164,11 @@ func captureCopilotForScenario(n *nvim.Nvim, sc *scenario.Scenario, target scena
 			return nil, fmt.Errorf("history edit: %w", err)
 		}
 	}
+	// Normal mode keeps the cursor off the end of a line; insert mode, where
+	// completions are requested, allows it.
+	if err := n.SetWindowOption(0, "virtualedit", "onemore"); err != nil {
+		return nil, fmt.Errorf("set virtualedit: %w", err)
+	}
 	row, col := clampCursor(sc.Buffer.Row, sc.Buffer.Col, len(sc.Buffer.Lines))
 	if err := n.Call("nvim_win_set_cursor", nil, 0, []int{row, col}); err != nil {
 		return nil, fmt.Errorf("set cursor: %w", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"cursortab/assert"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -428,7 +429,6 @@ func TestDoLineStream_ParsesSSEFieldVariants(t *testing.T) {
 		{"event split over data lines", "data: {\"choices\":\ndata: [{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
 		{"other fields and comments", ": keep-alive\nevent: completion\nid: 7\nretry: 100\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
 		{"comment-only event", ": keep-alive\n\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
-		{"no blank line before EOF", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -447,4 +447,23 @@ func TestDoLineStream_ReadsEventsLongerThanABuffer(t *testing.T) {
 
 	assert.NoError(t, result.Err, "stream")
 	assert.Equal(t, []string{long}, lines, "lines")
+}
+
+func TestDoLineStream_EventCutOffByEOFIsDropped(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"cut off in its data", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: {\"choices\":[{\"te"},
+		{"no blank line after it", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: [DONE]\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, result := streamRaw(t, tt.body)
+
+			assert.Equal(t, []string{"a"}, lines, "lines")
+			assert.True(t, errors.Is(result.Err, io.ErrUnexpectedEOF), "stream ended early")
+			assert.Equal(t, "error", result.FinishReason, "finish reason")
+		})
+	}
 }

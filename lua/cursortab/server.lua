@@ -391,6 +391,9 @@ function server.restart(done)
 		start()
 		return
 	end
+	-- The stopping server no longer serves the session.
+	session = nil
+	pid = nil
 	restarting = true
 	vim.fn.jobstop(chan)
 end

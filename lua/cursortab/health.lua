@@ -53,7 +53,7 @@ function M.check()
 			})
 		end
 	elseif status.running then
-		vim.health.warn("Starting (pid: " .. tostring(status.pid) .. ")")
+		vim.health.warn("Starting" .. (status.pid and (" (pid: " .. status.pid .. ")") or ""))
 	else
 		vim.health.error("Not running", { "Run :CursortabRestart to start it" })
 	end

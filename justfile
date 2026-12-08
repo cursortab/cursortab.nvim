@@ -7,7 +7,7 @@ test *test_cases:
     cd server && go run ./eval/cmd/cursortab-eval run --scenarios eval/scenarios --baseline eval/baseline.json --check
 
 # Run the Lua tests in headless Neovim.
-test-lua:
+test-lua: build
     for f in scripts/*-test.lua; do nvim --headless -u NONE -l "$f" || exit 1; done
 
 test-e2e *test_cases:

@@ -308,16 +308,16 @@ func (e *Engine) doRequestIdleCompletion() {
 }
 
 func (e *Engine) doReject() {
-	e.rejectAndRemember()
+	e.rejectAndRemember(metrics.EventRejected)
 	e.stopIdleTimer()
 }
 
 func (e *Engine) doRejectAndDebounce() {
-	e.rejectAndRemember()
+	e.rejectAndRemember(metrics.EventIgnored)
 	e.startTextChangeTimer()
 }
 
 func (e *Engine) doRejectAndStartIdleTimer() {
-	e.reject()
+	e.reject(metrics.EventIgnored)
 	e.startIdleTimer()
 }

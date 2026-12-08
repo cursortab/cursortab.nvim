@@ -215,11 +215,11 @@ func (e *Engine) handleTextChange() {
 		return
 	}
 	if !e.typingFollowsCompletion() {
-		e.rejectAndRemember()
+		e.rejectAndRemember(metrics.EventTypedOver)
 		e.startTextChangeTimer()
 		return
 	}
-	e.rerenderActiveCompletion()
+	e.rerenderActiveCompletion(metrics.EventTypedThrough)
 	if e.state == stateIdle && !e.prefetchInFlight() {
 		e.startTextChangeTimer()
 	}
@@ -264,17 +264,18 @@ func (e *Engine) typedRange() ([]string, bool) {
 
 // rerenderActiveCompletion shows the rest of the displayed completion after
 // typing or a partial accept changed its range. Later stages shift by the
-// change in line count. When nothing is left, the stage is complete.
-func (e *Engine) rerenderActiveCompletion() {
+// change in line count. When nothing is left, the stage is complete and ends
+// with outcome.
+func (e *Engine) rerenderActiveCompletion(outcome metrics.EventType) {
 	typed, ok := e.typedRange()
 	if !ok {
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 	completion, sc := e.display.completion, e.staged
 	stages := e.createStages(completion.StartLine, slices.Clone(typed), completion.Lines)
 	if len(stages) == 0 {
-		e.completeCurrentStage()
+		e.completeCurrentStage(outcome)
 		return
 	}
 

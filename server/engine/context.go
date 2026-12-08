@@ -18,7 +18,7 @@ func (e *Engine) syncBuffer() bool {
 		if e.ctx.Err() == nil {
 			logger.Error("sync failed: %v", err)
 		}
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return false
 	}
 	if switched {

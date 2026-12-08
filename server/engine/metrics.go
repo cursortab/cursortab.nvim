@@ -76,14 +76,16 @@ func (e *Engine) sendMetric(eventType metrics.EventType) {
 		Snapshot: e.currentSnapshot,
 	}
 
-	if eventType != metrics.EventShown {
-		e.currentMetrics = metrics.CompletionInfo{}
-		e.currentSnapshot = nil
-		if eventType == metrics.EventAccepted {
-			e.completionsSinceAccept = 0
-		} else {
-			e.completionsSinceAccept++
-		}
+	switch eventType {
+	case metrics.EventShown:
+	case metrics.EventAccepted:
+		e.endShownMetrics()
+		e.completionsSinceAccept = 0
+	case metrics.EventDiscarded:
+		e.endShownMetrics()
+	default:
+		e.endShownMetrics()
+		e.completionsSinceAccept++
 	}
 
 	select {
@@ -91,6 +93,11 @@ func (e *Engine) sendMetric(eventType metrics.EventType) {
 	default:
 		logger.Warn("metrics: event queue full, dropping %s event for %s", eventType, event.Info.ID)
 	}
+}
+
+func (e *Engine) endShownMetrics() {
+	e.currentMetrics = metrics.CompletionInfo{}
+	e.currentSnapshot = nil
 }
 
 // classifyScope maps the treesitter node types from the cursor to the root to

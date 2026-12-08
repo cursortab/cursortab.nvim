@@ -10,10 +10,13 @@ import (
 type EventType string
 
 const (
-	EventShown    EventType = "shown"    // Completion was displayed to user
-	EventAccepted EventType = "accepted" // User accepted the completion
-	EventRejected EventType = "rejected" // User explicitly rejected (typed over, pressed escape)
-	EventIgnored  EventType = "ignored"  // Completion was dismissed without action (cursor moved, etc.)
+	EventShown        EventType = "shown"         // Completion was displayed to user
+	EventAccepted     EventType = "accepted"      // User accepted the completion
+	EventTypedThrough EventType = "typed_through" // User typed the whole completion themselves
+	EventRejected     EventType = "rejected"      // User dismissed the completion (Esc)
+	EventTypedOver    EventType = "typed_over"    // User typed text that differs from the completion
+	EventIgnored      EventType = "ignored"       // User moved on (cursor moved, left insert mode, switched file)
+	EventDiscarded    EventType = "discarded"     // Plugin dropped the completion without a user decision
 )
 
 // CompletionInfo holds metadata about a completion for metrics tracking

@@ -12,19 +12,19 @@ import (
 )
 
 // reject cancels all in-flight work and ends what is shown, without caching
-// it as rejected. A shown completion ends with a reject metric, also when
-// only its cursor target is still on screen.
-func (e *Engine) reject() {
+// it as rejected. A shown completion ends with outcome, also when only its
+// cursor target is still on screen.
+func (e *Engine) reject(outcome metrics.EventType) {
 	e.cancelRequest()
 	e.cancelPrefetch()
-	e.toIdle(metrics.EventRejected)
+	e.toIdle(outcome)
 }
 
 // rejectAndRemember rejects and caches the shown completion so similar
 // completions are suppressed for a short TTL.
-func (e *Engine) rejectAndRemember() {
+func (e *Engine) rejectAndRemember(outcome metrics.EventType) {
 	e.rememberRejectedCompletion()
-	e.reject()
+	e.reject(outcome)
 }
 
 // acceptCompletion applies the displayed stage.
@@ -40,7 +40,7 @@ func (e *Engine) acceptCompletion() {
 	e.history.CommitUserEdits(path, e.buffer.Lines(), now)
 	if err := batch.Execute(); err != nil {
 		logger.Error("acceptCompletion: batch execution failed: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 	if !e.syncBuffer() {
@@ -51,14 +51,14 @@ func (e *Engine) acceptCompletion() {
 		EndLineInc: completion.EndLineInc,
 		Lines:      completion.Lines,
 	}, e.buffer.Lines(), now)
-	e.completeCurrentStage()
+	e.completeCurrentStage(metrics.EventAccepted)
 }
 
 // completeCurrentStage moves on once the current stage is in the buffer and
 // the snapshot: it shows the next stage, or after the last one the prefetch
-// or the cursor target of the completion.
-func (e *Engine) completeCurrentStage() {
-	e.sendMetric(metrics.EventAccepted)
+// or the cursor target of the completion. The stage ends with outcome.
+func (e *Engine) completeCurrentStage(outcome metrics.EventType) {
+	e.sendMetric(outcome)
 	// Accept = forward progress; any cached rejections for this file are stale.
 	e.forgetRejectedCompletions(e.buffer.Path())
 	e.clearDisplay()
@@ -93,7 +93,7 @@ func (e *Engine) acceptCursorTarget() {
 	target, manual := e.cursorTarget, e.origin.manual
 	if err := e.buffer.MoveCursor(int(target.LineNumber), true, true); err != nil {
 		logger.Error("acceptCursorTarget: move cursor failed: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 
@@ -148,7 +148,7 @@ func (e *Engine) partialAcceptCompletion() {
 	}
 	if err != nil {
 		logger.Error("partialAcceptCompletion: applying the step failed: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 	if !e.syncBuffer() {
@@ -159,7 +159,7 @@ func (e *Engine) partialAcceptCompletion() {
 	e.history.CommitUserEdits(path, before, now)
 	e.history.CommitPredicted(path, edit.Edit, e.buffer.Lines(), now)
 	e.forgetRejectedCompletions(path)
-	e.rerenderActiveCompletion()
+	e.rerenderActiveCompletion(metrics.EventAccepted)
 }
 
 // partialEdit is one partial accept step.

@@ -269,8 +269,9 @@ func TestTypingThroughManualStreamedStage(t *testing.T) {
 	assert.Equal(t, "line 2 done", h.buf.Lines()[1], "accepted stage")
 }
 
-// Typing all of a streamed stage accepts it: the rejection cache stays empty.
-func TestTypingThroughStreamedStageAcceptsIt(t *testing.T) {
+// Typing all of a streamed stage completes it: it ends as typed through, and
+// the rejection cache stays empty.
+func TestTypingThroughStreamedStageCompletesIt(t *testing.T) {
 	sender := &recordingSender{}
 	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
 	prov := &mockStreamingProvider{mockProvider: newMockProvider(), streams: []*mockCompletionStream{stream}}
@@ -292,7 +293,7 @@ func TestTypingThroughStreamedStageAcceptsIt(t *testing.T) {
 	h.settle()
 	h.eng.Close()
 
-	waitFor(t, func() bool { return sender.find(metrics.EventAccepted) != nil }, "typed-through stage accepted")
+	waitFor(t, func() bool { return sender.find(metrics.EventTypedThrough) != nil }, "typed-through stage completed")
 	assert.Nil(t, sender.find(metrics.EventRejected), "no rejection")
 	assert.Equal(t, 0, len(h.eng.rejectedCompletions), "rejection cache")
 }

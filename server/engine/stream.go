@@ -71,7 +71,7 @@ func (e *Engine) showStreamedStage(stage *text.Stage) {
 	// Suppress before rendering so cached rejections do not flash during
 	// streaming and then disappear when the full stream finalizes.
 	if e.suppressRejectedCompletionForStage(stage, e.origin.manual) {
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 	e.staged = &stagedCompletion{stages: []*text.Stage{stage}}
@@ -94,7 +94,7 @@ func (e *Engine) handleStreamComplete() {
 	e.cancelRequest()
 	if err != nil {
 		logger.Error("stream completion error: %v", err)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 
@@ -120,7 +120,7 @@ func (e *Engine) handleStreamComplete() {
 	// A stage rendered during streaming is live, so a suppressed result is
 	// rejected rather than dropped.
 	if e.suppressRejectedCompletionForStage(stages[0], e.origin.manual) {
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		return
 	}
 	e.staged = &stagedCompletion{stages: stages}

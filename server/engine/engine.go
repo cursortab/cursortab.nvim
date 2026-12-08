@@ -250,7 +250,7 @@ func recoverPanic(what string, cleanup func()) {
 func (e *Engine) safely(what string, f func()) {
 	defer recoverPanic(what, func() {
 		defer recoverPanic("recovery", nil)
-		e.reject()
+		e.reject(metrics.EventDiscarded)
 		e.notifyStateChange(false)
 		e.releaseSettled()
 	})

@@ -1,6 +1,9 @@
 package engine
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // extToLanguage maps file extensions to language identifiers for metrics.
 var extToLanguage = map[string]string{
@@ -67,14 +70,12 @@ func byteOffset(lines []string, row, col int) int {
 	return offset
 }
 
-// lastNonWSChar returns the last non-whitespace character before col.
-func lastNonWSChar(line string, col int) (byte, bool) {
-	for i := col - 1; i >= 0; i-- {
-		if line[i] != ' ' && line[i] != '\t' {
-			return line[i], true
-		}
+// lastRune returns the last character of s, or "" if s is empty.
+func lastRune(s string) string {
+	if r, size := utf8.DecodeLastRuneInString(s); size > 0 {
+		return string(r)
 	}
-	return 0, false
+	return ""
 }
 
 // afterCursorIsWhitespace returns true if all text after the cursor is whitespace.

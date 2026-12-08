@@ -132,15 +132,6 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 		relativePosition = (float64(cursorOffset) + 0.5) / (1.0 + float64(docLen))
 	}
 
-	lastChar := ""
-	if len(prefix) > 0 {
-		lastChar = string(prefix[len(prefix)-1])
-	}
-	lastNWS := ""
-	if nwc, ok := lastNonWSChar(line, col); ok {
-		lastNWS = string(nwc)
-	}
-
 	// Count leading whitespace characters (raw count, not indent units)
 	leadingWS := 0
 	for _, ch := range line {
@@ -200,8 +191,8 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 		LineCount:              len(lines),
 		RelativePosition:       relativePosition,
 		AfterCursorWS:          afterCursorIsWhitespace(lines, row, col),
-		LastChar:               lastChar,
-		LastNonWSChar:          lastNWS,
+		LastChar:               lastRune(prefix),
+		LastNonWSChar:          lastRune(trimmedPrefix),
 		IndentationLevel:       leadingWS,
 		CompletionLines:        completionLines,
 		CompletionAdditions:    e.currentMetrics.Additions,

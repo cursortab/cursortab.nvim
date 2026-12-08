@@ -176,12 +176,13 @@ share it. Each interaction is keyed by its run, the scenario `id` and the cursor
 the run starts at (`fim-row`/`fim-col` for FIM targets), and its step, the
 position of the request within the run. Replay answers the n-th request of a run
 with the interaction of step n when its request body is the recorded one, up to
-key order and the volatile fields of the provider (secrets and request counters,
-listed per provider type in `server/scenario/targets.go`, which recording
-redacts). Cassettes pin a `model_version`; replay fails if it does not match the
-target model (override with `--strict-model=false` for local iteration).
-Cassettes are not the prompt check: the golden prompt tests in
-`server/provider/*/testdata` are.
+key order. Recording redacts the URL and the auth headers, but stores request
+bodies as sent, so a provider must not put secrets in its body. A run that gets
+a response other than 2xx is not recorded: providers turn it into no completion.
+Cassettes pin a `model_version`; replay fails if it does not match the target
+model (override with `--strict-model=false` for local iteration). Cassettes are
+not the prompt check: the golden prompt tests in `server/provider/*/testdata`
+are.
 
 Each target runs with the provider config the plugin gives its user, kept in
 `server/scenario/target_configs.json`; the target overrides only its model and
@@ -271,5 +272,3 @@ changes, and requests at each `request-completion` step, applying the edits on
 1. Implement `SetHTTPTransport(rt http.RoundTripper)` on the provider's HTTP
    client.
 2. Add a case in `BuildProviderForTarget` (`server/scenario/factory.go`).
-3. List the volatile request body fields of the provider, if any, in
-   `volatileFields` (`server/scenario/targets.go`).

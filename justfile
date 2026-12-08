@@ -23,7 +23,7 @@ fmt:
     cd server && gofmt -w .
 
 lint:
-    cd server && test -z "$(deadcode -test ./... | tee /dev/stderr)"
+    cd server && out=$(deadcode -test ./...) && test -z "$out" || { echo "$out"; exit 1; }
 
 # Run the eval harness. Replays cassettes offline, prints the quality report,
 # and writes eval/baseline.json when the metrics improve. On a regression (lower

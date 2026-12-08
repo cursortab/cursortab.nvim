@@ -44,7 +44,7 @@ jobs:
         run: |
           # pin: deadcode@latest (v0.50.0+) requires go >= 1.26, workflow pins go 1.25
           go install golang.org/x/tools/cmd/deadcode@v0.49.0
-          cd server && test -z "$(deadcode -test ./... | tee /dev/stderr)"
+          cd server && out=$(deadcode -test ./...) && test -z "$out" || { echo "$out"; exit 1; }
 
       - name: Eval baseline check
         run: cd server && go run ./eval/cmd/cursortab-eval run --scenarios eval/scenarios --baseline eval/baseline.json --check

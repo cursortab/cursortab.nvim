@@ -428,6 +428,7 @@ func TestDoLineStream_ParsesSSEFieldVariants(t *testing.T) {
 		{"CR line endings", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\r\rdata: [DONE]\r\r"},
 		{"event split over data lines", "data: {\"choices\":\ndata: [{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
 		{"other fields and comments", ": keep-alive\nevent: completion\nid: 7\nretry: 100\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
+		{"no blank line before EOF", "data: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n"},
 		{"comment-only event", ": keep-alive\n\ndata: {\"choices\":[{\"text\":\"a\\nb\\n\"}]}\n\ndata: [DONE]\n\n"},
 	}
 	for _, tt := range tests {
@@ -449,13 +450,13 @@ func TestDoLineStream_ReadsEventsLongerThanABuffer(t *testing.T) {
 	assert.Equal(t, []string{long}, lines, "lines")
 }
 
-func TestDoLineStream_EventCutOffByEOFIsDropped(t *testing.T) {
+func TestDoLineStream_LineCutOffByEOFIsDropped(t *testing.T) {
 	tests := []struct {
 		name string
 		body string
 	}{
 		{"cut off in its data", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: {\"choices\":[{\"te"},
-		{"no blank line after it", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: [DONE]\n"},
+		{"cut off after its complete lines", "data: {\"choices\":[{\"text\":\"a\\n\"}]}\n\ndata: {\"choices\":\ndata: [{\"te"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

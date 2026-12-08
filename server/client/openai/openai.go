@@ -476,13 +476,20 @@ func newSSEReader(r io.Reader) *sseReader {
 	return &sseReader{r: bufio.NewReader(r)}
 }
 
-// next returns the data of the next event, io.EOF after the last one. An
-// event cut off by the end of the stream is dropped.
+// next returns the data of the next event, io.EOF after the last one. The
+// end of the stream may end an event in place of its blank line, but an
+// event with a line cut off by it is dropped.
 func (s *sseReader) next() (string, error) {
 	var data strings.Builder
 	hasData := false
 	for {
 		line, err := s.line()
+		if err == io.EOF && hasData {
+			return data.String(), nil
+		}
+		if err == io.ErrUnexpectedEOF {
+			return "", io.EOF
+		}
 		if err != nil {
 			return "", err
 		}
@@ -504,12 +511,15 @@ func (s *sseReader) next() (string, error) {
 	}
 }
 
-// line returns the next line without its terminator. A line cut off by the
-// end of the stream is not a line.
+// line returns the next line without its terminator, and
+// io.ErrUnexpectedEOF for a line cut off by the end of the stream.
 func (s *sseReader) line() (string, error) {
 	var line []byte
 	for {
 		c, err := s.r.ReadByte()
+		if err == io.EOF && len(line) > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
 		if err != nil {
 			return "", err
 		}

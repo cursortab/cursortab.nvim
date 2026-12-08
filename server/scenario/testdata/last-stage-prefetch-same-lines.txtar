@@ -1,0 +1,57 @@
+The prediction made while the last stage is shown is for the buffer with that stage accepted, so it is shown after it, even when it changes the same lines again.
+provider: scripted
+row: 2
+col: 0
+viewportTop: 1
+viewportBottom: 20
+-- buffer.txt --
+function a() {
+  return 1;
+}
+
+function b() {
+  return 2;
+}
+-- steps --
+respond 1-7
+  | "function a() {"
+  | "  return 10;"
+  | "}"
+  | ""
+  | "function b() {"
+  | "  return 20;"
+  | "}"
+respond 6-6
+  | "  return 200;"
+request-completion manual
+expect shown requests=1
+  display:
+    | modification 2 replace_chars
+accept
+expect hidden target=6 state=HasCursorTarget requests=2
+accept
+expect shown cursor=6:2
+  display:
+    | modification 6 replace_chars
+accept
+expect shown requests=2
+  display:
+    | modification 6 replace_chars
+  buffer:
+    | "function a() {"
+    | "  return 10;"
+    | "}"
+    | ""
+    | "function b() {"
+    | "  return 20;"
+    | "}"
+accept
+expect hidden target=none
+  buffer:
+    | "function a() {"
+    | "  return 10;"
+    | "}"
+    | ""
+    | "function b() {"
+    | "  return 200;"
+    | "}"

@@ -1,4 +1,4 @@
-Correct Python logging decorator — no edits needed at any cursor position.
+Correct Python logging decorator: no edits needed at any cursor position.
 id: suppress-python-decorator
 language: python
 file: decorators.py

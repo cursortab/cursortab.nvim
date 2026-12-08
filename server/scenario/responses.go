@@ -17,18 +17,18 @@ import (
 	"cursortab/types"
 )
 
-// responses holds the edits of the respond steps. Each provider request
+// responses holds the answers of the respond steps. Each provider request
 // takes the oldest one; a request without one gets no edit.
 type responses struct {
 	mu       sync.Mutex
-	edits    []*Edit
+	steps    []Step
 	requests int
 }
 
-func (r *responses) push(edit *Edit) {
+func (r *responses) push(step Step) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.edits = append(r.edits, edit)
+	r.steps = append(r.steps, step)
 }
 
 // next counts a request and returns its edit, or nil.
@@ -36,11 +36,11 @@ func (r *responses) next() *Edit {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requests++
-	if len(r.edits) == 0 {
+	if len(r.steps) == 0 {
 		return nil
 	}
-	edit := r.edits[0]
-	r.edits = r.edits[1:]
+	edit := r.steps[0].Edit
+	r.steps = r.steps[1:]
 	return edit
 }
 
@@ -48,6 +48,20 @@ func (r *responses) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.requests
+}
+
+// unused returns an error naming the respond steps no request took.
+func (r *responses) unused() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.steps) == 0 {
+		return nil
+	}
+	lines := make([]string, len(r.steps))
+	for i, step := range r.steps {
+		lines[i] = strconv.Itoa(step.Line)
+	}
+	return fmt.Errorf("respond at line %s answered no request", strings.Join(lines, ", "))
 }
 
 // scriptedProvider answers each request with the next respond edit as an

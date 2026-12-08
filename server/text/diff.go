@@ -411,7 +411,7 @@ func handleModificationsWithMapping(deletedLines, insertedLines []string,
 		return
 	}
 
-	// Unequal number of lines — best-score matching using combined scoring
+	// Unequal number of lines: best-score matching using combined scoring
 	// (prefix match + Levenshtein similarity), then emit modifications/deletions/additions.
 	// We collect all candidate pairs and assign from highest score to lowest so
 	// the globally best match wins, rather than whichever deleted line iterates first.

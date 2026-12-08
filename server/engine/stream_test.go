@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"cursortab/assert"
+	"cursortab/metrics"
 	"cursortab/types"
 )
 
@@ -76,11 +78,9 @@ func TestRequestAfterAcceptDuringStreamDropsTheStream(t *testing.T) {
 	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{
 		CursorTarget: &types.CursorPredictionTarget{LineNumber: 10, ShouldRetrigger: true},
 	})
-	prefetch := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
-	close(prefetch.lines)
 	next := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
 	close(next.lines)
-	h, prov := newStreamHarness(t, stream, prefetch, next)
+	h, prov := newStreamHarness(t, stream, next)
 	streamFirstStage(t, h, stream)
 	h.post("accept")
 	waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
@@ -89,14 +89,11 @@ func TestRequestAfterAcceptDuringStreamDropsTheStream(t *testing.T) {
 	h.buf.lines[1], h.buf.row, h.buf.col = "line twox", 2, 9
 	h.buf.mu.Unlock()
 	h.post("text_changed")
-	// Settle waits for the stream, so the debounce fires by the clock.
-	waitFor(t, func() bool {
-		h.clock.Advance(50 * time.Millisecond)
-		return prov.calls() == 3
-	}, "new request")
-	snapshot := h.settle()
+	h.handled()
 	close(stream.lines)
+	snapshot := h.settle() // The debounce of the typing requests
 
+	assert.Equal(t, 2, prov.calls(), "new request")
 	assert.Equal(t, "Idle", snapshot.State, "stream dropped")
 	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
 	assert.Equal(t, 0, h.buf.target, "no cursor target")
@@ -160,4 +157,200 @@ func TestStreamingPrefetch(t *testing.T) {
 
 		assert.Equal(t, 0, h.buf.target, "interrupted prefetch not used")
 	})
+}
+
+// streamLines sends lines to stream and waits until a stage is displayed
+// while the stream continues.
+func streamLines(t *testing.T, h *harness, stream *mockCompletionStream, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		stream.lines <- line
+	}
+	waitFor(t, func() bool { _, shown, _ := h.buf.display(); return shown }, "stage displayed while streaming")
+}
+
+// The rest of a stream whose stage was accepted is the next prediction. Typing
+// or Esc makes it stale, like any prediction of the buffer before them.
+func TestUserActionDropsStreamAfterAccept(t *testing.T) {
+	final := slices.Clone(streamBuffer)
+	final[1], final[3] = "line two", "line four"
+	for _, action := range []string{"type", "esc"} {
+		t.Run(action, func(t *testing.T) {
+			stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{Completion: &types.Completion{
+				StartLine: 1, EndLineInc: 12, Lines: final,
+			}})
+			h, _ := newStreamHarness(t, stream)
+			streamFirstStage(t, h, stream)
+			h.post("accept")
+			waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
+
+			switch action {
+			case "type":
+				h.buf.mu.Lock()
+				h.buf.lines = slices.Clone(h.buf.lines)
+				h.buf.lines[3], h.buf.row, h.buf.col = "line 4x", 4, 7
+				h.buf.mu.Unlock()
+				h.post("text_changed")
+			case "esc":
+				h.post("esc")
+			}
+			h.handled()
+			for _, line := range final[6:] {
+				stream.lines <- line
+			}
+			close(stream.lines)
+			snapshot := h.settle()
+
+			_, shown, target := h.buf.display()
+			assert.False(t, shown, "nothing displayed")
+			assert.Equal(t, 0, target, "no cursor target")
+			assert.Nil(t, snapshot.StagedLines, "nothing staged")
+			if action == "type" {
+				assert.Equal(t, "line 4x", h.buf.Lines()[3], "typing kept")
+			}
+		})
+	}
+}
+
+// The rest of a stream whose first stage was accepted shows the rest of its
+// edit, also when the stage changed the number of lines.
+func TestAcceptDuringStreamWithLineCountChange(t *testing.T) {
+	old := []string{"a", "b", "c", "d", "e", "f"}
+	final := []string{"new", "a", "b", "c", "d", "e", "f changed"}
+	stream := newMockCompletionStream(0, old, &types.CompletionResponse{Completion: &types.Completion{
+		StartLine: 1, EndLineInc: 6, Lines: final,
+	}})
+	prov := &mockStreamingProvider{mockProvider: newMockProvider(), streams: []*mockCompletionStream{stream}}
+	h := newHarness(t, newMockBuffer(old...), prov)
+	h.post("trigger_completion")
+	streamLines(t, h, stream, final[:6]...)
+
+	h.post("accept")
+	waitFor(t, func() bool { return len(h.buf.Lines()) == 7 }, "first stage applied")
+	stream.lines <- final[6]
+	close(stream.lines)
+	h.settle()
+	for i := 0; i < 3 && h.status().State != "Idle"; i++ {
+		h.send("accept")
+	}
+
+	assert.Equal(t, final, h.buf.Lines(), "buffer after accepting the whole stream")
+}
+
+// Typing that follows a streamed stage keeps it shown, as for any completion,
+// also when the user asked for it after rejecting the same one.
+func TestTypingThroughManualStreamedStage(t *testing.T) {
+	streamed := []string{"line 1", "line 2 done", "line 3", "line 4", "line 5", "line 6"}
+	rejected := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	manual := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	h, _ := newStreamHarness(t, rejected, manual)
+	h.post("trigger_completion")
+	streamLines(t, h, rejected, streamed...)
+	h.post("esc")
+	h.handled()
+	close(rejected.lines)
+	h.settle()
+
+	h.post("trigger_completion")
+	streamLines(t, h, manual, streamed...)
+	h.buf.mu.Lock()
+	h.buf.lines = slices.Clone(h.buf.lines)
+	h.buf.lines[1], h.buf.row, h.buf.col = "line 2 ", 2, 7
+	h.buf.mu.Unlock()
+	h.post("text_changed")
+	h.handled()
+	close(manual.lines)
+	snapshot := h.settle()
+
+	_, shown, _ := h.buf.display()
+	assert.Equal(t, "HasCompletion", snapshot.State, "stage still shown")
+	assert.True(t, shown, "stage displayed")
+	h.send("accept")
+	assert.Equal(t, "line 2 done", h.buf.Lines()[1], "accepted stage")
+}
+
+// Typing all of a streamed stage accepts it: the rejection cache stays empty.
+func TestTypingThroughStreamedStageAcceptsIt(t *testing.T) {
+	sender := &recordingSender{}
+	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	prov := &mockStreamingProvider{mockProvider: newMockProvider(), streams: []*mockCompletionStream{stream}}
+	h := newHarness(t, newMockBuffer(streamBuffer...), prov, func(d *Deps, _ *Config) { d.Metrics = sender })
+	h.post("text_changed")
+	waitFor(t, func() bool {
+		h.clock.Advance(50 * time.Millisecond)
+		return h.status().State == "StreamingCompletion"
+	}, "debounced request streams")
+	streamLines(t, h, stream, "line 1", "line 2 done", "line 3", "line 4", "line 5", "line 6")
+
+	h.buf.mu.Lock()
+	h.buf.lines = slices.Clone(h.buf.lines)
+	h.buf.lines[1], h.buf.row, h.buf.col = "line 2 done", 2, 11
+	h.buf.mu.Unlock()
+	h.post("text_changed")
+	h.handled()
+	close(stream.lines)
+	h.settle()
+	h.eng.Close()
+
+	waitFor(t, func() bool { return sender.find(metrics.EventAccepted) != nil }, "typed-through stage accepted")
+	assert.Nil(t, sender.find(metrics.EventRejected), "no rejection")
+	assert.Equal(t, 0, len(h.eng.rejectedCompletions), "rejection cache")
+}
+
+// Partial accept during streaming stops the stream and accepts part of the
+// rendered stage.
+func TestPartialAcceptDuringStream(t *testing.T) {
+	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	h, _ := newStreamHarness(t, stream)
+	h.post("trigger_completion")
+	streamLines(t, h, stream, "line 1", "line 2 is done", "line 3", "line 4", "line 5", "line 6")
+
+	h.post("partial_accept")
+	h.handled()
+	close(stream.lines)
+	snapshot := h.settle()
+
+	assert.Equal(t, "line 2 ", h.buf.Lines()[1], "first word accepted")
+	assert.Equal(t, "HasCompletion", snapshot.State, "rest shown")
+	h.send("accept")
+	assert.Equal(t, "line 2 is done", h.buf.Lines()[1], "rest accepted")
+}
+
+// Accept before the stream rendered anything does nothing: the stream goes on
+// and ends like any other.
+func TestAcceptBeforeStreamedStage(t *testing.T) {
+	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	h, _ := newStreamHarness(t, stream)
+	h.post("trigger_completion")
+	waitFor(t, func() bool { return h.status().State == "StreamingCompletion" }, "streaming")
+
+	h.post("accept")
+	h.handled()
+	close(stream.lines)
+	snapshot := h.settle()
+
+	assert.Equal(t, "Idle", snapshot.State, "stream ended without a completion")
+	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
+}
+
+// Once the engine settled, no provider request is left running: each request
+// was answered or cancelled.
+func TestSettledEngineHoldsNoRequest(t *testing.T) {
+	final := slices.Clone(streamBuffer)
+	final[1], final[3] = "line two", "line four"
+	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{Completion: &types.Completion{
+		StartLine: 1, EndLineInc: 12, Lines: final,
+	}})
+	prefetch := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	h, prov := newStreamHarness(t, stream, prefetch)
+	streamFirstStage(t, h, stream)
+	h.post("accept")
+	waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
+	h.handled()
+
+	close(stream.lines)
+	h.settle()
+
+	assert.Equal(t, 0, prov.live(), "running requests")
+	close(prefetch.lines)
 }

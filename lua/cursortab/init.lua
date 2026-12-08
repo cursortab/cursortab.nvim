@@ -1,30 +1,42 @@
--- Main entry point for cursortab.nvim
--- Import all modules
+local buffer = require("cursortab.buffer")
 local config = require("cursortab.config")
-local daemon = require("cursortab.daemon")
+local server = require("cursortab.server")
 local events = require("cursortab.events")
 local ui = require("cursortab.ui")
 
 ---@class CursortabModule
 local M = {}
 
--- RPC callback functions (called from Go daemon)
--- These must remain globally accessible for the RPC interface
+-- The server calls the on_* functions over RPC through require("cursortab").
 
 ---RPC callback: called when completion is rejected
 function M.on_reject()
-	-- Clear awaiting flag in case we were waiting for a completion
-	events.clear_awaiting_completion()
+	events.on_accept_handled()
 	ui.close_all()
 end
 
----Accept current completion/prediction if available.
----@return boolean accepted
+---RPC callback: the server handled an accept, whether or not it changed
+---anything.
+function M.on_accept_handled()
+	events.on_accept_handled()
+end
+
+---Accept the shown completion, or jump to the shown cursor target.
+---@return boolean accepted false when nothing is shown
 function M.accept()
 	return events.accept()
 end
 
----Check if cursortab is mid-completion (for other plugins to suppress their menus).
+---Accept the next word (end-of-line completion) or line (multi-line
+---completion) of the shown completion.
+---@return boolean accepted false when no completion is shown
+function M.partial_accept()
+	return events.partial_accept()
+end
+
+---True from an accept until the server handled it, and then while the
+---buffer and the cursor stay as cursortab's edit left them, so other
+---completion plugins can keep their menus closed meanwhile.
 ---@return boolean
 function M.is_completing()
 	return events.is_completing()
@@ -38,7 +50,7 @@ end
 ---@param status CursortabEngineStatus
 function M.on_state_change(status)
 	-- Return the RPC response before subscribers run: the engine waits for it,
-	-- so a callback that restarts the daemon would otherwise wait on itself.
+	-- so a callback that restarts the server would otherwise wait on itself.
 	vim.schedule(function()
 		vim.api.nvim_exec_autocmds("User", {
 			pattern = "CursortabStateChanged",
@@ -47,56 +59,78 @@ function M.on_state_change(status)
 	end)
 end
 
+---@class CursortabRenderResult
+---@field shown boolean
+---@field stale boolean|nil Rendered for a buffer or text the user changed since, whose event follows
+---@field error string|nil Why rendering failed
+
+-- Whether a render for buffer bufnr at text tick is for the current text. A
+-- render for older text would show at the wrong place: the change sent its
+-- text event, which the server handles next.
+---@param bufnr integer
+---@param tick integer
+---@return boolean
+local function current(bufnr, tick)
+	return bufnr == vim.api.nvim_get_current_buf() and tick == buffer.text_tick(bufnr)
+end
+
 ---RPC callback: called when completion is ready
----@param diff_result DiffResult Completion diff result from Go daemon
+---@param diff_result DiffResult Completion diff result from the Go server
+---@return CursortabRenderResult
 function M.on_completion_ready(diff_result)
-	-- Clear the awaiting flag now that we've received the completion
-	events.clear_awaiting_completion()
-	-- A completion computed for older buffer content would render at the wrong
-	-- place. The edit that made it stale is already on its way to the daemon.
-	if diff_result.bufnr ~= vim.api.nvim_get_current_buf() or diff_result.changedtick ~= vim.b.changedtick then
-		return
+	if not current(diff_result.bufnr, diff_result.tick) then
+		ui.close_all()
+		return { shown = false, stale = true }
 	end
-	ui.show_completion(diff_result)
+	local shown, err = ui.show_completion(diff_result)
+	return { shown = shown, error = err }
 end
 
 ---RPC callback: called when cursor prediction is ready
----@param line_num integer Predicted line number (1-indexed)
-function M.on_cursor_prediction_ready(line_num)
-	ui.show_cursor_prediction(line_num)
+---@param target {line: integer, id: integer, bufnr: integer, tick: integer} Predicted line (1-indexed), display id, buffer and text tick
+---@return CursortabRenderResult
+function M.on_cursor_prediction_ready(target)
+	if not current(target.bufnr, target.tick) then
+		ui.close_all()
+		return { shown = false, stale = true }
+	end
+	local shown, err = ui.show_cursor_prediction(target)
+	return { shown = shown, error = err }
 end
-
--- Public API functions for users
 
 ---Toggle cursortab functionality on/off
 function M.toggle()
-	local enabled = not daemon.is_enabled()
-	daemon.set_enabled(enabled)
+	local enabled = not server.is_enabled()
+	server.set_enabled(enabled)
 
 	if enabled then
 		vim.notify("Cursortab enabled", vim.log.levels.INFO)
 	else
 		vim.notify("Cursortab disabled", vim.log.levels.INFO)
-		-- Clear all completions and predictions when disabling
 		events.clear_all_completions()
 	end
 end
 
----Show cursortab log file in a floating window
-function M.show_log()
-	local cfg = config.get()
-	local log_path = cfg.state_dir .. "/cursortab.log"
+-- Path of the log of this Neovim, or nil after a warning when there is none.
+---@return string|nil
+local function log_path()
+	local path = server.log_path()
+	if vim.fn.filereadable(path) == 0 then
+		vim.notify("No cursortab log at " .. path, vim.log.levels.WARN)
+		return nil
+	end
+	return path
+end
 
-	-- Check if log file exists
-	if vim.fn.filereadable(log_path) == 0 then
-		vim.notify("Log file not found: " .. log_path, vim.log.levels.WARN)
+---Show the log of this Neovim in a new tab
+function M.show_log()
+	local path = log_path()
+	if not path then
 		return
 	end
 
-	-- Read the log file content
-	local lines = vim.fn.readfile(log_path)
+	local lines = vim.fn.readfile(path)
 
-	-- Create scratch window using UI module
 	ui.create_scratch_window("Cursortab Log", lines, {
 		filetype = "log",
 		move_to_end = true,
@@ -106,19 +140,13 @@ function M.show_log()
 	vim.notify("Showing cursortab log", vim.log.levels.INFO)
 end
 
----Clear cursortab log file
+---Clear the log of this Neovim
 function M.clear_log()
-	local cfg = config.get()
-	local log_path = cfg.state_dir .. "/cursortab.log"
-
-	-- Check if log file exists
-	if vim.fn.filereadable(log_path) == 0 then
-		vim.notify("Log file not found: " .. log_path, vim.log.levels.WARN)
+	local path = log_path()
+	if not path then
 		return
 	end
-
-	-- Clear the log file by writing empty content
-	vim.fn.writefile({}, log_path)
+	vim.fn.writefile({}, path)
 
 	vim.notify("Cursortab log cleared", vim.log.levels.INFO)
 end
@@ -128,23 +156,20 @@ function M.status()
 	vim.cmd("checkhealth cursortab")
 end
 
----Restart the cursortab daemon. Other editors reconnect to the new one.
+---Restart the server with the current configuration and environment.
 function M.restart()
-	vim.notify("Restarting cursortab daemon...", vim.log.levels.INFO)
 	events.clear_all_completions()
-	daemon.restart(function()
-		vim.notify("Cursortab daemon restarted", vim.log.levels.INFO)
+	server.restart(function()
+		vim.notify("Cursortab restarted", vim.log.levels.INFO)
 	end)
 end
 
 ---Setup cursortab with user configuration
 ---@param user_config table|nil User configuration overrides
 function M.setup(user_config)
-	-- Setup configuration
 	local cfg = config.setup(user_config)
-	daemon.set_enabled(cfg.enabled)
+	server.set_enabled(cfg.enabled)
 
-	-- Create user commands
 	vim.api.nvim_create_user_command("CursortabToggle", function()
 		M.toggle()
 	end, { desc = "Toggle Cursortab functionality" })
@@ -163,35 +188,32 @@ function M.setup(user_config)
 
 	vim.api.nvim_create_user_command("CursortabRestart", function()
 		M.restart()
-	end, { desc = "Restart cursortab daemon" })
+	end, { desc = "Restart the cursortab server with the current configuration" })
 
-	-- Setup highlight groups
 	config.setup_highlights()
 
-	-- Set up highlight namespace
-	vim.api.nvim_set_hl_ns(daemon.get_namespace_id())
+	vim.api.nvim_set_hl_ns(server.get_namespace_id())
 
-	-- Setup events and autocommands
 	events.setup()
 
-	-- Patch completion plugins after all plugins have loaded
+	-- Once every plugin has loaded, so nvim-cmp and blink.cmp are set up.
 	vim.schedule(function()
 		M._patch_completion_plugins()
 	end)
 
-	-- A lost connection leaves no completion or engine state behind.
-	daemon.set_disconnect_handler(function()
+	-- A server that exits leaves no completion or engine state behind.
+	server.set_disconnect_handler(function()
 		M.on_reject()
 		M.on_state_change({ state = "Idle", pending = false })
 	end)
 
-	-- Start the daemon (non-blocking)
 	vim.defer_fn(function()
-		daemon.start()
+		server.start()
 	end, 0)
 end
 
--- Wrap a completion plugin's enabled function to return false while cursortab is completing
+-- Wrap a completion plugin's enabled option or function to return false
+-- while cursortab is completing
 ---@param original any
 ---@return function
 local function wrap_enabled(original)
@@ -209,12 +231,27 @@ local function wrap_enabled(original)
 	end
 end
 
--- Patch nvim-cmp to suppress during cursortab completion
+-- Patch nvim-cmp and blink.cmp to suppress their menus during cursortab
+-- completion. blink.cmp asks is_enabled() since v2, and its config module's
+-- enabled() before; both read the user's option when called.
 function M._patch_completion_plugins()
 	local ok_cmp, cmp = pcall(require, "cmp")
 	if ok_cmp and cmp.get_config and vim.is_callable(cmp.setup) then
 		local cmp_config = cmp.get_config()
 		cmp.setup({ enabled = wrap_enabled(cmp_config.enabled) })
+	end
+
+	local ok_blink, blink = pcall(require, "blink.cmp")
+	if not ok_blink or type(blink) ~= "table" then
+		return
+	end
+	if type(blink.is_enabled) == "function" then
+		blink.is_enabled = wrap_enabled(blink.is_enabled)
+		return
+	end
+	local ok_blink_config, blink_config = pcall(require, "blink.cmp.config")
+	if ok_blink_config and type(blink_config) == "table" and type(blink_config.enabled) == "function" then
+		blink_config.enabled = wrap_enabled(blink_config.enabled)
 	end
 end
 

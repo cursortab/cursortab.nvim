@@ -200,3 +200,26 @@ func TestAcceptForgetsRejections(t *testing.T) {
 		assert.True(t, requestAgain(h, prov, rejected, "text_changed"), "rejected completion shown again")
 	})
 }
+
+// The rejection cache keeps the latest rejections of each file.
+func TestRejectionCacheKeepsLatestPerFile(t *testing.T) {
+	lines := numbered(60, "line %d")
+	completion := func(line int) *types.Completion {
+		return &types.Completion{StartLine: line, EndLineInc: line, Lines: []string{fmt.Sprintf("line %d changed", line)}}
+	}
+	h, prov := showCompletion(t, completion(1), lines, 1, 0)
+	h.send("esc")
+	for i := 1; i <= rejectedCompletionMaxPerFile; i++ {
+		line := 1 + 6*i
+		h.buf.row = line
+		prov.push(completion(line))
+		h.send("trigger_completion")
+		h.send("esc")
+	}
+
+	h.buf.row = 1
+	assert.True(t, requestAgain(h, prov, completion(1), "text_changed"), "oldest rejection forgotten")
+	h.send("esc")
+	h.buf.row = 1 + 6*rejectedCompletionMaxPerFile
+	assert.False(t, requestAgain(h, prov, completion(h.buf.row), "text_changed"), "latest rejection kept")
+}

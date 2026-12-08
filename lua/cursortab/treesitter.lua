@@ -27,6 +27,9 @@ local import_types = {
 -- Number of top-level nodes scanned for imports.
 local max_import_scan = 500
 
+-- Number of siblings of the enclosing scope visited on each side.
+local max_sibling_scan = 200
+
 ---Get treesitter scope context around the cursor position.
 ---@param bufnr integer Buffer number
 ---@param row integer 1-indexed cursor row
@@ -48,7 +51,6 @@ function M.get_context(bufnr, row, col, max_siblings)
 		return nil
 	end
 
-	-- Walk up to find enclosing scope
 	local enclosing = nil
 	local node = cursor_node ---@type TSNode?
 	while node do
@@ -67,8 +69,9 @@ function M.get_context(bufnr, row, col, max_siblings)
 	end
 
 	-- Collect the max_siblings scope nodes nearest to the enclosing scope,
-	-- walking outward from it so the cost does not grow with the file. They
-	-- are returned in source order.
+	-- walking outward from it over at most max_sibling_scan siblings on each
+	-- side, so the cost does not grow with the file. They are returned in
+	-- source order.
 	local siblings = {}
 	if enclosing then
 		local function symbol(n)
@@ -78,8 +81,13 @@ function M.get_context(bufnr, row, col, max_siblings)
 			local name = name_node and vim.treesitter.get_node_text(name_node, bufnr) or ""
 			return { name = name, signature = line, line = s_row + 1 }
 		end
+		local budget = { [true] = max_sibling_scan, [false] = max_sibling_scan }
 		local function next_scope(n, forward)
 			repeat
+				if budget[forward] == 0 then
+					return nil
+				end
+				budget[forward] = budget[forward] - 1
 				if forward then
 					n = n:next_sibling()
 				else

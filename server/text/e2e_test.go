@@ -23,6 +23,7 @@ var updateAll = flag.Bool("update", false, "update all expected golden files")
 var update multiStringFlag
 var verifyAll = flag.Bool("verify-all", false, "mark all passing test cases as verified")
 var verify multiStringFlag
+var report = flag.Bool("report", false, "write the HTML report to testdata/report.html")
 
 func init() {
 	flag.Var(&update, "update-only", "update expected for specific test cases (can be repeated)")
@@ -93,131 +94,36 @@ func writeTxtarFixture(path string, params fixtureParams, oldBytes, newBytes []b
 }
 
 type maxLinesResult struct {
-	MaxLines           int
-	ApplyPass          bool
-	ApplyLines         []string
-	PartialAcceptPass  bool
-	PartialAcceptLines []string
+	MaxLines   int
+	ApplyPass  bool
+	ApplyLines []string
 }
 
 type fixtureResult struct {
-	Name              string
-	OldText           string
-	NewText           string
-	Params            fixtureParams
-	Expected          []map[string]any
-	BatchActual       []map[string]any
-	IncrementalActual []map[string]any
-	BatchPass         bool
-	IncrementalPass   bool
-	MaxLinesResults   []maxLinesResult
-	Verified          bool
+	Name            string
+	OldText         string
+	NewText         string
+	Params          fixtureParams
+	Expected        []map[string]any
+	Actual          []map[string]any
+	Pass            bool
+	MaxLinesResults []maxLinesResult
+	Verified        bool
 }
 
-// testBuffer simulates Neovim's buffer for apply verification.
-type testBuffer struct {
-	lines []string
-}
-
-// applyStage simulates nvim_buf_set_lines for a stage.
-func (b *testBuffer) applyStage(stage *Stage) {
-	b.lines = stage.Apply(b.lines)
-}
-
-// partialAcceptStage simulates Ctrl+Right partial acceptance for a stage.
-// Mirrors the engine's partialAcceptCompletion → rerenderPartial loop.
-// Stages with deletions fall back to full apply since partial accept cannot
-// delete lines (the user would press Tab instead of Ctrl+Right).
-func (b *testBuffer) partialAcceptStage(stage *Stage) {
-	// Partial accept only works for same-line-count modifications and append_chars.
-	// Stages that add or remove lines require full batch apply (Tab).
-	if stage.LineDelta() != 0 || stage.IsInsertion() {
-		b.applyStage(stage)
-		return
+// applyAll applies stages in order to a copy of lines, shifting the remaining
+// stages after each one as the engine does, and returns the resulting buffer.
+func applyAll(lines []string, stages []*Stage) []string {
+	stages = copyStages(stages)
+	buf := slices.Clone(lines)
+	for i, stage := range stages {
+		buf = stage.Apply(buf)
+		ShiftAfter(stages[i+1:], stage)
 	}
-
-	startLine := stage.BufferStart
-	completionLines := append([]string{}, stage.Lines...)
-	groups := make([]*Group, len(stage.Groups))
-	for i, g := range stage.Groups {
-		cp := *g
-		groups[i] = &cp
-	}
-
-	maxIter := len(completionLines)*20 + 100
-	for iter := 0; iter < maxIter && len(completionLines) > 0 && len(groups) > 0; iter++ {
-		firstGroup := groups[0]
-
-		if firstGroup.RenderHint == "append_chars" {
-			lineIdx := firstGroup.BufferLine - 1
-			if lineIdx < 0 || lineIdx >= len(b.lines) {
-				break
-			}
-			currentLine := b.lines[lineIdx]
-			targetLine := completionLines[0]
-
-			if len(currentLine) >= len(targetLine) {
-				if len(completionLines) <= 1 {
-					return
-				}
-				completionLines = completionLines[1:]
-				startLine++
-			} else {
-				remainingGhost := targetLine[len(currentLine):]
-				acceptLen := FindNextWordBoundary(remainingGhost)
-				b.lines[lineIdx] = currentLine + remainingGhost[:acceptLen]
-
-				if len(b.lines[lineIdx]) >= len(targetLine) {
-					if len(completionLines) <= 1 {
-						return
-					}
-					completionLines = completionLines[1:]
-					startLine++
-				}
-			}
-		} else {
-			firstLine := completionLines[0]
-			if startLine > len(b.lines) {
-				newLines := make([]string, 0, len(b.lines)+1)
-				newLines = append(newLines, b.lines[:startLine-1]...)
-				newLines = append(newLines, firstLine)
-				newLines = append(newLines, b.lines[startLine-1:]...)
-				b.lines = newLines
-			} else {
-				b.lines[startLine-1] = firstLine
-			}
-
-			if len(completionLines) <= 1 {
-				return
-			}
-			completionLines = completionLines[1:]
-			startLine++
-		}
-
-		// Recompute diff and groups (mirrors rerenderPartial)
-		endLineInc := startLine + len(completionLines) - 1
-		var originalLines []string
-		for i := startLine; i <= endLineInc && i-1 < len(b.lines); i++ {
-			originalLines = append(originalLines, b.lines[i-1])
-		}
-
-		diffResult := ComputeDiff(JoinLines(originalLines), JoinLines(completionLines))
-		groups = GroupChanges(diffResult.ChangesMap())
-		for _, g := range groups {
-			g.BufferLine = startLine + g.StartLine - 1
-		}
-	}
+	return buf
 }
 
-// advanceOffsets shifts the remaining stages after stages[appliedIdx] was
-// applied.
-func advanceOffsets(stages []*Stage, appliedIdx int) {
-	ShiftAfter(stages[appliedIdx+1:], stages[appliedIdx])
-}
-
-// --- Shared helpers ---
-
-// copyStages deep-copies a slice of stages for apply simulation.
+// copyStages deep-copies stages so applying them leaves the originals intact.
 func copyStages(stages []*Stage) []*Stage {
 	copies := make([]*Stage, len(stages))
 	for i, s := range stages {
@@ -227,21 +133,13 @@ func copyStages(stages []*Stage) []*Stage {
 			gCopy := *g
 			cp.Groups[j] = &gCopy
 		}
+		if s.CursorTarget != nil {
+			target := *s.CursorTarget
+			cp.CursorTarget = &target
+		}
 		copies[i] = &cp
 	}
 	return copies
-}
-
-func slicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func toJSON(t *testing.T, v any) string {
@@ -332,25 +230,26 @@ func loadFixtures(t *testing.T, e2eDir string) []fixture {
 
 // --- Pipeline runners ---
 
-func runBatchPipeline(oldLines, newLines []string, params fixtureParams) []map[string]any {
-	oldText := JoinLines(oldLines)
-	newText := JoinLines(newLines)
-	diff := ComputeDiff(oldText, newText)
+// proximityThreshold is the proximity threshold the fixtures are staged with.
+const proximityThreshold = 10
 
-	result := CreateStages(&StagingParams{
-		Diff:               diff,
-		CursorRow:          params.CursorRow,
-		CursorCol:          params.CursorCol,
-		ViewportTop:        params.ViewportTop,
-		ViewportBottom:     params.ViewportBottom,
+func createStages(f fixture, threshold, maxLines int) *StagingResult {
+	return CreateStages(&StagingParams{
+		Diff:               ComputeDiff(JoinLines(f.OldLines), JoinLines(f.NewLines)),
+		CursorRow:          f.Params.CursorRow,
+		CursorCol:          f.Params.CursorCol,
+		ViewportBottom:     f.Params.ViewportBottom,
 		BaseLineOffset:     1,
-		ProximityThreshold: 10,
-		AvailableWidth:     params.AvailableWidth,
-		NewLines:           newLines,
-		OldLines:           oldLines,
+		ProximityThreshold: threshold,
+		MaxLines:           maxLines,
+		AvailableWidth:     f.Params.AvailableWidth,
+		NewLines:           f.NewLines,
+		OldLines:           f.OldLines,
 		FilePath:           "test.txt",
 	})
+}
 
+func luaStages(result *StagingResult) []map[string]any {
 	var lua []map[string]any
 	if result != nil {
 		for _, stage := range result.Stages {
@@ -360,71 +259,82 @@ func runBatchPipeline(oldLines, newLines []string, params fixtureParams) []map[s
 	return lua
 }
 
-func runIncrementalPipeline(oldLines, newLines []string, params fixtureParams) []map[string]any {
-	builder := NewIncrementalStageBuilder(
-		oldLines,
-		1,
-		10,
-		0,
-		params.ViewportTop, params.ViewportBottom,
-		params.CursorRow, params.CursorCol,
-		"test.txt",
-		params.AvailableWidth,
-	)
-	for _, line := range newLines {
-		builder.AddLine(line)
-	}
-	result := builder.Finalize()
-
-	var lua []map[string]any
-	if result != nil {
-		for _, stage := range result.Stages {
-			lua = append(lua, ToLuaFormat(stage, stage.BufferStart))
-		}
-	}
-	return lua
+func runBatchPipeline(f fixture) []map[string]any {
+	return luaStages(createStages(f, proximityThreshold, 0))
 }
 
 // --- Tests ---
 
+func requireCursorInBounds(t *testing.T, f fixture) {
+	t.Helper()
+	if f.Params.CursorRow < 1 || f.Params.CursorRow > len(f.OldLines) {
+		t.Fatalf("cursorRow %d out of bounds (%d lines)", f.Params.CursorRow, len(f.OldLines))
+	}
+}
+
 func TestBatchPipeline(t *testing.T) {
 	for _, f := range loadFixtures(t, "testdata") {
 		t.Run(f.Name, func(t *testing.T) {
-			if f.Params.CursorRow < 1 || f.Params.CursorRow > len(f.OldLines) {
-				t.Fatalf("cursorRow %d out of bounds (%d lines)", f.Params.CursorRow, len(f.OldLines))
-			}
-
-			actual := runBatchPipeline(f.OldLines, f.NewLines, f.Params)
+			requireCursorInBounds(t, f)
+			actual := runBatchPipeline(f)
 			assert.Equal(t, toJSON(t, f.Expected), toJSON(t, actual), "batch output mismatch")
 		})
 	}
 }
 
+// Streaming new.txt line by line, as the engine does, shows at most one stage
+// before the stream ends. That stage is one of the stages the full completion
+// is staged into, so what the user sees mid-stream is what they get once it
+// finishes. Without a stage shown mid-stream, the final stages are the batch
+// stages.
 func TestIncrementalPipeline(t *testing.T) {
 	for _, f := range loadFixtures(t, "testdata") {
 		t.Run(f.Name, func(t *testing.T) {
-			if f.Params.CursorRow < 1 || f.Params.CursorRow > len(f.OldLines) {
-				t.Fatalf("cursorRow %d out of bounds (%d lines)", f.Params.CursorRow, len(f.OldLines))
-			}
+			requireCursorInBounds(t, f)
+			for _, threshold := range []int{1, 3, proximityThreshold} {
+				for maxLines := range 13 {
+					label := fmt.Sprintf("threshold=%d maxLines=%d", threshold, maxLines)
+					builder := NewIncrementalStageBuilder(
+						f.OldLines, 1, threshold, maxLines,
+						f.Params.ViewportBottom,
+						f.Params.CursorRow, f.Params.CursorCol,
+						"test.txt", f.Params.AvailableWidth,
+					)
+					var streamed []string
+					for _, line := range f.NewLines {
+						if stage := builder.AddLine(line); stage != nil {
+							streamed = append(streamed, toJSON(t, ToLuaFormat(stage, stage.BufferStart)))
+						}
+					}
 
-			actual := runIncrementalPipeline(f.OldLines, f.NewLines, f.Params)
-			assert.Equal(t, toJSON(t, f.Expected), toJSON(t, actual), "incremental output mismatch")
+					final := luaStages(builder.Finalize())
+					assert.LessOrEqual(t, len(streamed), 1, label+": stages shown while streaming")
+					if len(streamed) == 0 {
+						assert.Equal(t, toJSON(t, luaStages(createStages(f, threshold, maxLines))), toJSON(t, final), label+": final stages match batch")
+					}
+					finalJSON := make([]string, len(final))
+					for i, stage := range final {
+						finalJSON[i] = toJSON(t, stage)
+					}
+					for _, stage := range streamed {
+						if !slices.Contains(finalJSON, stage) {
+							t.Errorf("%s: streamed stage is not one of the final stages:\n%s", label, stage)
+						}
+					}
+				}
+			}
 		})
 	}
 }
 
-func TestApplyWithMaxLines(t *testing.T) {
-	maxLinesValues := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 1000}
+var maxLinesValues = []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 1000}
 
+func TestApplyWithMaxLines(t *testing.T) {
 	for _, f := range loadFixtures(t, "testdata") {
 		t.Run(f.Name, func(t *testing.T) {
-			if f.Params.CursorRow < 1 || f.Params.CursorRow > len(f.OldLines) {
-				t.Fatalf("cursorRow %d out of bounds (%d lines)", f.Params.CursorRow, len(f.OldLines))
-			}
-
+			requireCursorInBounds(t, f)
 			for _, maxLines := range maxLinesValues {
-				verifyApplyWithMaxLines(t, f.OldLines, f.NewLines,
-					JoinLines(f.OldLines), JoinLines(f.NewLines), f.Params, maxLines)
+				verifyApplyWithMaxLines(t, f, maxLines)
 			}
 		})
 	}
@@ -444,7 +354,7 @@ func TestE2EUpdate(t *testing.T) {
 			continue
 		}
 		t.Run(f.Name, func(t *testing.T) {
-			actual := runBatchPipeline(f.OldLines, f.NewLines, f.Params)
+			actual := runBatchPipeline(f)
 			newDSL := formatExpected(actual)
 			oldDSL := formatExpected(f.Expected)
 			if newDSL == oldDSL {
@@ -475,9 +385,7 @@ func TestE2EVerify(t *testing.T) {
 				continue
 			}
 			t.Run(f.Name, func(t *testing.T) {
-				batchLua := runBatchPipeline(f.OldLines, f.NewLines, f.Params)
-				incLua := runIncrementalPipeline(f.OldLines, f.NewLines, f.Params)
-				if toJSON(t, batchLua) != toJSON(t, f.Expected) || toJSON(t, incLua) != toJSON(t, f.Expected) {
+				if toJSON(t, runBatchPipeline(f)) != toJSON(t, f.Expected) {
 					t.Errorf("cannot verify %s: output does not match expected", f.Name)
 					return
 				}
@@ -506,9 +414,12 @@ func TestE2EVerify(t *testing.T) {
 }
 
 func TestE2EReport(t *testing.T) {
+	if !*report {
+		t.Skip("no -report flag")
+	}
+
 	e2eDir := "testdata"
-	manifestPath := filepath.Join(e2eDir, "verified.json")
-	manifest := loadVerifiedManifest(manifestPath)
+	manifest := loadVerifiedManifest(filepath.Join(e2eDir, "verified.json"))
 	var fixtures []fixtureResult
 
 	for _, f := range loadFixtures(t, e2eDir) {
@@ -516,112 +427,47 @@ func TestE2EReport(t *testing.T) {
 			continue
 		}
 
-		batchLua := runBatchPipeline(f.OldLines, f.NewLines, f.Params)
-		incLua := runIncrementalPipeline(f.OldLines, f.NewLines, f.Params)
-
-		batchJSON := toJSON(t, batchLua)
-		incJSON := toJSON(t, incLua)
-		expectedJSON := toJSON(t, f.Expected)
-
+		actual := runBatchPipeline(f)
 		hash := sha256Hex([]byte(formatExpected(f.Expected)))
-		verified := manifest[f.Name] == hash
 
-		maxLinesValues := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 1000}
 		var mlResults []maxLinesResult
 		for _, ml := range maxLinesValues {
-			mlResults = append(mlResults, verifyApplyWithMaxLines(t,
-				f.OldLines, f.NewLines,
-				JoinLines(f.OldLines), JoinLines(f.NewLines),
-				f.Params, ml))
+			mlResults = append(mlResults, verifyApplyWithMaxLines(t, f, ml))
 		}
 
 		fixtures = append(fixtures, fixtureResult{
-			Name:              f.Name,
-			OldText:           string(f.Old),
-			NewText:           string(f.New),
-			Params:            f.Params,
-			Expected:          f.Expected,
-			BatchActual:       batchLua,
-			IncrementalActual: incLua,
-			BatchPass:         batchJSON == expectedJSON,
-			IncrementalPass:   incJSON == expectedJSON,
-			MaxLinesResults:   mlResults,
-			Verified:          verified,
+			Name:            f.Name,
+			OldText:         string(f.Old),
+			NewText:         string(f.New),
+			Params:          f.Params,
+			Expected:        f.Expected,
+			Actual:          actual,
+			Pass:            toJSON(t, actual) == toJSON(t, f.Expected),
+			MaxLinesResults: mlResults,
+			Verified:        manifest[f.Name] == hash,
 		})
 	}
 
 	reportPath := filepath.Join(e2eDir, "report.html")
-	if err := generateReport(fixtures, reportPath); err != nil {
-		t.Logf("failed to generate report: %v", err)
-	} else {
-		t.Logf("report: %s", reportPath)
-	}
+	assert.NoError(t, generateReport(fixtures, reportPath), "generate report")
+	t.Logf("report: %s", reportPath)
 }
 
-// verifyApplyWithMaxLines runs apply and partial-accept verification for a given MaxLines value.
-func verifyApplyWithMaxLines(t *testing.T, oldLines, newLines []string, oldText, newText string, params fixtureParams, maxLines int) maxLinesResult {
+// verifyApplyWithMaxLines applies the stages created with maxLines to old.txt
+// one after another and checks that the buffer ends up as new.txt.
+func verifyApplyWithMaxLines(t *testing.T, f fixture, maxLines int) maxLinesResult {
 	t.Helper()
 
-	diff := ComputeDiff(oldText, newText)
-	result := CreateStages(&StagingParams{
-		Diff:               diff,
-		CursorRow:          params.CursorRow,
-		CursorCol:          params.CursorCol,
-		ViewportTop:        params.ViewportTop,
-		ViewportBottom:     params.ViewportBottom,
-		BaseLineOffset:     1,
-		ProximityThreshold: 10,
-		MaxLines:           maxLines,
-		AvailableWidth:     params.AvailableWidth,
-		NewLines:           newLines,
-		OldLines:           oldLines,
-		FilePath:           "test.txt",
-	})
-
-	mlr := maxLinesResult{
-		MaxLines:          maxLines,
-		ApplyPass:         true,
-		PartialAcceptPass: true,
-	}
-
+	mlr := maxLinesResult{MaxLines: maxLines, ApplyPass: true}
+	result := createStages(f, proximityThreshold, maxLines)
 	if result == nil || len(result.Stages) == 0 {
 		return mlr
 	}
 
-	label := "default"
-	if maxLines > 0 {
-		label = fmt.Sprintf("maxLines=%d", maxLines)
+	mlr.ApplyLines = applyAll(f.OldLines, result.Stages)
+	if !slices.Equal(mlr.ApplyLines, f.NewLines) {
+		mlr.ApplyPass = false
+		t.Errorf("apply result mismatch (maxLines=%d, %d stages):\n  got:  %v\n  want: %v", maxLines, len(result.Stages), mlr.ApplyLines, f.NewLines)
 	}
-
-	// Apply verification
-	{
-		buf := &testBuffer{lines: append([]string{}, oldLines...)}
-		stages := copyStages(result.Stages)
-		for i := range stages {
-			buf.applyStage(stages[i])
-			advanceOffsets(stages, i)
-		}
-		mlr.ApplyLines = buf.lines
-		if !slicesEqual(mlr.ApplyLines, newLines) {
-			mlr.ApplyPass = false
-			t.Errorf("apply result mismatch (%s, %d stages):\n  got:  %v\n  want: %v", label, len(result.Stages), mlr.ApplyLines, newLines)
-		}
-	}
-
-	// Partial accept verification
-	{
-		buf := &testBuffer{lines: append([]string{}, oldLines...)}
-		stages := copyStages(result.Stages)
-		for i := range stages {
-			buf.partialAcceptStage(stages[i])
-			advanceOffsets(stages, i)
-		}
-		mlr.PartialAcceptLines = buf.lines
-		if !slicesEqual(mlr.PartialAcceptLines, newLines) {
-			mlr.PartialAcceptPass = false
-			t.Errorf("partial accept result mismatch (%s, %d stages):\n  got:  %v\n  want: %v", label, len(result.Stages), mlr.PartialAcceptLines, newLines)
-		}
-	}
-
 	return mlr
 }

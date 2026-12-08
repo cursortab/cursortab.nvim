@@ -1,0 +1,26 @@
+Waiting keeps a shown completion. Esc hides it and puts the cursor on the last typed character, and in normal mode a move past the end of a line stops on its last character.
+row: 2
+col: 2
+viewportTop: 1
+viewportBottom: 20
+-- buffer.txt --
+function add(a, b) {
+  
+}
+-- steps --
+respond 2-2
+  | "  return a + b;"
+type "r"
+expect shown state=HasCompletion requests=1 cursor=2:3
+  display:
+    | modification 2 append_chars
+wait 200ms
+expect shown state=HasCompletion requests=1 cursor=2:3
+reject
+expect hidden target=none state=Idle requests=1 cursor=2:2
+move 1:40
+expect hidden state=Idle requests=1 cursor=1:19
+  buffer:
+    | "function add(a, b) {"
+    | "  r"
+    | "}"

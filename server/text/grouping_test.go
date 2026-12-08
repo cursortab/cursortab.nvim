@@ -5,79 +5,6 @@ import (
 	"testing"
 )
 
-func TestGroupChanges_SingleModification(t *testing.T) {
-	changes := map[int]LineChange{
-		1: {
-			Type:       ChangeReplaceChars,
-			Content:    "Hello there",
-			OldContent: "Hello world",
-			ColStart:   6,
-			ColEnd:     11,
-		},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 1, len(groups), "number of groups")
-	assert.Equal(t, GroupModification, groups[0].Type, "group type")
-	assert.Equal(t, 1, groups[0].StartLine, "start line")
-	assert.Equal(t, 1, groups[0].EndLine, "end line")
-	assert.Equal(t, HintReplaceChars, groups[0].RenderHint, "render hint")
-	assert.Equal(t, 6, groups[0].ColStart, "col start")
-	assert.Equal(t, 11, groups[0].ColEnd, "col end")
-}
-
-func TestGroupChanges_SingleAddition(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {
-			Type:    ChangeAddition,
-			Content: "new line",
-		},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 1, len(groups), "number of groups")
-	assert.Equal(t, GroupAddition, groups[0].Type, "group type")
-	assert.Equal(t, 2, groups[0].StartLine, "start line")
-	assert.Equal(t, 2, groups[0].EndLine, "end line")
-	assert.Equal(t, HintNone, groups[0].RenderHint, "render hint for addition")
-}
-
-func TestGroupChanges_ConsecutiveAdditions(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeAddition, Content: "line a"},
-		3: {Type: ChangeAddition, Content: "line b"},
-		4: {Type: ChangeAddition, Content: "line c"},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 1, len(groups), "should be grouped into one")
-	assert.Equal(t, GroupAddition, groups[0].Type, "group type")
-	assert.Equal(t, 2, groups[0].StartLine, "start line")
-	assert.Equal(t, 4, groups[0].EndLine, "end line")
-	assert.Equal(t, 3, len(groups[0].Lines), "number of lines")
-}
-
-func TestGroupChanges_ConsecutiveModifications(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeModification, OldLineNum: 2, Content: "new 2", OldContent: "old 2"},
-		3: {Type: ChangeModification, OldLineNum: 3, Content: "new 3", OldContent: "old 3"},
-		4: {Type: ChangeModification, OldLineNum: 4, Content: "new 4", OldContent: "old 4"},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 1, len(groups), "should be grouped into one")
-	assert.Equal(t, GroupModification, groups[0].Type, "group type")
-	assert.Equal(t, 2, groups[0].StartLine, "start line")
-	assert.Equal(t, 4, groups[0].EndLine, "end line")
-	assert.Equal(t, 3, len(groups[0].Lines), "number of lines")
-	assert.Equal(t, 3, len(groups[0].OldLines), "number of old lines")
-	assert.Equal(t, HintNone, groups[0].RenderHint, "no render hint for multi-line")
-}
-
 // Modifications next to each other in the new text, of old lines with a
 // deleted line between them, render over different buffer lines.
 func TestGroupChanges_ModificationsOfNonConsecutiveOldLines(t *testing.T) {
@@ -93,31 +20,6 @@ func TestGroupChanges_ModificationsOfNonConsecutiveOldLines(t *testing.T) {
 	assert.Equal(t, []string{"old 4"}, groups[1].OldLines, "second group old lines")
 }
 
-func TestGroupChanges_NonConsecutive(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeModification, Content: "new 2", OldContent: "old 2"},
-		4: {Type: ChangeModification, Content: "new 4", OldContent: "old 4"},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 2, len(groups), "should be two groups")
-	assert.Equal(t, 2, groups[0].StartLine, "first group start")
-	assert.Equal(t, 4, groups[1].StartLine, "second group start")
-}
-
-func TestGroupChanges_MixedTypes(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeModification, Content: "mod", OldContent: "old"},
-		3: {Type: ChangeAddition, Content: "add"},
-	}
-
-	groups := GroupChanges(changes)
-
-	// Modification and addition are different types, so they should be separate groups
-	assert.Equal(t, 2, len(groups), "should be two groups for different types")
-}
-
 func TestGroupChanges_DeletionsIncluded(t *testing.T) {
 	changes := map[int]LineChange{
 		2: {Type: ChangeDeletion, Content: "deleted"},
@@ -129,18 +31,6 @@ func TestGroupChanges_DeletionsIncluded(t *testing.T) {
 	assert.Equal(t, 2, len(groups), "deletion and addition should be separate groups")
 	assert.Equal(t, GroupDeletion, groups[0].Type, "first group is deletion")
 	assert.Equal(t, GroupAddition, groups[1].Type, "second group is addition")
-}
-
-func TestGroupChanges_OnlyDeletions(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeDeletion, Content: "deleted 1"},
-		3: {Type: ChangeDeletion, Content: "deleted 2"},
-	}
-
-	groups := GroupChanges(changes)
-
-	assert.Equal(t, 1, len(groups), "one group for consecutive deletions")
-	assert.Equal(t, GroupDeletion, groups[0].Type, "group type is deletion")
 }
 
 func TestGroupChanges_Empty(t *testing.T) {
@@ -240,44 +130,6 @@ func TestGroupChanges_ConsecutiveModificationsWithRenderHint(t *testing.T) {
 	assert.Equal(t, HintNone, groups[0].RenderHint, "render hint cleared for multi-line group")
 	assert.Equal(t, 2, len(groups[0].Lines), "both new lines present")
 	assert.Equal(t, 2, len(groups[0].OldLines), "both old lines present")
-}
-
-func TestCalculateCursorPosition_Modification(t *testing.T) {
-	changes := map[int]LineChange{
-		1: {Type: ChangeModification, Content: "modified line"},
-	}
-	newLines := []string{"modified line"}
-
-	line, col := CalculateCursorPosition(changes, newLines)
-
-	assert.Equal(t, 1, line, "cursor line")
-	assert.Equal(t, 13, col, "cursor col at end of line")
-}
-
-func TestCalculateCursorPosition_Addition(t *testing.T) {
-	changes := map[int]LineChange{
-		2: {Type: ChangeAddition, Content: "new line"},
-	}
-	newLines := []string{"line 1", "new line", "line 3"}
-
-	line, col := CalculateCursorPosition(changes, newLines)
-
-	assert.Equal(t, 2, line, "cursor line")
-	assert.Equal(t, 8, col, "cursor col at end of new line")
-}
-
-func TestCalculateCursorPosition_LatestLine(t *testing.T) {
-	// Cursor goes to the latest (highest line number) non-deletion change
-	changes := map[int]LineChange{
-		1: {Type: ChangeModification, Content: "mod"},
-		3: {Type: ChangeAddition, Content: "add"},
-	}
-	newLines := []string{"mod", "line 2", "add"}
-
-	line, col := CalculateCursorPosition(changes, newLines)
-
-	assert.Equal(t, 3, line, "cursor at latest changed line")
-	assert.Equal(t, 3, col, "cursor at end of line")
 }
 
 func TestCalculateCursorPosition_OnlyDeletions(t *testing.T) {

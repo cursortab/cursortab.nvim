@@ -33,13 +33,24 @@ type mockBuffer struct {
 	pathOnSync     string // Next Sync renames the buffer to this path
 	diagnostics    *types.Diagnostics
 	treesitter     *types.TreesitterContext
-	executeErr     error // Error of applying a displayed completion
+	executeErr     error   // Error of applying a displayed completion
+	moveErr        error   // Error of moving the cursor
+	syncErrs       []error // Results of the next Syncs, in order
+	syncPanics     bool
+	hidden         bool // The editor shows no render, as after a change it did not report yet
+	mode           string
+
+	// tick is the text tick of tickLines, which it bumps once lines differ.
+	tick      int
+	tickLines []string
 
 	diagnosticsCalls int
 	treesitterCalls  int
+	acceptsAnswered  int
 	renders          int  // Completions displayed
 	shown            bool // A completion is displayed
 	target           int  // Line of the displayed cursor target, 0 for none
+	displayID        int  // Display id of what is shown, 0 for nothing
 }
 
 func newMockBuffer(lines ...string) *mockBuffer {
@@ -52,12 +63,24 @@ func newMockBuffer(lines ...string) *mockBuffer {
 		path:           "test.go",
 		viewportTop:    1,
 		viewportBottom: 50,
+		tick:           1,
+		tickLines:      slices.Clone(lines),
 	}
 }
 
 func (b *mockBuffer) Sync() (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.syncPanics {
+		panic("sync bug")
+	}
+	if len(b.syncErrs) > 0 {
+		err := b.syncErrs[0]
+		b.syncErrs = b.syncErrs[1:]
+		if err != nil {
+			return false, err
+		}
+	}
 	switched := b.switchOnSync
 	b.switchOnSync = false
 	if b.pathOnSync != "" {
@@ -67,6 +90,24 @@ func (b *mockBuffer) Sync() (bool, error) {
 }
 
 func (b *mockBuffer) WorkspacePath() string { return "/workspace" }
+
+func (b *mockBuffer) ID() int { return 1 }
+
+func (b *mockBuffer) Tick() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.textTick()
+}
+
+// textTick returns the text tick of lines, as Neovim counts changes: tests
+// change lines directly, so a change shows when the lines are read.
+func (b *mockBuffer) textTick() int {
+	if !slices.Equal(b.lines, b.tickLines) {
+		b.tick++
+		b.tickLines = slices.Clone(b.lines)
+	}
+	return b.tick
+}
 
 // Modified defaults to true so completions are not suppressed in tests.
 func (b *mockBuffer) Modified() bool { return !b.unmodified }
@@ -119,23 +160,30 @@ func (b *mockBuffer) TreesitterSymbols(row int, col int, maxSiblings int) *types
 
 func (b *mockBuffer) CursorScopes() []string { return nil }
 
-func (b *mockBuffer) PrepareCompletion(startLine, endLineInc int, lines []string, groups []*text.Group) buffer.Batch {
+func (b *mockBuffer) PrepareCompletion(id, startLine, endLineInc int, lines []string, groups []*text.Group) (buffer.Batch, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.renders++
-	b.shown = true
-	b.target = 0
-	return &mockApplyBatch{buf: b, edit: history.Edit{
+	batch := &mockApplyBatch{buf: b, tick: b.textTick(), edit: history.Edit{
 		StartLine:  startLine,
 		EndLineInc: endLineInc,
 		Lines:      slices.Clone(lines),
 	}}
+	if b.hidden {
+		return batch, false
+	}
+	b.renders++
+	b.shown = true
+	b.target = 0
+	b.displayID = id
+	return batch, true
 }
 
 // mockApplyBatch applies an edit the way nvim_buf_set_lines does: the range
-// must lie in the buffer and must not end before it starts.
+// must lie in the buffer and must not end before it starts. Like the Neovim
+// batch, it fails once the text changed since it was rendered.
 type mockApplyBatch struct {
 	buf  *mockBuffer
+	tick int
 	edit history.Edit
 }
 
@@ -145,6 +193,9 @@ func (m *mockApplyBatch) Execute() error {
 	defer b.mu.Unlock()
 	if b.executeErr != nil {
 		return b.executeErr
+	}
+	if b.textTick() != m.tick {
+		return fmt.Errorf("the buffer changed since the edit was computed")
 	}
 	b.shown = false
 	return b.apply(m.edit)
@@ -162,11 +213,16 @@ func (b *mockBuffer) apply(edit history.Edit) error {
 	return nil
 }
 
-func (b *mockBuffer) ShowCursorTarget(line int) {
+func (b *mockBuffer) ShowCursorTarget(id, line int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.hidden {
+		return false
+	}
 	b.shown = false
 	b.target = line
+	b.displayID = id
+	return true
 }
 
 func (b *mockBuffer) ClearUI() {
@@ -174,11 +230,24 @@ func (b *mockBuffer) ClearUI() {
 	defer b.mu.Unlock()
 	b.shown = false
 	b.target = 0
+	b.displayID = 0
+}
+
+func (b *mockBuffer) FinishAccept() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.acceptsAnswered++
 }
 
 func (b *mockBuffer) MoveCursor(line int, center, mark bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.moveErr != nil {
+		return b.moveErr
+	}
+	if line < 1 || line > len(b.lines) {
+		return fmt.Errorf("cursor position outside buffer: line %d of %d", line, len(b.lines))
+	}
 	b.row = line
 	b.col = len(b.lines[line-1]) - len(strings.TrimLeft(b.lines[line-1], " \t"))
 	return nil
@@ -199,15 +268,23 @@ func (b *mockBuffer) AppendText(line int, txt string) error {
 func (b *mockBuffer) SetLines(edit history.Edit) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.apply(edit)
+	if err := b.apply(edit); err != nil {
+		return err
+	}
+	b.row, b.col = edit.StartLine, 0
+	if n := len(edit.Lines); n > 0 {
+		b.row, b.col = edit.StartLine+n-1, len(edit.Lines[n-1])
+	}
+	b.row = max(1, min(b.row, len(b.lines)))
+	return nil
 }
 
-// position returns the cursor and buffer size as the editor reports them
-// with each event.
-func (b *mockBuffer) position() buffer.Position {
+// editorState returns the editor state as the editor reports it with each
+// event. An accept names what is shown.
+func (b *mockBuffer) editorState() buffer.EditorState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	pos := buffer.Position{Row: b.row, Col: b.col}
+	pos := buffer.EditorState{Row: b.row, Col: b.col, Buf: 1, Tick: b.textTick(), Mode: b.mode, Shown: b.displayID}
 	for i, line := range b.lines {
 		if i < b.row-1 {
 			pos.Offset += len(line) + 1
@@ -220,7 +297,7 @@ func (b *mockBuffer) position() buffer.Position {
 
 // mockProvider answers each request with the next queued response, or an
 // empty one once the queue is empty, and with err when set. Both are taken
-// when the request starts.
+// when the request starts. With panics set, a request panics instead.
 type mockProvider struct {
 	mu               sync.Mutex
 	kind             CompletionKind
@@ -228,6 +305,7 @@ type mockProvider struct {
 	materials        ctx.Materials
 	responses        []*types.CompletionResponse
 	err              error
+	panics           bool
 	// gate, when set, holds each request until a value arrives, also when
 	// the request is cancelled, like a provider that answers late.
 	gate   chan struct{}
@@ -241,9 +319,14 @@ func newMockProvider() *mockProvider {
 
 // push queues a response with completion.
 func (p *mockProvider) push(completion *types.Completion) {
+	p.respond(&types.CompletionResponse{Completion: completion})
+}
+
+// respond queues response.
+func (p *mockProvider) respond(response *types.CompletionResponse) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.responses = append(p.responses, &types.CompletionResponse{Completion: completion})
+	p.responses = append(p.responses, response)
 }
 
 // hold makes requests wait for release until the test ends.
@@ -255,6 +338,27 @@ func (p *mockProvider) hold(t *testing.T) {
 // release lets one held request answer.
 func (p *mockProvider) release() {
 	p.gate <- struct{}{}
+}
+
+// tryRelease lets a held request answer, if one is waiting.
+func (p *mockProvider) tryRelease() {
+	select {
+	case p.gate <- struct{}{}:
+	default:
+	}
+}
+
+// live returns the number of request contexts that are not done.
+func (p *mockProvider) live() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, c := range p.ctxs {
+		if c.Err() == nil {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *mockProvider) calls() int {
@@ -277,7 +381,7 @@ func (p *mockProvider) Complete(c context.Context, input ctx.CompletionInput) (*
 	p.mu.Lock()
 	p.inputs = append(p.inputs, input)
 	p.ctxs = append(p.ctxs, c)
-	gate, err := p.gate, p.err
+	gate, err, panics := p.gate, p.err, p.panics
 	resp := &types.CompletionResponse{}
 	if len(p.responses) > 0 {
 		resp = p.responses[0]
@@ -287,6 +391,9 @@ func (p *mockProvider) Complete(c context.Context, input ctx.CompletionInput) (*
 	if gate != nil {
 		<-gate
 	}
+	if panics {
+		panic("provider bug")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +401,8 @@ func (p *mockProvider) Complete(c context.Context, input ctx.CompletionInput) (*
 }
 
 // mockStreamingProvider streams the queued streams, and falls back to the
-// batch responses once none is left.
+// batch responses once none is left, as a provider that cannot stream a
+// request does.
 type mockStreamingProvider struct {
 	*mockProvider
 	streams []*mockCompletionStream
@@ -304,9 +412,10 @@ func (p *mockStreamingProvider) StreamCompletion(c context.Context, input ctx.Co
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.streams) == 0 {
-		return nil, fmt.Errorf("no stream left")
+		return nil, nil
 	}
 	p.inputs = append(p.inputs, input)
+	p.ctxs = append(p.ctxs, c)
 	s := p.streams[0]
 	p.streams = p.streams[1:]
 	return s, nil
@@ -502,14 +611,21 @@ func (h *harness) published(status types.EngineStatus) bool {
 	return slices.Contains(h.statuses, status)
 }
 
-// post sends editor events without waiting.
+// post sends editor events without waiting. Entering and leaving insert
+// mode switch the mode the editor reports.
 func (h *harness) post(events ...string) {
 	h.t.Helper()
 	for _, name := range events {
 		if EventTypeFromString(name) == "" {
 			h.t.Fatalf("unknown editor event %q", name)
 		}
-		h.eng.HandleEditorEvent(name, h.buf.position())
+		switch name {
+		case "insert_enter":
+			h.buf.setMode("i")
+		case "insert_leave":
+			h.buf.setMode("n")
+		}
+		h.eng.HandleEditorEvent(name, h.buf.editorState())
 	}
 }
 
@@ -518,6 +634,13 @@ func (h *harness) send(events ...string) Snapshot {
 	h.t.Helper()
 	h.post(events...)
 	return h.settle()
+}
+
+// handled waits until the engine took every posted event. Events are handled
+// in order, so whatever the test does next reaches the engine after them.
+func (h *harness) handled() {
+	h.t.Helper()
+	waitFor(h.t, func() bool { return len(h.eng.events) == 0 }, "posted events taken")
 }
 
 func (h *harness) settle() Snapshot {
@@ -542,6 +665,26 @@ func waitFor(t *testing.T, cond func() bool, label string) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func (b *mockBuffer) setMode(mode string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.mode = mode
+}
+
+// displayedID returns the display id of what is shown, 0 for nothing.
+func (b *mockBuffer) displayedID() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.displayID
+}
+
+// answered returns the number of accepts the engine answered.
+func (b *mockBuffer) answered() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.acceptsAnswered
 }
 
 // display returns what the buffer displays: the completions rendered so far,

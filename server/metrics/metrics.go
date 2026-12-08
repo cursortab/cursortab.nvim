@@ -81,7 +81,7 @@ func NewMultiSender(senders ...Sender) *MultiSender {
 }
 
 func (m *MultiSender) SendMetric(ctx context.Context, event Event) {
-	// First sender runs synchronously (provider — fast, important).
+	// First sender runs synchronously (provider: fast, important).
 	// Additional senders run as fire-and-forget goroutines so slow
 	// senders (e.g. HTTP) don't block the metrics channel.
 	if len(m.senders) > 0 {

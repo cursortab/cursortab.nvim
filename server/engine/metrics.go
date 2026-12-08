@@ -28,7 +28,7 @@ var actionAbbrev = map[types.UserActionType]string{
 // when no provider metrics ID is available (e.g. streaming completions). A
 // completion shown again, after typing, a partial accept or the end of its
 // stream, keeps the metrics of its first show.
-func (e *Engine) recordMetricsShown(info *types.MetricsInfo, manual bool) {
+func (e *Engine) recordMetricsShown(info *types.MetricsInfo) {
 	if !e.currentMetrics.ShownAt.IsZero() {
 		return
 	}
@@ -39,9 +39,8 @@ func (e *Engine) recordMetricsShown(info *types.MetricsInfo, manual bool) {
 		e.currentMetrics.ID = info.ID
 		e.currentMetrics.Additions = info.Additions
 		e.currentMetrics.Deletions = info.Deletions
-	} else if e.display.hasCompletion() {
+	} else if comp := e.display.completion; comp != nil {
 		// Estimate additions/deletions from completion line counts
-		comp := e.display.current()
 		bufferLines := e.buffer.Lines()
 		origCount := 0
 		for i := comp.StartLine; i <= comp.EndLineInc && i-1 < len(bufferLines); i++ {
@@ -55,7 +54,7 @@ func (e *Engine) recordMetricsShown(info *types.MetricsInfo, manual bool) {
 		}
 	}
 
-	e.currentSnapshot = e.captureSnapshot(manual)
+	e.currentSnapshot = e.captureSnapshot()
 	e.sendMetric(metrics.EventShown)
 }
 
@@ -116,7 +115,7 @@ func classifyScope(signature string) string {
 	}
 }
 
-func (e *Engine) captureSnapshot(manual bool) *metrics.Snapshot {
+func (e *Engine) captureSnapshot() *metrics.Snapshot {
 	current := e.buildCurrentSnapshot(completionInputOptions{})
 	fileContext := e.buildFileContextSnapshot(ctx.Materials{ctx.EditHistory{}, ctx.UserActions{}})
 	lines := current.File.Lines
@@ -163,8 +162,8 @@ func (e *Engine) captureSnapshot(manual bool) *metrics.Snapshot {
 	}
 
 	completionLines := 0
-	if e.display.hasCompletion() {
-		completionLines = len(e.display.current().Lines)
+	if e.display.completion != nil {
+		completionLines = len(e.display.completion.Lines)
 	}
 
 	editCount, predictedEditRatio, timeSinceLastEditMs := metricsDiffStatsFromSnapshot(fileContext, e.config.MaxDiffTokens)
@@ -180,8 +179,8 @@ func (e *Engine) captureSnapshot(manual bool) *metrics.Snapshot {
 	}
 
 	stageIndex := 0
-	if e.stagedCompletion != nil {
-		stageIndex = e.stagedCompletion.CurrentIdx
+	if e.staged != nil {
+		stageIndex = e.staged.current
 	}
 
 	cursorTargetDistance := 0
@@ -208,11 +207,11 @@ func (e *Engine) captureSnapshot(manual bool) *metrics.Snapshot {
 		CompletionAdditions:    e.currentMetrics.Additions,
 		CompletionDeletions:    e.currentMetrics.Deletions,
 		CompletionSource:       source,
-		ManuallyTriggered:      manual,
+		ManuallyTriggered:      e.origin.manual,
 		Provider:               e.config.ProviderName,
 		StageIndex:             stageIndex,
 		CursorTargetDistance:   cursorTargetDistance,
-		IsPrefetched:           e.readyPrefetch() != nil,
+		IsPrefetched:           e.origin.prefetched,
 		TimeSinceLastEditMs:    timeSinceLastEditMs,
 		TypingSpeed:            typingSpeed,
 		RecentActions:          recentActions,
@@ -302,16 +301,27 @@ func metricsRecentActions(actions []*types.UserAction) []string {
 	return recentActions
 }
 
-// metricSendTimeout bounds the delivery of one metrics event.
-const metricSendTimeout = 10 * time.Second
+// metricSendTimeout bounds the delivery of one metrics event, and
+// metricsDrainTimeout the delivery of the queue when the engine closes. The
+// drain ends before Neovim kills a job that did not exit 2s after stopping it.
+const (
+	metricSendTimeout   = 10 * time.Second
+	metricsDrainTimeout = 1500 * time.Millisecond
+)
 
-// metricsWorker delivers metrics events in order. It outlives the engine:
-// shutdown closes the queue, and the worker sends what is left, so outcomes
-// of the last completion still arrive after the editor disconnects.
+// metricsWorker delivers metrics events in order. It outlives the engine
+// loop: shutdown closes the queue, and the worker sends what is left, so
+// outcomes of the last completion still arrive.
 func (e *Engine) metricsWorker() {
+	defer close(e.metricsDone)
 	for event := range e.metricsCh {
-		ctx, cancel := context.WithTimeout(context.Background(), metricSendTimeout)
-		e.metricSender.SendMetric(ctx, event)
-		cancel()
+		e.deliverMetric(event)
 	}
+}
+
+func (e *Engine) deliverMetric(event metrics.Event) {
+	defer recoverPanic("metrics delivery", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), metricSendTimeout)
+	defer cancel()
+	e.metricSender.SendMetric(ctx, event)
 }

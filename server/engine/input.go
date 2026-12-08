@@ -6,11 +6,11 @@ import (
 	"cursortab/ctx"
 )
 
+// completionInputOptions describe a buffer other than the current one, as
+// it will be after an accept.
 type completionInputOptions struct {
-	lines             []string
-	cursorRow         int
-	cursorCol         int
-	hasCursorOverride bool
+	lines     []string // The buffer lines; the current ones when nil
+	cursorRow int      // The cursor, at the start of this row; the current one when 0
 }
 
 func (e *Engine) buildContextSourceInput(opts completionInputOptions, requirements ctx.Materials) ctx.ContextSourceInput {
@@ -36,11 +36,9 @@ func (e *Engine) buildCurrentSnapshot(opts completionInputOptions) ctx.CurrentSn
 	if lines == nil {
 		lines = e.buffer.Lines()
 	}
-	row := e.buffer.Row()
-	col := e.buffer.Col()
-	if opts.hasCursorOverride {
-		row = opts.cursorRow
-		col = opts.cursorCol
+	row, col := e.buffer.Row(), e.buffer.Col()
+	if opts.cursorRow > 0 {
+		row, col = opts.cursorRow, 0
 	}
 	return ctx.CurrentSnapshot{
 		WorkspacePath: e.buffer.WorkspacePath(),

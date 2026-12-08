@@ -20,7 +20,7 @@ func TestTextEditForCharGroupAppend(t *testing.T) {
 	assert.Equal(t, 2, edit.row, "row")
 	assert.Equal(t, 5, edit.startCol, "start col")
 	assert.Equal(t, 5, edit.endCol, "end col")
-	assert.Equal(t, " world", string(edit.replacement), "replacement")
+	assert.Equal(t, " world", edit.replacement, "replacement")
 }
 
 func TestTextEditForCharGroupReplace(t *testing.T) {
@@ -37,7 +37,7 @@ func TestTextEditForCharGroupReplace(t *testing.T) {
 	assert.Equal(t, 0, edit.row, "row")
 	assert.Equal(t, 6, edit.startCol, "start col")
 	assert.Equal(t, 11, edit.endCol, "end col")
-	assert.Equal(t, "there", string(edit.replacement), "replacement")
+	assert.Equal(t, "there", edit.replacement, "replacement")
 }
 
 func TestTextEditForCharGroupDelete(t *testing.T) {
@@ -54,7 +54,7 @@ func TestTextEditForCharGroupDelete(t *testing.T) {
 	assert.Equal(t, 0, edit.row, "row")
 	assert.Equal(t, 5, edit.startCol, "start col")
 	assert.Equal(t, 11, edit.endCol, "end col")
-	assert.Equal(t, "", string(edit.replacement), "replacement")
+	assert.Equal(t, "", edit.replacement, "replacement")
 }
 
 func TestTextEditForCharGroupReplaceUsesUTF8Boundaries(t *testing.T) {
@@ -70,7 +70,7 @@ func TestTextEditForCharGroupReplaceUsesUTF8Boundaries(t *testing.T) {
 	assert.True(t, ok, "replace should use text edit")
 	assert.Equal(t, len("Hello "), edit.startCol, "start col")
 	assert.Equal(t, len("Hello 🎉"), edit.endCol, "end col")
-	assert.Equal(t, "🚀", string(edit.replacement), "replacement")
+	assert.Equal(t, "🚀", edit.replacement, "replacement")
 }
 
 func TestCharLevelTextEditsRejectsStructuralGroups(t *testing.T) {
@@ -87,34 +87,27 @@ func TestCharLevelTextEditsRejectsStructuralGroups(t *testing.T) {
 func TestRelativeToWorkspace(t *testing.T) {
 	tests := []struct {
 		name          string
-		absolutePath  string
+		path          string
 		workspacePath string
 		want          string
 	}{
-		{
-			name:          "file in workspace",
-			absolutePath:  "/home/user/project/src/main.go",
-			workspacePath: "/home/user/project",
-			want:          "src/main.go",
-		},
-		{
-			name:          "file outside workspace",
-			absolutePath:  "/other/path/file.go",
-			workspacePath: "/home/user/project",
-			want:          "/other/path/file.go",
-		},
-		{
-			name:          "file at workspace root",
-			absolutePath:  "/home/user/project/main.go",
-			workspacePath: "/home/user/project",
-			want:          "main.go",
-		},
+		{"file in workspace", "/home/user/project/src/main.go", "/home/user/project", "src/main.go"},
+		{"file at workspace root", "/home/user/project/main.go", "/home/user/project", "main.go"},
+		{"workspace with trailing separator", "/home/user/project/main.go", "/home/user/project/", "main.go"},
+		{"file outside workspace", "/other/path/file.go", "/home/user/project", "/other/path/file.go"},
+		{"sibling sharing the workspace prefix", "/home/user/project2/a.go", "/home/user/project", "/home/user/project2/a.go"},
+		{"file in parent directory", "/home/user/a.go", "/home/user/project", "/home/user/a.go"},
+		{"file named like a parent reference", "/home/user/project/..a.go", "/home/user/project", "..a.go"},
+		{"workspace is the root", "/etc/hosts", "/", "etc/hosts"},
+		{"unnamed buffer", "", "/home/user/project", ""},
+		{"no workspace", "/home/user/project/main.go", "", "/home/user/project/main.go"},
+		{"non-file buffer", "term://~//123:/bin/zsh", "/home/user/project", "term://~//123:/bin/zsh"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := relativeToWorkspace(tt.absolutePath, tt.workspacePath)
-			assert.Equal(t, tt.want, got, "relative path mismatch")
+			got := relativeToWorkspace(tt.path, tt.workspacePath)
+			assert.Equal(t, tt.want, got, "relative path")
 		})
 	}
 }

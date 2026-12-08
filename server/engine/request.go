@@ -2,7 +2,7 @@ package engine
 
 import (
 	"context"
-	"errors"
+	"slices"
 
 	"cursortab/ctx"
 	"cursortab/logger"
@@ -102,17 +102,10 @@ func logCompletionSuppression(reason string) {
 	}
 }
 
+// requestCompletion asks the provider for a completion. It supersedes the
+// prefetch.
 func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
-	if e.ctx.Err() != nil {
-		return
-	}
-
-	// Drop any leftover stream from a prior accept-during-streaming. The
-	// new request supersedes its "next prediction" output; without this,
-	// the leftover stream's late completion hits handleStreamCompleteAfterAccept
-	// and rewrites state we're about to set up here.
-	e.cancelInFlight()
-
+	e.cancelPrefetch()
 	e.syncBuffer()
 
 	if reason := e.suppressCompletionRequest(source, manual); reason != "" {
@@ -121,37 +114,28 @@ func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
 	}
 
 	e.lastCompletionSource = source
-
-	e.completionRequestID++
-	requestID := e.completionRequestID
 	input, compatible, err := e.prepareCompletionInput(e.ctx, completionInputOptions{})
 	if err != nil {
-		e.post(Event{Type: EventCompletionError, RequestID: requestID, Err: err})
+		logger.Error("completion input: %v", err)
 		return
 	}
 	if !compatible {
-		e.state = statePendingCompletion
-		e.post(Event{Type: EventCompletionReady, RequestID: requestID, Manual: manual, Response: &types.CompletionResponse{}})
+		logger.Debug("suppressed: input incompatible with the provider")
 		return
 	}
 
-	e.state = statePendingCompletion
+	id := e.nextRequestID()
 	reqCtx, cancel := context.WithTimeout(e.ctx, e.config.CompletionTimeout)
-	e.currentCancel = cancel
-	go func() {
+	e.request = &request{id: id, ctx: reqCtx, cancel: cancel}
+	e.state = statePendingCompletion
+	e.origin = origin{manual: manual}
+	e.spawn("completion request", Event{Type: EventCompletionError, RequestID: id}, func() Event {
 		result, stream, err := e.startProviderCompletion(reqCtx, input)
 		if err != nil {
-			cancel()
-			e.send(Event{Type: EventCompletionError, RequestID: requestID, Err: err})
-			return
+			return Event{Type: EventCompletionError, RequestID: id, Err: err}
 		}
-		if stream != nil {
-			e.send(Event{Type: EventCompletionReady, RequestID: requestID, Manual: manual, Stream: stream})
-			return
-		}
-		cancel()
-		e.send(Event{Type: EventCompletionReady, RequestID: requestID, Manual: manual, Response: result})
-	}()
+		return Event{Type: EventCompletionReady, RequestID: id, Response: result, Stream: stream}
+	})
 }
 
 // getViewportHeightConstraint returns the viewport height constraint for completion requests.
@@ -170,76 +154,61 @@ func (e *Engine) getViewportHeightConstraint() int {
 	return 0
 }
 
-type prefetchOpts struct {
-	Lines []string // Override buffer lines (nil = use current buffer)
-}
-
-func (e *Engine) requestPrefetch(overrideRow, overrideCol int, opts prefetchOpts, wait prefetchWait) {
-	if e.ctx.Err() != nil {
-		return
-	}
-
+// requestPrefetch asks for the edit after the cursor moved to row, in lines,
+// the current buffer when nil. It replaces any prefetch, and continues the
+// completion in progress.
+func (e *Engine) requestPrefetch(row int, lines []string) {
 	if e.suppressForNoEdits() {
 		logger.Debug("prefetch suppressed: no recent edits")
 		return
 	}
-
 	e.cancelPrefetch()
 
-	e.syncBuffer()
-	e.prefetchRequestID++
-	requestID := e.prefetchRequestID
-	e.prefetch = prefetchSlot{
-		inflight: &prefetchInflight{requestID: requestID, wait: wait},
-	}
-
-	// Build the frozen request input before the goroutine starts so it cannot
-	// race with later buffer or file-state mutations.
-	input, compatible, err := e.prepareCompletionInput(e.ctx, completionInputOptions{
-		lines:             opts.Lines,
-		cursorRow:         overrideRow,
-		cursorCol:         overrideCol,
-		hasCursorOverride: true,
-	})
+	input, compatible, err := e.prepareCompletionInput(e.ctx, completionInputOptions{lines: lines, cursorRow: row})
 	if err != nil {
-		e.post(Event{Type: EventPrefetchError, RequestID: requestID, Err: err})
+		logger.Error("prefetch input: %v", err)
 		return
 	}
 	if !compatible {
-		e.clearPrefetch()
 		return
 	}
 
 	reqCtx, cancel := context.WithTimeout(e.ctx, e.config.CompletionTimeout)
-	if e.prefetch.inflight != nil && e.prefetch.inflight.requestID == requestID {
-		e.prefetch.inflight.cancel = cancel
-	}
-	go func() {
-		defer cancel()
-		result, err := e.completePrefetch(reqCtx, input)
-		if err != nil {
-			e.send(Event{Type: EventPrefetchError, RequestID: requestID, Err: err})
-			return
+	e.prefetch = &prefetch{id: e.nextRequestID(), cancel: cancel, manual: e.origin.manual}
+	e.spawnPrefetch(reqCtx, cancel, func() (*types.CompletionResponse, error) {
+		result, stream, err := e.startProviderCompletion(reqCtx, input)
+		if err != nil || stream == nil {
+			return result, err
 		}
-		e.send(Event{Type: EventPrefetchReady, RequestID: requestID, Response: result})
-	}()
+		// Streaming is preferred so that a cancelled prefetch is aborted
+		// server-side: a non-streaming request keeps computing after the
+		// client cancels, holding a slot the next visible request then has
+		// to share.
+		return drainStream(reqCtx, stream)
+	})
 }
 
-// completePrefetch prefers the streaming transport so that a cancelled
-// prefetch request is aborted server-side: a non-streaming request keeps
-// computing after the client cancels, holding a slot the next visible request
-// then has to share. Providers without streaming fall back to Complete.
-func (e *Engine) completePrefetch(reqCtx context.Context, input ctx.CompletionInput) (*types.CompletionResponse, error) {
-	result, stream, err := e.startProviderCompletion(reqCtx, input)
-	if err != nil {
-		return nil, err
-	}
-	if stream == nil {
-		return result, nil
-	}
+// spawnPrefetch runs complete for the prefetch and sends its answer.
+func (e *Engine) spawnPrefetch(reqCtx context.Context, cancel context.CancelFunc, complete func() (*types.CompletionResponse, error)) {
+	id := e.prefetch.id
+	e.spawn("prefetch", Event{Type: EventPrefetchError, RequestID: id}, func() Event {
+		defer cancel()
+		result, err := complete()
+		if err == nil {
+			err = reqCtx.Err()
+		}
+		if err != nil {
+			return Event{Type: EventPrefetchError, RequestID: id, Err: err}
+		}
+		return Event{Type: EventPrefetchReady, RequestID: id, Response: result}
+	})
+}
+
+// drainStream reads the rest of stream and returns its result. Providers
+// that emit preview lines block once their channel fills, so the lines are
+// read although only the result is used.
+func drainStream(reqCtx context.Context, stream CompletionStream) (*types.CompletionResponse, error) {
 	defer stream.Cancel()
-	// Drain: providers that emit preview lines block in forward() once the
-	// buffered channel fills.
 	for range stream.Lines() {
 	}
 	if err := reqCtx.Err(); err != nil {
@@ -248,159 +217,124 @@ func (e *Engine) completePrefetch(reqCtx context.Context, input ctx.CompletionIn
 	return stream.Finish()
 }
 
-func (e *Engine) handlePrefetchReady(resp *types.CompletionResponse) {
-	if !e.hasInflightPrefetch() {
+// handlePrefetchAnswered stores the answer of the prefetch and shows it when
+// nothing else is shown.
+func (e *Engine) handlePrefetchAnswered(response *types.CompletionResponse) {
+	p := e.prefetch
+	if response != nil && p.applied != nil {
+		response = rebaseResponse(response, p.before, p.applied)
+	}
+	p.answered, p.response = true, response
+
+	if e.state != stateIdle && (e.state != stateHasCursorTarget || e.hasMoreStages()) {
 		return
 	}
-	wait := e.inflightPrefetchWait()
-	e.storeReadyPrefetch(resp, false)
-
-	if wait == prefetchAfterTab {
-		e.handleDeferredCursorTarget()
+	if response == nil || !e.syncBuffer() {
 		return
 	}
-
-	if wait == prefetchForCursorPrediction {
-		if e.state == stateHasCompletion || e.state == stateStreamingCompletion {
-			return
+	o := origin{manual: p.manual, prefetched: true}
+	if response.Completion == nil {
+		if response.CursorTarget != nil {
+			e.origin = o
+			e.showTargetOrIdle(response.CursorTarget)
 		}
-		// Don't replace a staged completion's cursor target — it points to the
-		// next stage the user needs to accept. The prefetch result stays stored
-		// and will be consumed after all stages are finished.
-		if e.state == stateHasCursorTarget && e.hasMoreStages() {
-			return
-		}
-		e.handlePrefetchCursorPrediction()
-	}
-}
-
-func (e *Engine) handlePrefetchCursorPrediction() {
-	comp := e.readyPrefetchCompletion()
-	if comp == nil {
 		return
 	}
 
-	bufferLines := e.buffer.Lines()
-	var oldLines []string
-	for i := comp.StartLine; i <= comp.EndLineInc && i-1 < len(bufferLines); i++ {
-		oldLines = append(oldLines, bufferLines[i-1])
-	}
-
+	comp := response.Completion
+	oldLines := text.LineRange(e.buffer.Lines(), comp.StartLine, comp.EndLineInc)
 	targetLine := text.FindFirstChangedLine(oldLines, comp.Lines, comp.StartLine-1)
 	if targetLine <= 0 {
 		return
 	}
+	if utils.Abs(targetLine-e.buffer.Row()) <= e.config.CursorPrediction.ProximityThreshold {
+		e.showPrefetch()
+		return
+	}
+	e.origin = o
+	e.showCursorTarget(&types.CursorPredictionTarget{LineNumber: int32(targetLine)}, e.rejectedCompletionFor(comp))
+}
 
-	distance := utils.Abs(targetLine - e.buffer.Row())
-	if distance <= e.config.CursorPrediction.ProximityThreshold {
-		e.tryShowPrefetchedCompletion()
-	} else {
-		e.showCursorTargetWithCandidate(&types.CursorPredictionTarget{
-			LineNumber:      int32(targetLine),
-			ShouldRetrigger: false,
-		}, e.rejectedCompletionFor(comp))
+// rebaseResponse returns response, the answer for the buffer lines before,
+// for before with applied, a stage accepted since, applied to them. The
+// completion is applied to before and expressed against that buffer, so it
+// keeps the provider's final lines whatever the stream showed. The answer is
+// dropped, nil, when applied lies outside the lines the completion replaces:
+// it was made without the accepted edit and would undo it.
+func rebaseResponse(response *types.CompletionResponse, before []string, applied *text.Stage) *types.CompletionResponse {
+	rebased := *response
+	if c := response.Completion; c != nil {
+		oldLines, newLines := reconcileRange(before, c)
+		start := min(max(c.StartLine-1, 0), len(before)) // 0-indexed
+		end := start + len(oldLines)                     // exclusive
+		if applied.BufferStart <= start || applied.BufferEnd > end {
+			return nil
+		}
+		target := slices.Concat(before[:start], newLines, before[end:])
+		rebased.Completion = completionBetween(applied.Apply(before), target)
+	}
+	if t := response.CursorTarget; t != nil && int(t.LineNumber) > applied.BufferEnd {
+		target := *t
+		target.LineNumber += int32(applied.LineDelta())
+		rebased.CursorTarget = &target
+	}
+	return &rebased
+}
+
+// completionBetween returns the completion that turns lines into target: it
+// replaces the lines between their common prefix and suffix. It is nil when
+// they are equal.
+func completionBetween(lines, target []string) *types.Completion {
+	prefix := 0
+	for prefix < len(lines) && prefix < len(target) && lines[prefix] == target[prefix] {
+		prefix++
+	}
+	if prefix == len(lines) && prefix == len(target) {
+		return nil
+	}
+	suffix := 0
+	for suffix < len(lines)-prefix && suffix < len(target)-prefix &&
+		lines[len(lines)-1-suffix] == target[len(target)-1-suffix] {
+		suffix++
+	}
+	return &types.Completion{
+		StartLine:  prefix + 1,
+		EndLineInc: len(lines) - suffix,
+		Lines:      target[prefix : len(target)-suffix],
 	}
 }
 
-func (e *Engine) tryShowPrefetchedCompletion() bool {
-	return e.tryShowPrefetchedCompletionWithManual(false)
-}
-
-func (e *Engine) tryShowPrefetchedCompletionWithManual(manual bool) bool {
-	resp := e.readyPrefetch()
-	if resp == nil || resp.Completion == nil {
+// showPrefetch shows the completion of the answered prefetch and reports
+// whether it did. The prefetch is used up when it has a completion.
+func (e *Engine) showPrefetch() bool {
+	response := e.prefetched()
+	if response == nil || response.Completion == nil {
 		return false
 	}
-
-	e.syncBuffer()
-
-	e.clearPrefetch()
-	return e.processCompletion(resp.CompletionResponse, resp.Manual || manual) == completionShown
+	o := origin{manual: e.prefetch.manual, prefetched: true}
+	e.prefetch = nil
+	return e.processCompletion(response, o) == completionShown
 }
 
-func (e *Engine) handlePrefetchError(err error) {
-	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Error("prefetch error: %v", err)
-	}
-
-	if !e.hasInflightPrefetch() {
-		return
-	}
-	wait := e.inflightPrefetchWait()
-	e.clearPrefetch()
-
-	if wait == prefetchAfterTab {
-		e.handleDeferredCursorTarget()
-	}
-}
-
-func (e *Engine) handleDeferredCursorTarget() {
-	if e.cursorTarget == nil {
-		return
-	}
-
-	if resp := e.readyPrefetch(); resp != nil && resp.Completion != nil {
-		e.syncBuffer()
-
-		e.clearPrefetch()
-
-		if e.processCompletion(resp.CompletionResponse, resp.Manual) == completionShown {
-			return
-		}
-
-		e.handleCursorTarget()
-		return
-	}
-
-	if e.cursorTarget.ShouldRetrigger {
-		e.state = stateIdle
-		e.cursorTarget = nil
-		e.requestCompletion(types.CompletionSourceTyping, false)
-		return
-	}
-
-	e.state = stateIdle
-	e.cursorTarget = nil
-}
-
+// prefetchAtNMinusOne prefetches the edit after the last stage while it is
+// the current one, from the buffer with it applied.
 func (e *Engine) prefetchAtNMinusOne() {
-	if !e.canPrefetchWithSyntheticCurrent() {
+	if !e.canPrefetchWithSyntheticCurrent() || e.staged.current != len(e.staged.stages)-1 {
 		return
 	}
-	if e.stagedCompletion == nil {
+	stage := e.staged.stages[e.staged.current]
+	if stage.CursorTarget == nil || !stage.CursorTarget.ShouldRetrigger {
 		return
 	}
-
-	if e.stagedCompletion.CurrentIdx != len(e.stagedCompletion.Stages)-1 {
-		return
-	}
-
-	stage := e.getStage(len(e.stagedCompletion.Stages) - 1)
-	if stage == nil || stage.CursorTarget == nil || !stage.CursorTarget.ShouldRetrigger {
-		return
-	}
-
-	lines := stage.Apply(e.buffer.Lines())
-
-	overrideRow := max(1, int(stage.CursorTarget.LineNumber))
-
-	e.requestPrefetch(overrideRow, 0, prefetchOpts{Lines: lines}, prefetchForCursorPrediction)
+	e.requestPrefetch(max(1, int(stage.CursorTarget.LineNumber)), stage.Apply(e.buffer.Lines()))
 }
 
-func (e *Engine) prefetchAtCursorTarget() {
+// prefetchAtCursorTarget prefetches the edit at target.
+func (e *Engine) prefetchAtCursorTarget(target *types.CursorPredictionTarget) {
 	if !e.canPrefetchWithSyntheticCurrent() {
 		return
 	}
-	if e.cursorTarget == nil || !e.cursorTarget.ShouldRetrigger {
-		return
-	}
-
-	if e.hasInflightPrefetch() || e.readyPrefetch() != nil {
-		return
-	}
-
-	overrideRow := max(1, int(e.cursorTarget.LineNumber))
-	e.requestPrefetch(overrideRow, 0, prefetchOpts{}, prefetchForCursorPrediction)
+	e.requestPrefetch(max(1, int(target.LineNumber)), nil)
 }
 
 func (e *Engine) canPrefetchWithSyntheticCurrent() bool {

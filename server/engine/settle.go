@@ -10,7 +10,7 @@ type Snapshot struct {
 	// State is the name of the engine state, as in types.EngineStatus.
 	State string
 	// StagedLines is the buffer with every stage of the staged completion
-	// applied, or nil without a staged completion.
+	// still to accept applied, or nil without a staged completion.
 	StagedLines []string
 }
 
@@ -39,19 +39,20 @@ func (e *Engine) Settle(ctx context.Context) (Snapshot, error) {
 	}
 }
 
-// settled reports whether no event is queued and nothing is in flight.
+// settled reports whether no request or prefetch is in flight.
 func (e *Engine) settled() bool {
-	return len(e.queue) == 0 && e.currentCancel == nil && e.stream == nil && !e.hasInflightPrefetch()
+	return e.request == nil && !e.prefetchInFlight()
 }
 
 // flushDebounce fires the pending text change debounce when a Settle call
 // waits and nothing else is left to do. It reports whether it fired.
 func (e *Engine) flushDebounce() bool {
-	if len(e.settleWaiters) == 0 || e.textChangeTimer == nil || !e.settled() {
+	if len(e.settleWaiters) == 0 || e.textChangeTimer.timer == nil || !e.settled() {
 		return false
 	}
-	e.textChangeTimer.Stop()
-	e.step(Event{Type: EventTextChangeTimeout})
+	id := e.textChangeTimer.id
+	e.textChangeTimer.timer.Stop()
+	e.step(Event{Type: EventTextChangeTimeout, timer: id})
 	return true
 }
 
@@ -62,8 +63,8 @@ func (e *Engine) releaseSettled() {
 		return
 	}
 	snapshot := Snapshot{State: e.state.String()}
-	if e.stagedCompletion != nil {
-		snapshot.StagedLines = applyAllStages(e.buffer.Lines(), e.stagedCompletion.Stages)
+	if e.staged != nil {
+		snapshot.StagedLines = applyAllStages(e.buffer.Lines(), e.staged.stages[e.staged.current:])
 	}
 	for _, waiter := range e.settleWaiters {
 		waiter <- snapshot

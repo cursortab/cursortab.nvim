@@ -2,7 +2,6 @@ package text
 
 import "sort"
 
-// Group represents consecutive changes of the same type for rendering
 // GroupType is the kind of change a group renders.
 type GroupType string
 
@@ -23,6 +22,7 @@ const (
 	HintDeleteChars  RenderHint = "delete_chars"
 )
 
+// Group is a run of consecutive changes of the same type, rendered together.
 type Group struct {
 	Type      GroupType
 	StartLine int      // 1-indexed, relative to stage content
@@ -168,7 +168,7 @@ func ValidateRenderHintsForCursor(groups []*Group, cursorRow, cursorCol int) {
 		}
 		switch g.RenderHint {
 		case HintAppendChars:
-			// Skip when cursor is at or past end of old content — append only
+			// Skip when cursor is at or past end of old content: append only
 			// adds after existing text, so there's nothing for the overlay to hide.
 			if len(g.OldLines) == 1 && cursorCol >= len(g.OldLines[0]) {
 				continue

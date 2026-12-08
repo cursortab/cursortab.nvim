@@ -4,26 +4,24 @@ import (
 	"slices"
 
 	"cursortab/logger"
+	"cursortab/metrics"
 	"cursortab/text"
 	"cursortab/types"
-	"cursortab/utils"
 )
 
-func (e *Engine) startCompletionStream(stream CompletionStream, manual bool) {
+func (e *Engine) startStream(stream CompletionStream) {
 	e.state = stateStreamingCompletion
 
-	viewportTop, viewportBottom := e.buffer.ViewportBounds()
+	_, viewportBottom := e.buffer.ViewportBounds()
 	windowStart, oldLines := stream.Window()
 	e.stream = &activeStream{
 		stream: stream,
 		lines:  stream.Lines(),
-		manual: manual,
 		stageBuilder: text.NewIncrementalStageBuilder(
 			oldLines,
 			windowStart+1, // baseLineOffset (1-indexed)
 			e.config.CursorPrediction.ProximityThreshold,
 			e.config.MaxVisibleLines,
-			viewportTop,
 			viewportBottom,
 			e.buffer.Row(),
 			e.buffer.Col(),
@@ -31,16 +29,6 @@ func (e *Engine) startCompletionStream(stream CompletionStream, manual bool) {
 			e.buffer.AvailableWidth(),
 		),
 	}
-}
-
-// cancelInFlight cancels the current request and stops its stream, if any. A
-// stage rendered from the stream stays displayed.
-func (e *Engine) cancelInFlight() {
-	if e.stream != nil {
-		e.stream.stream.Cancel()
-		e.stream = nil
-	}
-	e.cancelCurrentRequest()
 }
 
 // handleStreamEvent handles one received line, or the end of the stream when
@@ -57,29 +45,39 @@ func (e *Engine) handleStreamEvent(line string, ok bool) {
 
 func (e *Engine) handleStreamLine(line string) {
 	s := e.stream
-	if s == nil || s.acceptedDuring {
+	if s == nil {
 		return
 	}
-
 	if s.hasPendingLine {
-		finalized := s.stageBuilder.AddLine(s.pendingLine)
-		if finalized != nil && !s.firstStageRendered {
-			viewportTop, viewportBottom := e.buffer.ViewportBounds()
-			needsNav := text.StageNeedsNavigation(
-				finalized,
-				e.buffer.Row(),
-				viewportTop, viewportBottom,
-				e.config.CursorPrediction.ProximityThreshold,
-			)
-			if !needsNav && e.renderStreamedStage(finalized) {
-				e.recordMetricsShown(nil, s.manual)
-				s.firstStageRendered = true
+		if stage := s.stageBuilder.AddLine(s.pendingLine); stage != nil && e.display.completion == nil {
+			e.showStreamedStage(stage)
+			if e.stream == nil {
+				return
 			}
 		}
 	}
-
 	s.pendingLine = line
 	s.hasPendingLine = true
+}
+
+// showStreamedStage displays the first stage of the stream while it goes on,
+// when it is near the cursor.
+func (e *Engine) showStreamedStage(stage *text.Stage) {
+	viewportTop, viewportBottom := e.buffer.ViewportBounds()
+	if len(stage.Groups) == 0 || text.StageNeedsNavigation(stage, e.buffer.Row(), viewportTop, viewportBottom, e.config.CursorPrediction.ProximityThreshold) {
+		return
+	}
+	// Suppress before rendering so cached rejections do not flash during
+	// streaming and then disappear when the full stream finalizes.
+	if e.suppressRejectedCompletionForStage(stage, e.origin.manual) {
+		e.reject()
+		return
+	}
+	e.staged = &stagedCompletion{stages: []*text.Stage{stage}}
+	e.cursorTarget = stage.CursorTarget
+	if e.displayStage(stage, stage.Groups) {
+		e.recordMetricsShown(nil)
+	}
 }
 
 func (e *Engine) handleStreamComplete() {
@@ -89,17 +87,7 @@ func (e *Engine) handleStreamComplete() {
 	}
 	e.stream = nil
 	resp, err := s.stream.Finish()
-	e.cancelCurrentRequest()
-
-	if s.acceptedDuring {
-		if err != nil {
-			logger.Error("stream completion error after accept: %v", err)
-			return
-		}
-		e.handleStreamCompleteAfterAccept(resp, s.manual)
-		return
-	}
-
+	e.cancelRequest()
 	if err != nil {
 		logger.Error("stream completion error: %v", err)
 		e.reject()
@@ -109,123 +97,43 @@ func (e *Engine) handleStreamComplete() {
 	if s.hasPendingLine {
 		s.stageBuilder.AddLine(s.pendingLine)
 	}
-	stagingResult := s.stageBuilder.Finalize()
-
-	if stagingResult == nil || len(stagingResult.Stages) == 0 {
+	result := s.stageBuilder.Finalize()
+	if result == nil || len(result.Stages) == 0 {
 		// A stream may emit no preview lines and deliver its completion only
 		// via Finish (zeta-2.1: the rewritten span is chosen by the trailing
 		// marker's number, so nothing can be previewed mid-stream). Adopt the
 		// parsed batch result instead of dropping it.
-		e.state = stateIdle
-		if resp != nil {
-			e.handleCompletionReadyImpl(resp, s.manual)
-		}
+		e.handleCompletionReady(resp)
 		return
 	}
 
+	stages := result.Stages
 	if resp != nil && resp.CursorTarget != nil {
-		stagingResult.Stages[len(stagingResult.Stages)-1].CursorTarget = resp.CursorTarget
+		stages[len(stages)-1].CursorTarget = resp.CursorTarget
 	}
-	e.stagedCompletion = &text.StagedCompletion{
-		Stages:     stagingResult.Stages,
-		CurrentIdx: 0,
-		Manual:     s.manual,
-	}
-
-	// If the first stage matches a recent rejection, drop everything. A stage
-	// rendered during streaming is live, so route through reject() to clear
-	// the UI and the display batch.
-	firstStage := stagingResult.Stages[0]
-	if e.suppressRejectedCompletionForStage(firstStage, s.manual) {
+	// A stage rendered during streaming is live, so a suppressed result is
+	// rejected rather than dropped.
+	if e.suppressRejectedCompletionForStage(stages[0], e.origin.manual) {
 		e.reject()
 		return
 	}
+	e.staged = &stagedCompletion{stages: stages}
 
 	// Keep a stage rendered during streaming when it makes the same edit as
 	// the first final stage; re-rendering it would only flicker, as groups
 	// may differ. Otherwise the final stages replace it: accepting a stage
-	// that is not Stages[0] would apply the wrong edit.
-	if s.firstStageRendered && rendersStage(e.display.current(), firstStage) {
-		e.cursorTarget = firstStage.CursorTarget
+	// that is not the first would apply the wrong edit. Its metrics carry
+	// over to the stage shown instead.
+	if rendersStage(e.display.completion, stages[0]) {
+		e.cursorTarget = stages[0].CursorTarget
 		e.state = stateHasCompletion
 		return
 	}
-
-	e.buffer.ClearUI()
-	if stagingResult.FirstNeedsNavigation {
-		// The streamed stage is gone from the screen; its metrics carry over
-		// to the stage shown after the jump.
-		e.display.reset()
-		e.showStageCursorTarget(firstStage)
-	} else {
-		e.showCurrentStage()
+	if e.display.completion != nil {
+		e.buffer.ClearUI()
+		e.display = displayedCompletion{}
 	}
-}
-
-func (e *Engine) handleStreamCompleteAfterAccept(resp *types.CompletionResponse, manual bool) {
-	if resp == nil {
-		return
-	}
-	if resp.Completion == nil {
-		if resp.CursorTarget != nil {
-			e.cursorTarget = resp.CursorTarget
-			e.handleCursorTarget()
-		}
-		return
-	}
-
-	e.syncBuffer()
-
-	comp := resp.Completion
-	bufferLines := e.buffer.Lines()
-
-	var oldLines []string
-	endLine := max(comp.EndLineInc, comp.StartLine+len(comp.Lines)-1)
-	for i := comp.StartLine; i <= endLine && i-1 < len(bufferLines); i++ {
-		oldLines = append(oldLines, bufferLines[i-1])
-	}
-
-	targetLine := text.FindFirstChangedLine(oldLines, comp.Lines, comp.StartLine-1)
-	if targetLine <= 0 {
-		if resp.CursorTarget != nil {
-			e.cursorTarget = resp.CursorTarget
-			e.handleCursorTarget()
-		}
-		return
-	}
-
-	distance := utils.Abs(targetLine - e.buffer.Row())
-
-	if distance <= e.config.CursorPrediction.ProximityThreshold {
-		e.storeReadyPrefetch(resp, manual)
-		e.tryShowPrefetchedCompletionWithManual(manual)
-	} else {
-		e.showCursorTargetWithCandidate(&types.CursorPredictionTarget{
-			LineNumber:      int32(targetLine),
-			ShouldRetrigger: false,
-		}, e.rejectedCompletionFor(comp))
-		e.storeReadyPrefetch(resp, manual)
-	}
-}
-
-func (e *Engine) renderStreamedStage(stage *text.Stage) bool {
-	s := e.stream
-	if s == nil || stage == nil || len(stage.Groups) == 0 {
-		return false
-	}
-
-	// Suppress before rendering so cached rejections do not flash during
-	// streaming and then disappear when the full stream finalizes.
-	if e.suppressRejectedCompletionForStage(stage, s.manual) {
-		e.cancelInFlight()
-		e.reject()
-		return false
-	}
-
-	e.cursorTarget = stage.CursorTarget
-	e.setDisplayedStage(stage, stage.Groups)
-
-	return true
+	e.showStage()
 }
 
 // rendersStage reports whether the displayed completion makes the edit of
@@ -235,4 +143,70 @@ func rendersStage(displayed *types.Completion, stage *text.Stage) bool {
 		displayed.StartLine == stage.BufferStart &&
 		displayed.EndLineInc == stage.BufferEnd &&
 		slices.Equal(displayed.Lines, stage.Lines)
+}
+
+// stopStream cancels the stream. The stage it rendered stays shown as the
+// completion; without one the engine goes idle.
+func (e *Engine) stopStream() {
+	e.cancelRequest()
+	if e.display.completion != nil {
+		e.state = stateHasCompletion
+		return
+	}
+	e.toIdle(metrics.EventIgnored)
+}
+
+// acceptStreamedStage accepts the rendered stage. The rest of the stream
+// continues as the prefetch: it predicts the next edit.
+func (e *Engine) acceptStreamedStage() {
+	if e.display.completion == nil {
+		return
+	}
+	e.continueAsPrefetch(e.staged.stages[0])
+	e.state = stateHasCompletion
+	e.acceptCompletion()
+}
+
+// partialAcceptStreamedStage stops the stream and accepts part of the
+// rendered stage.
+func (e *Engine) partialAcceptStreamedStage() {
+	if e.display.completion == nil {
+		return
+	}
+	e.stopStream()
+	e.partialAcceptCompletion()
+}
+
+// typeDuringStream stops the stream and handles the typing as for any shown
+// completion: a rendered stage the user types through stays.
+func (e *Engine) typeDuringStream() {
+	e.stopStream()
+	if e.state == stateIdle {
+		e.startTextChangeTimer()
+		return
+	}
+	e.handleTextChange()
+}
+
+// continueAsPrefetch hands the stream and its request over to a prefetch,
+// whose answer is for the current buffer and predates applied, the stage
+// about to be accepted.
+func (e *Engine) continueAsPrefetch(applied *text.Stage) {
+	s, req := e.stream, e.request
+	e.stream, e.request = nil, nil
+	e.cancelPrefetch()
+	cancel := func() {
+		req.cancel()
+		s.stream.Cancel()
+	}
+	e.prefetch = &prefetch{
+		id:      e.nextRequestID(),
+		cancel:  cancel,
+		manual:  e.origin.manual,
+		applied: applied,
+		before:  slices.Clone(e.buffer.Lines()),
+	}
+	e.spawnPrefetch(req.ctx, cancel, func() (*types.CompletionResponse, error) {
+		return drainStream(req.ctx, s.stream)
+	})
 }

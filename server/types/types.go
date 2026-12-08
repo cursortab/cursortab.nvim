@@ -70,7 +70,7 @@ func (s DiagnosticSeverity) String() string {
 
 // Diagnostics holds LSP diagnostics for a buffer.
 type Diagnostics struct {
-	FilePath string        // Workspace-relative path
+	FilePath string        // Buffer path, relative to the workspace when inside it
 	Items    []*Diagnostic // Individual diagnostic entries
 }
 
@@ -109,7 +109,7 @@ type TreesitterSymbol struct {
 // GitDiffContext holds staged git diff information for commit message editing.
 // Contains either the full unified diff (when small) or extracted symbol lines.
 type GitDiffContext struct {
-	Diff string // Full unified diff or symbol summary in git diff format
+	Diff string // Full unified diff or symbol summary in git diff format, without a trailing newline
 }
 
 // FileDiffHistory represents cumulative diffs for a specific file in the workspace
@@ -157,7 +157,7 @@ type CursorRange struct {
 
 // RecentBufferSnapshot represents a snapshot of another open file for context
 type RecentBufferSnapshot struct {
-	FilePath    string   // Full file path
+	FilePath    string   // Buffer path, relative to the workspace when inside it
 	Lines       []string // First N lines of the file
 	TimestampMs int64    // Unix epoch milliseconds when file was last accessed
 }
@@ -215,14 +215,13 @@ type ProviderConfig struct {
 	APIKey            string          // Resolved API key for authenticated requests
 	Model             string          // Model name
 	Temperature       float64         // Sampling temperature
-	ContextSize       int             // Max input context size in tokens (0 = use MaxTokens)
+	ContextSize       int             // Max tokens of the current file around the cursor
 	MaxTokens         int             // Max tokens to generate
 	TopK              int             // Top-k sampling (used by some providers)
 	TopP              float64         // Top-p sampling (0 leaves the provider default)
 	CompletionPath    string          // API endpoint path (e.g., "/v1/completions")
 	FIMTokens         *FIMTokenConfig // nil = prompt+suffix mode; non-nil = tokenized FIM
 	CompletionTimeout int             // Timeout for completion requests in milliseconds
-	PrivacyMode       bool            // Don't send telemetry to provider
 	Version           string          // Plugin version for metrics/telemetry
 	EditorVersion     string          // Editor version (e.g., "0.10.0")
 	EditorOS          string          // Operating system name (e.g., "Darwin")

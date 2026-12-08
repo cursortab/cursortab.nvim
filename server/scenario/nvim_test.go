@@ -14,14 +14,18 @@ import (
 )
 
 // TestScenariosInNeovim runs the sweep behavior scenarios in a headless
-// Neovim with the plugin, the real daemon, and a fake sweep model.
+// Neovim with the plugin, the real server, and a fake sweep model. Without
+// nvim it is skipped, except in CI, where it fails.
 func TestScenariosInNeovim(t *testing.T) {
-	nvimPath, err := exec.LookPath("nvim")
-	if err != nil {
-		t.Skip("nvim not found")
-	}
 	if testing.Short() {
 		t.Skip("skipped in short mode")
+	}
+	nvimPath, err := exec.LookPath("nvim")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("nvim not found")
+		}
+		t.Skip("nvim not found")
 	}
 	plugin := buildPlugin(t)
 
@@ -29,7 +33,7 @@ func TestScenariosInNeovim(t *testing.T) {
 	must(t, err, "glob")
 	for _, path := range paths {
 		scs, err := LoadScenario(path, nil)
-		must(t, err, "load "+path)
+		must(t, err, "load")
 		for _, sc := range scs {
 			if sc.Provider != ProviderSweep {
 				continue
@@ -37,8 +41,11 @@ func TestScenariosInNeovim(t *testing.T) {
 			t.Run(sc.ID, func(t *testing.T) {
 				t.Parallel()
 				to := runInNeovim(t, nvimPath, plugin, sc)
+				if to.Error != nil {
+					t.Errorf("%s: %v", sc.Path, to.Error)
+				}
 				for _, f := range to.Failures() {
-					t.Error(f)
+					t.Errorf("%s: %s", sc.Path, f)
 				}
 			})
 		}
@@ -46,7 +53,7 @@ func TestScenariosInNeovim(t *testing.T) {
 }
 
 // buildPlugin returns a plugin directory with the Lua sources of the
-// repository and a freshly built daemon.
+// repository and a freshly built server.
 func buildPlugin(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -56,7 +63,7 @@ func buildPlugin(t *testing.T) string {
 	build := exec.Command("go", "build", "-o", filepath.Join(dir, "server", "cursortab"), ".")
 	build.Dir = filepath.Join(repo, "server")
 	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
+		t.Fatalf("build server: %v\n%s", err, out)
 	}
 	return dir
 }
@@ -76,12 +83,7 @@ func runInNeovim(t *testing.T, nvimPath, plugin string, sc *Scenario) *TargetOut
 	model := httptest.NewServer(&sweepModel{responses: queue})
 	t.Cleanup(model.Close)
 
-	// The daemon socket lives in the state directory, and socket paths are
-	// short: the test directory can be too long.
-	stateDir, err := os.MkdirTemp("", "cursortab")
-	must(t, err, "state directory")
-	t.Cleanup(func() { os.RemoveAll(stateDir) })
-
+	stateDir := t.TempDir()
 	workspace := t.TempDir()
 	file := filepath.Join(workspace, sc.FilePath)
 	content := strings.Join(sc.Buffer.Lines, "\n")
@@ -107,9 +109,9 @@ func runInNeovim(t *testing.T, nvimPath, plugin string, sc *Scenario) *TargetOut
 
 	height := sc.Buffer.ViewportBottom - sc.Buffer.ViewportTop + 1
 	var connected bool
-	must(t, client.ExecLua(nvimHarness, &connected, plugin, model.URL, stateDir, file, client.ChannelID(), height), "set up plugin")
+	must(t, client.ExecLua(nvimHarness, &connected, plugin, model.URL, stateDir, file, sc.Buffer.Modified, client.ChannelID(), height), "set up plugin")
 	if !connected {
-		t.Fatalf("session did not start, daemon log:\n%s", readLog(stateDir))
+		t.Fatalf("session did not start, server log:\n%s", readLog(stateDir))
 	}
 
 	to := &TargetOutcome{Target: Target{Name: "neovim", Type: sc.Provider}}
@@ -121,6 +123,7 @@ func runInNeovim(t *testing.T, nvimPath, plugin string, sc *Scenario) *TargetOut
 		to.Steps = append(to.Steps, s.step(step))
 	}
 	to.RequestCount = queue.count()
+	to.Error = queue.unused()
 	return to
 }
 
@@ -132,8 +135,13 @@ func must(t *testing.T, err error, label string) {
 }
 
 func readLog(stateDir string) string {
-	data, _ := os.ReadFile(filepath.Join(stateDir, "cursortab.log"))
-	return string(data)
+	paths, _ := filepath.Glob(filepath.Join(stateDir, "cursortab-*.log"))
+	var out strings.Builder
+	for _, path := range paths {
+		data, _ := os.ReadFile(path)
+		out.Write(data)
+	}
+	return out.String()
 }
 
 func (s *nvimSession) step(step Step) StepOutcome {
@@ -144,9 +152,9 @@ func (s *nvimSession) step(step Step) StepOutcome {
 		if step.Manual {
 			event = "trigger_completion"
 		}
-		s.keys(fmt.Sprintf(`<Cmd>lua require("cursortab.daemon").send_event(%q)<CR>`, event))
+		s.keys(fmt.Sprintf(`<Cmd>lua require("cursortab.server").send_event(%q)<CR>`, event))
 	case ActionRespond:
-		s.responses.push(step.Edit)
+		s.responses.push(step)
 	case ActionAccept:
 		s.keys("<Tab>")
 	case ActionPartialAccept:
@@ -155,15 +163,20 @@ func (s *nvimSession) step(step Step) StepOutcome {
 		s.keys("<Esc>")
 		s.inInsert = false
 	case ActionType:
-		keys := strings.NewReplacer("<", "<lt>", "\n", "<CR>").Replace(step.Text)
+		// A user types one key at a time: Neovim handles each, and fires
+		// TextChangedI, before the next arrives.
 		if !s.inInsert {
-			keys = "i" + keys
+			s.press("i")
 			s.inInsert = true
 		}
-		s.keys(keys)
+		for _, key := range typeKeys(step.Text) {
+			s.press(strings.NewReplacer("<", "<lt>", "\n", "<CR>").Replace(key))
+		}
+		s.keys("")
 	case ActionMove:
 		s.keys(fmt.Sprintf("<Cmd>lua vim.api.nvim_win_set_cursor(0, {%d, %d})<CR>", step.Row, step.Col))
 	case ActionWait:
+		// The server runs on the real clock.
 		time.Sleep(step.Wait)
 		s.keys("")
 	case ActionExpect:
@@ -171,6 +184,15 @@ func (s *nvimSession) step(step Step) StepOutcome {
 		out.Failures = step.Expect.Check(out.Observation)
 	}
 	return out
+}
+
+// press types one key and returns once Neovim handled it.
+func (s *nvimSession) press(key string) {
+	s.t.Helper()
+	_, err := s.client.Input(key)
+	must(s.t, err, "input "+key)
+	// Neovim answers a request only once it waits for input again.
+	must(s.t, s.client.ExecLua("return 0", nil), "wait for "+key)
 }
 
 // keys types keys as a user would, then waits until the plugin handled them
@@ -220,10 +242,11 @@ func (s *nvimSession) observe() Observation {
 }
 
 // nvimHarness sets up the plugin and the test helpers, opens the scenario
-// file, and returns whether the session started. The helpers record what the
+// file, marked modified as the scenario says, and returns whether the session
+// started. The helpers record what the
 // UI shows from the calls the plugin makes to its UI module.
 const nvimHarness = `
-local plugin, url, state_dir, file, chan, height = ...
+local plugin, url, state_dir, file, modified, chan, height = ...
 vim.opt.rtp:prepend(plugin)
 vim.o.swapfile = false
 vim.o.autoindent = false
@@ -232,7 +255,7 @@ vim.o.cmdheight = 1
 vim.o.lines = height + 1
 
 local ui = require("cursortab.ui")
-local daemon = require("cursortab.daemon")
+local server = require("cursortab.server")
 local T = { target = 0 }
 _G.cursortab_test = T
 
@@ -243,8 +266,8 @@ ui.ensure_close_all = function()
 	T.groups, T.target = nil, 0
 end
 ui.show_completion = function(diff_result)
-	show_completion(diff_result)
-	if ui.has_completion() then
+	local shown, err = show_completion(diff_result)
+	if shown then
 		T.groups = {}
 		for _, g in ipairs(diff_result.groups or {}) do
 			table.insert(T.groups, {
@@ -256,12 +279,14 @@ ui.show_completion = function(diff_result)
 			})
 		end
 	end
+	return shown, err
 end
-ui.show_cursor_prediction = function(line)
-	show_cursor_prediction(line)
-	if ui.has_cursor_prediction() then
-		T.target = line
+ui.show_cursor_prediction = function(target)
+	local shown, err = show_cursor_prediction(target)
+	if shown then
+		T.target = target.line
 	end
+	return shown, err
 end
 
 function T.start(row, col, top)
@@ -273,7 +298,7 @@ end
 -- runs when Neovim waits for input again.
 function T.sync()
 	vim.schedule(function()
-		daemon.sync(function(state)
+		server.sync(function(state)
 			vim.rpcnotify(chan, "cursortab_test_synced", state)
 		end)
 	end)
@@ -295,10 +320,10 @@ require("cursortab").setup({
 	log_level = "debug",
 	provider = { type = "sweep", url = url },
 	behavior = { idle_completion_delay = -1, ignore_gitignored = false },
-	debug = { immediate_shutdown = true },
 })
 vim.cmd.edit(vim.fn.fnameescape(file))
+vim.bo.modified = modified
 return vim.wait(10000, function()
-	return daemon.get_channel_status().daemon_pid ~= nil
+	return server.status().session ~= nil
 end, 5)
 `

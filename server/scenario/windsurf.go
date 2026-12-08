@@ -7,11 +7,7 @@ import "cursortab/buffer"
 // HTTP calls are intercepted by the cassette transport.
 type cassetteWindsurfInfo struct{}
 
-func newCassetteWindsurfInfo() *cassetteWindsurfInfo {
-	return &cassetteWindsurfInfo{}
-}
-
-func (c *cassetteWindsurfInfo) GetWindsurfInfo() (*buffer.WindsurfInfo, error) {
+func (cassetteWindsurfInfo) GetWindsurfInfo() (*buffer.WindsurfInfo, error) {
 	return &buffer.WindsurfInfo{
 		Healthy: true,
 		Port:    12345,

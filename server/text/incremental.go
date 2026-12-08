@@ -14,7 +14,7 @@ type IncrementalDiffBuilder struct {
 	LineMapping *LineMapping // Coordinate mapping between old and new
 
 	// Tracking state
-	oldLineIdx   int          // Current position in old lines (0-indexed)
+	oldLineIdx   int          // Highest matched old line (1-indexed), 0 before any match
 	usedOldLines map[int]bool // Old line indices that have been matched
 }
 
@@ -29,24 +29,22 @@ func NewIncrementalDiffBuilder(oldLines []string) *IncrementalDiffBuilder {
 	}
 }
 
-// AddLine processes a new line and returns a change if the line doesn't exactly
-// match an old line. Returns nil for exact matches. During streaming, non-matches
-// are reported as additions; accurate classification happens at stage finalization.
-func (b *IncrementalDiffBuilder) AddLine(line string) *LineChange {
+// AddLine processes a new line and returns the changes it implies: an
+// addition when it matches no old line, or deletions of the old lines it skips
+// when it matches past them. During streaming these only detect where stages
+// may be; ComputeDiff classifies the changes when stages are built.
+func (b *IncrementalDiffBuilder) AddLine(line string) []LineChange {
 	newLineNum := len(b.NewLines) + 1 // 1-indexed
 	b.NewLines = append(b.NewLines, line)
 
-	// Find exact matching old line
 	oldLineNum := b.findMatchingOldLine(line)
 	b.LineMapping.NewToOld = append(b.LineMapping.NewToOld, oldLineNum)
 
 	if oldLineNum <= 0 {
-		// No exact match — report as addition for stage boundary detection
 		anchorOld := -1
 		if b.oldLineIdx > 0 && b.oldLineIdx <= len(b.OldLines) {
 			anchorOld = b.oldLineIdx
 		}
-
 		change := LineChange{
 			Type:       ChangeAddition,
 			OldLineNum: anchorOld,
@@ -54,18 +52,26 @@ func (b *IncrementalDiffBuilder) AddLine(line string) *LineChange {
 			Content:    line,
 		}
 		b.Changes = append(b.Changes, change)
-		return &change
+		return []LineChange{change}
 	}
 
-	// Exact match — mark old line as used and advance
+	var changes []LineChange
+	for skipped := b.oldLineIdx + 1; skipped < oldLineNum; skipped++ {
+		if !b.usedOldLines[skipped] {
+			changes = append(changes, LineChange{
+				Type:       ChangeDeletion,
+				OldLineNum: skipped,
+				NewLineNum: newLineNum - 1,
+				Content:    b.OldLines[skipped-1],
+			})
+		}
+	}
+	b.Changes = append(b.Changes, changes...)
+
 	b.usedOldLines[oldLineNum] = true
-	if oldLineNum-1 < len(b.LineMapping.OldToNew) {
-		b.LineMapping.OldToNew[oldLineNum-1] = newLineNum
-	}
-	if oldLineNum > b.oldLineIdx {
-		b.oldLineIdx = oldLineNum
-	}
-	return nil
+	b.LineMapping.OldToNew[oldLineNum-1] = newLineNum
+	b.oldLineIdx = max(b.oldLineIdx, oldLineNum)
+	return changes
 }
 
 // findMatchingOldLine searches for an exact matching old line.
@@ -94,17 +100,23 @@ func (b *IncrementalDiffBuilder) findMatchingOldLine(newLine string) int {
 	return 0
 }
 
-// IncrementalStageBuilder accumulates streamed lines and detects when the first
-// stage boundary occurs (a gap of unchanged lines after changes, or enough
-// change lines to hit MaxVisibleLines). Stage content is always produced by the
-// batch pipeline (ComputeDiff + CreateStages), so false-positive line matches
-// only affect gap detection timing, never stage correctness.
+// IncrementalStageBuilder accumulates streamed lines and shows the first stage
+// once its boundaries are settled: the changes seen so far are followed by an
+// anchor, a run of more than ProximityThreshold streamed lines that exactly
+// match consecutive old lines, at least one of which occurs once in the old
+// lines. The first stage is built by the batch pipeline (ComputeDiff +
+// CreateStages) on the old and new lines up to the anchor's end. Once it is
+// shown, Finalize diffs the lines up to the anchor's end and the lines from it
+// separately, so the shown stage is one of the final stages whatever the rest
+// of the stream is. The anchor only keeps that split where the unconstrained
+// diff would most likely pair the lines too: a shorter or non-unique run is
+// often a false match, a duplicate or blank line the unconstrained diff pairs
+// with another old line.
 type IncrementalStageBuilder struct {
 	OldLines           []string
 	BaseLineOffset     int // Where the diff range starts in the buffer (1-indexed)
 	ProximityThreshold int
 	MaxVisibleLines    int // Max visible lines per completion (0 to disable)
-	ViewportTop        int
 	ViewportBottom     int
 	CursorRow          int
 	CursorCol          int // Current cursor column (0-indexed)
@@ -112,12 +124,15 @@ type IncrementalStageBuilder struct {
 	AvailableWidth     int
 
 	// State
-	diffBuilder          *IncrementalDiffBuilder
-	hasChanges           bool // Whether any change has been seen
-	changeCount          int  // Number of change lines seen so far
-	lastChangeBufferLine int  // Buffer line of the last change (for gap detection)
-	firstStageSent       bool // After first stage, only accumulate
-	deferredBuild        bool // MaxVisibleLines hit; waiting for next match to build
+	diffBuilder  *IncrementalDiffBuilder
+	hasChanges   bool // A change was streamed since the last build
+	anchorLen    int  // Trailing streamed lines matching consecutive old lines
+	anchorUnique bool // One of the anchorLen lines occurs once in OldLines
+	oldCounts    map[string]int
+	// splitOld and splitNew are the old and new line (1-indexed) ending the
+	// anchor of the shown stage, 0 until a stage is shown. AddLine only
+	// accumulates lines once one is.
+	splitOld, splitNew int
 }
 
 // NewIncrementalStageBuilder creates a new incremental stage builder
@@ -126,136 +141,101 @@ func NewIncrementalStageBuilder(
 	baseLineOffset int,
 	proximityThreshold int,
 	maxVisibleLines int,
-	viewportTop, viewportBottom int,
+	viewportBottom int,
 	cursorRow, cursorCol int,
 	filePath string,
 	availableWidth int,
 ) *IncrementalStageBuilder {
+	oldCounts := make(map[string]int, len(oldLines))
+	for _, line := range oldLines {
+		oldCounts[line]++
+	}
 	return &IncrementalStageBuilder{
 		OldLines:           oldLines,
 		BaseLineOffset:     baseLineOffset,
 		ProximityThreshold: proximityThreshold,
 		MaxVisibleLines:    maxVisibleLines,
-		ViewportTop:        viewportTop,
 		ViewportBottom:     viewportBottom,
 		CursorRow:          cursorRow,
 		CursorCol:          cursorCol,
 		FilePath:           filePath,
 		AvailableWidth:     availableWidth,
 		diffBuilder:        NewIncrementalDiffBuilder(oldLines),
+		oldCounts:          oldCounts,
 	}
 }
 
-// AddLine processes a new line and returns a stage if the first stage boundary
-// is detected. After the first stage, returns nil (just accumulates for Finalize).
+// AddLine processes a new line and returns the first stage once it is settled.
+// After the first stage, returns nil (just accumulates for Finalize).
 func (b *IncrementalStageBuilder) AddLine(line string) *Stage {
-	change := b.diffBuilder.AddLine(line)
-	lineNum := len(b.diffBuilder.NewLines) // 1-indexed
-
-	if b.firstStageSent {
+	changes := b.diffBuilder.AddLine(line)
+	if b.splitOld > 0 {
 		return nil
 	}
-
-	if change != nil {
+	newToOld := b.diffBuilder.LineMapping.NewToOld
+	oldLine := newToOld[len(newToOld)-1]
+	if oldLine <= 0 {
 		b.hasChanges = true
-		b.changeCount++
-		// The lines after the change are not streamed yet: the change sits
-		// right after the last matched old line, or at the window start.
-		bufferLine := b.BaseLineOffset + b.diffBuilder.oldLineIdx
-		b.lastChangeBufferLine = bufferLine
+		b.anchorLen = 0
+		return nil
+	}
+	// Deletions skipped before the line, which still starts an anchor.
+	b.hasChanges = b.hasChanges || len(changes) > 0
 
-		// MaxVisibleLines limit: defer stage building until the next matched
-		// line so oldLineIdx advances past the change region. Building now
-		// would exclude unmatched old lines (e.g., a partially-typed cursor
-		// line) from the diff, causing modifications to appear as additions.
-		if b.MaxVisibleLines > 0 && b.changeCount >= b.MaxVisibleLines {
-			b.deferredBuild = true
-		}
-		// Viewport limit: additions past viewport bottom create virtual lines
-		// that overflow; defer to split them into a later stage.
-		if b.ViewportBottom > 0 && bufferLine > b.ViewportBottom && change.Type == ChangeAddition {
-			b.deferredBuild = true
-		}
+	if b.anchorLen > 0 && newToOld[len(newToOld)-2] == oldLine-1 {
+		b.anchorLen++
+	} else {
+		b.anchorLen = 1
+		b.anchorUnique = false
+	}
+	b.anchorUnique = b.anchorUnique || b.oldCounts[line] == 1
+	if !b.hasChanges || !b.anchorUnique || b.anchorLen <= b.ProximityThreshold {
 		return nil
 	}
 
-	// Unchanged line (exact match found) — oldLineIdx has advanced.
-
-	// Deferred build: maxVisibleLines was reached during changes, but we
-	// waited for a match so oldLineIdx now includes the change region.
-	if b.deferredBuild {
-		b.firstStageSent = true
-		return b.buildFirstStage()
+	b.hasChanges = false
+	stage := b.buildFirstStage(oldLine, len(newToOld))
+	if stage != nil {
+		b.splitOld, b.splitNew = oldLine, len(newToOld)
 	}
-
-	// Check for gap after changes
-	if b.hasChanges && b.lastChangeBufferLine > 0 {
-		currentBufferLine := b.computeCurrentBufferLine(lineNum)
-		if currentBufferLine > 0 {
-			gap := currentBufferLine - b.lastChangeBufferLine
-			if gap > b.ProximityThreshold {
-				b.firstStageSent = true
-				return b.buildFirstStage()
-			}
-		}
-	}
-
-	return nil
+	return stage
 }
 
-// buildFirstStage runs the batch pipeline on accumulated content to produce
-// a correct first stage. Old lines are scoped to the streaming progress to
-// avoid treating not-yet-streamed content as deletions.
-func (b *IncrementalStageBuilder) buildFirstStage() *Stage {
-	// Scope old lines to what streaming has covered. oldLineIdx tracks the
-	// last matched old line — everything beyond hasn't been seen yet and
-	// would appear as spurious deletions.
-	endOld := b.diffBuilder.oldLineIdx
-	if endOld > len(b.OldLines) {
-		endOld = len(b.OldLines)
-	}
-	partialOldLines := b.OldLines[:endOld]
-
-	oldText := JoinLines(partialOldLines)
-	newText := JoinLines(b.diffBuilder.NewLines)
-	diff := ComputeDiff(oldText, newText)
-
+// buildFirstStage runs the batch pipeline on the old and new lines up to the
+// anchor's end, old line oldEnd and new line newEnd (1-indexed). It returns
+// nil when the stage could join a change after the anchor: Finalize's later
+// changes start at old line oldEnd+1, and a stage takes in changes up to
+// ProximityThreshold lines away.
+func (b *IncrementalStageBuilder) buildFirstStage(oldEnd, newEnd int) *Stage {
+	oldLines := b.OldLines[:oldEnd]
+	newLines := b.diffBuilder.NewLines[:newEnd]
 	result := CreateStages(&StagingParams{
-		Diff:               diff,
+		Diff:               ComputeDiff(JoinLines(oldLines), JoinLines(newLines)),
 		CursorRow:          b.CursorRow,
 		CursorCol:          b.CursorCol,
-		ViewportTop:        b.ViewportTop,
 		ViewportBottom:     b.ViewportBottom,
 		BaseLineOffset:     b.BaseLineOffset,
 		ProximityThreshold: b.ProximityThreshold,
 		MaxLines:           b.MaxVisibleLines,
 		AvailableWidth:     b.AvailableWidth,
-		NewLines:           b.diffBuilder.NewLines,
-		OldLines:           partialOldLines,
+		NewLines:           newLines,
+		OldLines:           oldLines,
 		FilePath:           b.FilePath,
 	})
-
-	if result != nil && len(result.Stages) > 0 {
-		return result.Stages[0]
+	if result == nil {
+		return nil
 	}
-	return nil
+	stage := result.Stages[0]
+	nextChange := oldEnd + 1 + b.BaseLineOffset - 1
+	if nextChange-stage.LastLine() <= b.ProximityThreshold {
+		return nil
+	}
+	return stage
 }
 
-// computeCurrentBufferLine computes the buffer line for the current position
-// (used for gap detection on unchanged lines)
-func (b *IncrementalStageBuilder) computeCurrentBufferLine(lineNum int) int {
-	if b.diffBuilder.LineMapping != nil && lineNum > 0 && lineNum <= len(b.diffBuilder.LineMapping.NewToOld) {
-		oldLine := b.diffBuilder.LineMapping.NewToOld[lineNum-1]
-		if oldLine > 0 {
-			return oldLine + b.BaseLineOffset - 1
-		}
-	}
-	return lineNum + b.BaseLineOffset - 1
-}
-
-// Finalize completes the build and returns all stages using the batch pipeline.
-// This runs ComputeDiff + CreateStages on the full old/new text, guaranteeing
-// identical results to the batch code path.
+// Finalize runs the batch pipeline on all lines. Without a shown stage its
+// result is the batch code path's; with one, the diff is split at the shown
+// stage's anchor.
 func (b *IncrementalStageBuilder) Finalize() *StagingResult {
 	defer logger.Trace("IncrementalStageBuilder.Finalize")()
 
@@ -264,16 +244,17 @@ func (b *IncrementalStageBuilder) Finalize() *StagingResult {
 		return nil
 	}
 
-	oldText := JoinLines(b.OldLines)
-	newText := JoinLines(newLines)
-
-	diff := ComputeDiff(oldText, newText)
+	var diff *DiffResult
+	if b.splitOld > 0 {
+		diff = computeDiffSplit(b.OldLines, newLines, b.splitOld, b.splitNew)
+	} else {
+		diff = ComputeDiff(JoinLines(b.OldLines), JoinLines(newLines))
+	}
 
 	return CreateStages(&StagingParams{
 		Diff:               diff,
 		CursorRow:          b.CursorRow,
 		CursorCol:          b.CursorCol,
-		ViewportTop:        b.ViewportTop,
 		ViewportBottom:     b.ViewportBottom,
 		BaseLineOffset:     b.BaseLineOffset,
 		ProximityThreshold: b.ProximityThreshold,
@@ -283,4 +264,42 @@ func (b *IncrementalStageBuilder) Finalize() *StagingResult {
 		OldLines:           b.OldLines,
 		FilePath:           b.FilePath,
 	})
+}
+
+// computeDiffSplit diffs oldLines and newLines in two parts that share old
+// line oldEnd and new line newEnd (1-indexed), which are equal: the lines up
+// to them and the lines from them. The first part classifies the shared line,
+// so the result up to it is ComputeDiff's on the first part alone.
+func computeDiffSplit(oldLines, newLines []string, oldEnd, newEnd int) *DiffResult {
+	head := ComputeDiff(JoinLines(oldLines[:oldEnd]), JoinLines(newLines[:newEnd]))
+	tail := ComputeDiff(JoinLines(oldLines[oldEnd-1:]), JoinLines(newLines[newEnd-1:]))
+	oldShift, newShift := oldEnd-1, newEnd-1
+	shift := func(line, by int) int {
+		if line > 0 {
+			return line + by
+		}
+		return line
+	}
+
+	result := &DiffResult{
+		Changes:      head.Changes,
+		OldLineCount: len(oldLines),
+		NewLineCount: len(newLines),
+		LineMapping: &LineMapping{
+			NewToOld: head.LineMapping.NewToOld,
+			OldToNew: head.LineMapping.OldToNew,
+		},
+	}
+	for _, change := range tail.Changes {
+		change.OldLineNum = shift(change.OldLineNum, oldShift)
+		change.NewLineNum = shift(change.NewLineNum, newShift)
+		result.Changes = append(result.Changes, change)
+	}
+	for _, line := range tail.LineMapping.NewToOld[1:] {
+		result.LineMapping.NewToOld = append(result.LineMapping.NewToOld, shift(line, oldShift))
+	}
+	for _, line := range tail.LineMapping.OldToNew[1:] {
+		result.LineMapping.OldToNew = append(result.LineMapping.OldToNew, shift(line, newShift))
+	}
+	return result
 }

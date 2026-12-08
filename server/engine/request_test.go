@@ -170,3 +170,146 @@ func TestUserActionDropsRunningPrefetch(t *testing.T) {
 		})
 	}
 }
+
+// showFarTarget shows a completion of line 1 whose result predicts the next
+// edit at line 10, accepts it while the prefetch of that edit is held, and
+// returns once the cursor target is shown.
+func showFarTarget(t *testing.T, prefetched *types.Completion) (*harness, *mockProvider) {
+	t.Helper()
+	prov := newMockProvider()
+	prov.respond(&types.CompletionResponse{
+		Completion:   &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}},
+		CursorTarget: &types.CursorPredictionTarget{LineNumber: 10, ShouldRetrigger: true},
+	})
+	if prefetched != nil {
+		prov.push(prefetched)
+	}
+	h := newHarness(t, newMockBuffer(numbered(12, "line %d")...), prov)
+	h.send("trigger_completion")
+	prov.hold(t)
+	h.post("accept")
+	waitFor(t, func() bool { return prov.calls() == 2 }, "prefetch started")
+	waitFor(t, func() bool { _, _, target := h.buf.display(); return target == 10 }, "cursor target shown")
+	return h, prov
+}
+
+// Tab on a cursor target whose prefetch still runs jumps there and shows the
+// prefetch once it answers; when it brings nothing, nothing stays on screen.
+func TestAcceptCursorTargetWhilePrefetchRuns(t *testing.T) {
+	t.Run("prefetch with a completion", func(t *testing.T) {
+		h, prov := showFarTarget(t, &types.Completion{StartLine: 10, EndLineInc: 10, Lines: []string{"line ten"}})
+		h.post("accept")
+		h.handled()
+		prov.release()
+		snapshot := h.settle()
+
+		assert.Equal(t, 10, h.buf.Row(), "cursor at the target")
+		assert.Equal(t, "HasCompletion", snapshot.State, "prefetch shown")
+		assert.Equal(t, "line ten", snapshot.StagedLines[9], "prefetched completion")
+	})
+	t.Run("prefetch without a completion", func(t *testing.T) {
+		h, prov := showFarTarget(t, nil)
+		h.post("accept")
+		h.handled()
+		waitFor(t, func() bool {
+			prov.tryRelease()
+			return h.status() == types.EngineStatus{State: "Idle"}
+		}, "requests answered")
+
+		_, shown, target := h.buf.display()
+		assert.Equal(t, 10, h.buf.Row(), "cursor at the target")
+		assert.False(t, shown, "nothing displayed")
+		assert.Equal(t, 0, target, "no cursor target")
+	})
+}
+
+// A prefetch that answers while a completion is shown waits for its turn.
+func TestPrefetchDoesNotInterruptShownCompletion(t *testing.T) {
+	prov := newMockProvider()
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 5, Lines: []string{"line one", "line 2", "line 3", "line 4", "line five"}})
+	prov.push(&types.Completion{StartLine: 10, EndLineInc: 10, Lines: []string{"line ten"}})
+	h := newHarness(t, newMockBuffer(numbered(12, "line %d")...), prov)
+	h.buf.row = 3
+	h.send("trigger_completion")
+	prov.hold(t)
+	h.post("accept")
+	waitFor(t, func() bool { return prov.calls() == 2 }, "prefetch of the edit after the last stage")
+	h.handled()
+
+	prov.release()
+	snapshot := h.settle()
+
+	_, shown, target := h.buf.display()
+	assert.Equal(t, "HasCompletion", snapshot.State, "last stage still shown")
+	assert.True(t, shown, "last stage displayed")
+	assert.Equal(t, 0, target, "no cursor target")
+	assert.Len(t, 12, snapshot.StagedLines, "staged lines")
+	assert.Equal(t, "line five", snapshot.StagedLines[4], "last stage")
+	h.send("accept")
+	assert.Equal(t, 10, h.buf.target, "prefetch predicts the next edit")
+}
+
+// A panic of the provider ends its request; the session goes on.
+func TestProviderPanicEndsTheRequest(t *testing.T) {
+	prov := newMockProvider()
+	prov.panics = true
+	h := newHarness(t, newMockBuffer(), prov)
+
+	snapshot := h.send("trigger_completion")
+
+	assert.Equal(t, "Idle", snapshot.State, "request ended")
+	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
+	prov.mu.Lock()
+	prov.panics = false
+	prov.mu.Unlock()
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}})
+	assert.Equal(t, "HasCompletion", h.send("trigger_completion").State, "next request shown")
+}
+
+// The timeout of a debounce that was restarted does not start the request
+// early: only the timer of the last edit counts.
+func TestRestartedDebounceTimeoutIsIgnored(t *testing.T) {
+	prov := newMockProvider()
+	clock := newMockClock()
+	buf := newMockBuffer()
+	e := New(Deps{Provider: prov, Buffer: buf, Clock: clock}, Config{
+		CompletionTimeout:   time.Second,
+		IdleCompletionDelay: -1,
+		TextChangeDebounce:  50 * time.Millisecond,
+		CompleteInInsert:    true,
+		CompleteInNormal:    true,
+	})
+	t.Cleanup(e.Close)
+	e.handleEvent(Event{Type: EventTextChanged})
+	clock.mu.Lock()
+	first := clock.timers[len(clock.timers)-1]
+	clock.mu.Unlock()
+	e.handleEvent(Event{Type: EventTextChanged})
+
+	first.f() // Fires as it is stopped
+	e.handleEvent(<-e.events)
+
+	assert.Equal(t, stateIdle, e.state, "no request before the last debounce")
+}
+
+// Leaving insert mode or switching buffers ends the shown completion.
+func TestUserActionsEndShownCompletion(t *testing.T) {
+	for _, action := range []string{"insert_leave", "file_switch"} {
+		t.Run(action, func(t *testing.T) {
+			h, _ := showCompletion(t, &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}, nil, 1, 0)
+			if action == "file_switch" {
+				h.buf.mu.Lock()
+				h.buf.switchOnSync = true
+				h.buf.mu.Unlock()
+				action = "buf_enter"
+			}
+
+			snapshot := h.send(action)
+
+			_, shown, target := h.buf.display()
+			assert.Equal(t, "Idle", snapshot.State, "state")
+			assert.False(t, shown, "nothing displayed")
+			assert.Equal(t, 0, target, "no cursor target")
+		})
+	}
+}

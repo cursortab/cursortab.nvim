@@ -5,6 +5,7 @@ package buffer
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,7 +26,7 @@ type NvimBuffer struct {
 	nsID   int
 
 	id            nvim.Buffer
-	tick          int // b:changedtick of the synced lines
+	tick          int // Text tick of the synced lines, as EditorState.Tick
 	lines         []string
 	row           int // 1-indexed
 	col           int // 0-indexed
@@ -45,13 +46,20 @@ func New(client *nvim.Nvim, nsID int) *NvimBuffer {
 	return &NvimBuffer{client: client, nsID: nsID, row: 1}
 }
 
+func (b *NvimBuffer) ID() int { return int(b.id) }
+
+// Tick is the text tick of the synced lines: the b:changedtick of the last
+// text change of the buffer, as EditorState.Tick.
+func (b *NvimBuffer) Tick() int { return b.tick }
+
 func (b *NvimBuffer) Lines() []string { return b.lines }
 
 func (b *NvimBuffer) Row() int { return b.row }
 
 func (b *NvimBuffer) Col() int { return b.col }
 
-// Path is the buffer path relative to the Neovim working directory.
+// Path is the buffer path relative to the Neovim working directory, or the
+// buffer name unchanged when the buffer is not a file inside it.
 func (b *NvimBuffer) Path() string { return b.path }
 
 // Modified reports whether the buffer has changes since it was last written.
@@ -68,7 +76,7 @@ func (b *NvimBuffer) AvailableWidth() int { return b.availableWidth }
 
 // Sync reads the current editor state in one round trip. It reports whether
 // the current buffer changed since the previous sync. The lines are sent only
-// when the buffer or its b:changedtick differs from the synced ones.
+// when the buffer or its text tick differs from the synced ones.
 func (b *NvimBuffer) Sync() (bool, error) {
 	defer logger.Trace("buffer.Sync")()
 
@@ -89,7 +97,7 @@ func (b *NvimBuffer) Sync() (bool, error) {
 	batch.BufferName(nvim.Buffer(0), &path)
 	batch.ExecLua(`
 		local buf, tick = ...
-		if vim.api.nvim_get_current_buf() == buf and vim.b.changedtick == tick then
+		if vim.api.nvim_get_current_buf() == buf and require("cursortab.buffer").text_tick(buf) == tick then
 			return nil
 		end
 		return vim.api.nvim_buf_get_lines(0, 0, -1, false)
@@ -97,7 +105,7 @@ func (b *NvimBuffer) Sync() (bool, error) {
 	batch.WindowCursor(nvim.Window(0), &cursor)
 	batch.ExecLua(`return vim.fn.getcwd()`, &cwd, nil)
 	batch.ExecLua(`return vim.bo.modified`, &modified, nil)
-	batch.ExecLua(`return vim.b.changedtick`, &tick, nil)
+	batch.ExecLua(`return require("cursortab.buffer").text_tick(0)`, &tick, nil)
 	batch.ExecLua(`
 		local top = vim.fn.line("w0")
 		local height = vim.api.nvim_win_get_height(0)
@@ -128,99 +136,156 @@ func (b *NvimBuffer) Sync() (bool, error) {
 	return switched, nil
 }
 
-func relativeToWorkspace(absolutePath, workspacePath string) string {
-	if absolutePath == "" {
-		return ""
+// relativeToWorkspace returns path relative to workspace when it is inside
+// it, and path unchanged otherwise, such as for a file outside the workspace
+// or a buffer that is not a file.
+func relativeToWorkspace(path, workspace string) string {
+	if !filepath.IsAbs(path) || !filepath.IsAbs(workspace) {
+		return path
 	}
-	absolutePath = filepath.Clean(absolutePath)
-	workspacePath = filepath.Clean(workspacePath)
-	if rel, found := strings.CutPrefix(absolutePath, workspacePath); found {
-		return strings.TrimPrefix(rel, string(filepath.Separator))
+	rel, err := filepath.Rel(workspace, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
 	}
-	return absolutePath
+	return rel
 }
 
-// finishEdit ends a batch that edits the buffer or moves the cursor, after
-// the edits queued before it. It tells the editor that the edit is cursortab's
-// own, then reads b:changedtick, the cursor and the lines that replace edit's
-// range. Only the range and line count of edit are used: the returned
-// function stores the lines Neovim holds, so the snapshot is the edited
-// buffer. A nil edit changed no lines.
-func (b *NvimBuffer) finishEdit(batch *nvim.Batch, edit *history.Edit) func() {
-	var (
-		lines  [][]byte
-		tick   int
-		cursor [2]int
-	)
-	batch.ExecLua("require('cursortab.events').on_edit_applied()", nil, nil)
-	if edit != nil {
-		start := max(edit.StartLine-1, 0)
-		batch.BufferLines(b.id, start, start+len(edit.Lines), false, &lines)
-	}
-	batch.BufferChangedTick(b.id, &tick)
-	batch.WindowCursor(0, &cursor)
-	return func() {
-		if edit != nil {
-			read := history.Edit{StartLine: edit.StartLine, EndLineInc: edit.EndLineInc, Lines: make([]string, len(lines))}
-			for i, line := range lines {
-				read.Lines[i] = string(line)
-			}
-			b.lines = read.Apply(b.lines)
-		}
-		b.tick = tick
-		b.row, b.col = cursor[0], cursor[1]
-	}
+// unsyncedTick matches no text tick, so that the next Sync reads the lines.
+const unsyncedTick = -1
+
+// errEditRefused is the error of an edit of a buffer that is no longer
+// current, or whose text changed since the snapshot.
+var errEditRefused = errors.New("the buffer changed since the edit was computed")
+
+// editOp is one operation of an edit, as events.apply_edit in Lua applies it.
+type editOp map[string]any
+
+// setLinesOp replaces the lines [start, end), 0-indexed, with lines.
+func setLinesOp(start, end int, lines []string) editOp {
+	// A nil slice would reach Lua as nil.
+	return editOp{"op": "set_lines", "start": start, "end": end, "lines": append([]string{}, lines...)}
 }
 
-// nvimBatch applies a completion in Neovim and to the snapshot.
-type nvimBatch struct {
-	batch *nvim.Batch
-	buf   *NvimBuffer
-	edit  history.Edit
-	store func()
+// setTextOp replaces the bytes [startCol, endCol) of row, 0-indexed, with
+// text, which cannot contain a newline.
+func setTextOp(row, startCol, endCol int, text string) editOp {
+	return editOp{"op": "set_text", "row": row, "start_col": startCol, "end_col": endCol, "text": text}
 }
 
-func (nb *nvimBatch) Execute() error {
-	if err := nb.batch.Execute(); err != nil {
+// cursorOp moves the cursor to row (1-indexed) and the byte col (0-indexed).
+func cursorOp(row, col int) editOp {
+	return editOp{"op": "cursor", "row": row, "col": col}
+}
+
+// jumpMarkOp sets the ' mark at the cursor, keeping Insert mode.
+func jumpMarkOp() editOp { return editOp{"op": "jump_mark"} }
+
+// centerOp scrolls the window to show row (1-indexed) in its middle.
+func centerOp(row int) editOp { return editOp{"op": "center", "row": row} }
+
+// clearNamespaceOp clears the extmarks of namespace ns.
+func clearNamespaceOp(ns int) editOp { return editOp{"op": "clear_namespace", "ns": ns} }
+
+// bufferEdit edits the buffer or moves the cursor in one call. It applies to
+// the buffer as the snapshot shows it: Neovim refuses it when the text
+// changed since. Neovim takes its changes as cursortab's own, not the user's.
+// Executing it leaves the snapshot unsynced: the next Sync reads the edited
+// buffer and cursor.
+type bufferEdit struct {
+	buf  *NvimBuffer
+	id   nvim.Buffer
+	tick int
+	ops  []editOp
+}
+
+func (b *NvimBuffer) newEdit(ops ...editOp) *bufferEdit {
+	return &bufferEdit{buf: b, id: b.id, tick: b.tick, ops: ops}
+}
+
+// edited is what the editor answers to an edit: applied, refused for a
+// changed buffer, or the error of the operation that failed.
+type edited struct {
+	Applied bool   `msgpack:"applied"`
+	Refused bool   `msgpack:"refused"`
+	Error   string `msgpack:"error"`
+}
+
+func (e *bufferEdit) Execute() error {
+	var result edited
+	err := e.buf.client.ExecLua("return require('cursortab.events').apply_edit(...)", &result, int(e.id), e.tick, e.ops)
+	e.buf.tick = unsyncedTick
+	switch {
+	case err != nil:
 		return err
+	case result.Refused:
+		return errEditRefused
+	case !result.Applied:
+		return fmt.Errorf("apply edit: %s", result.Error)
 	}
-	nb.store()
 	return nil
 }
 
-// PrepareCompletion renders a completion and returns the batch that applies it.
-func (b *NvimBuffer) PrepareCompletion(startLine, endLineInc int, lines []string, groups []*text.Group) Batch {
+// rendered is what the editor answers to a render: whether it shows it,
+// whether it dropped it as made for a buffer or text the user changed since,
+// and the error that kept it from rendering.
+type rendered struct {
+	Shown bool   `msgpack:"shown"`
+	Stale bool   `msgpack:"stale"`
+	Error string `msgpack:"error"`
+}
+
+// render calls the Lua render function luaFunction with args and reports
+// whether the display stands. It stands when Neovim shows it, and when
+// Neovim dropped it as made for another buffer or text than the current one:
+// the event of that change follows, and the engine handles it against the
+// display.
+func (b *NvimBuffer) render(luaFunction string, args map[string]any) bool {
+	args["bufnr"] = int(b.id)
+	args["tick"] = b.tick
+	var result rendered
+	if err := b.client.ExecLua("return require('cursortab')."+luaFunction+"(...)", &result, args); err != nil {
+		if !errors.Is(err, rpc.ErrClosed) {
+			logger.Error("%s: %v", luaFunction, err)
+		}
+		return false
+	}
+	switch {
+	case result.Error != "":
+		logger.Error("%s: %s", luaFunction, result.Error)
+	case result.Stale:
+		logger.Debug("%s: made for older text", luaFunction)
+	case !result.Shown:
+		logger.Debug("%s: not shown", luaFunction)
+	}
+	return result.Shown || result.Stale
+}
+
+// PrepareCompletion renders a completion as display id and returns the batch
+// that applies it, and whether the display stands.
+func (b *NvimBuffer) PrepareCompletion(id, startLine, endLineInc int, lines []string, groups []*text.Group) (Batch, bool) {
 	diffResult := text.ComputeDiff(text.JoinLines(text.LineRange(b.lines, startLine, endLineInc)), text.JoinLines(lines))
-	applyBatch := b.getApplyBatch(startLine, endLineInc, lines, groups, diffResult)
+	apply := b.newEdit(b.applyOps(startLine, endLineInc, lines, groups, diffResult)...)
 
 	luaDiffResult := text.ToLuaFormat(&text.Stage{
 		Changes: diffResult.ChangesMap(),
 		Groups:  groups,
 		Lines:   lines,
 	}, startLine)
-	// Neovim drops the render when the buffer changed after this snapshot.
-	luaDiffResult["bufnr"] = int(b.id)
-	luaDiffResult["changedtick"] = b.tick
+	luaDiffResult["id"] = id
 
 	if jsonData, err := json.Marshal(luaDiffResult); err == nil {
 		logger.Debug("sending to lua on_completion_ready:\n  startLine: %d\n  endLineInclusive: %d\n  lines: %d\n  diffResult: %s",
 			startLine, endLineInc, len(lines), string(jsonData))
 	}
 
-	b.executeLuaFunction("require('cursortab').on_completion_ready(...)", luaDiffResult)
-
-	return &nvimBatch{
-		batch: applyBatch,
-		buf:   b,
-		edit:  history.Edit{StartLine: startLine, EndLineInc: endLineInc, Lines: slices.Clone(lines)},
-		store: b.finishEdit(applyBatch, &history.Edit{StartLine: startLine, EndLineInc: endLineInc, Lines: lines}),
-	}
+	return apply, b.render("on_completion_ready", luaDiffResult)
 }
 
-// ShowCursorTarget displays a cursor prediction indicator at the given line
-func (b *NvimBuffer) ShowCursorTarget(line int) {
+// ShowCursorTarget displays a cursor prediction indicator at line as display
+// id, and reports whether the display stands.
+func (b *NvimBuffer) ShowCursorTarget(id, line int) bool {
 	logger.Debug("sending to lua on_cursor_prediction_ready: line=%d", line)
-	b.executeLuaFunction("require('cursortab').on_cursor_prediction_ready(...)", line)
+	return b.render("on_cursor_prediction_ready", map[string]any{"id": id, "line": line})
 }
 
 // ClearUI clears the completion UI
@@ -229,36 +294,47 @@ func (b *NvimBuffer) ClearUI() {
 	b.executeLuaFunction("require('cursortab').on_reject()")
 }
 
-// MoveCursor moves the cursor to the start of the specified line
+// FinishAccept tells Neovim that the engine handled its accept, whether or
+// not it changed anything.
+func (b *NvimBuffer) FinishAccept() {
+	b.executeLuaFunction("require('cursortab').on_accept_handled()")
+}
+
+// MoveCursor moves the cursor to the first non-blank character of line, or
+// the last character of a blank line, as ^ does.
 func (b *NvimBuffer) MoveCursor(line int, center bool, mark bool) error {
-	batch := b.client.NewBatch()
-	applyCursorMove(batch, line, 0, center, mark)
-	batch.ExecLua("vim.cmd('normal! ^')", nil, nil) // Move cursor to start of line
-	store := b.finishEdit(batch, nil)
-	if err := batch.Execute(); err != nil {
+	content, err := b.line(line)
+	if err != nil {
 		return err
 	}
-	store()
-	return nil
+	col := len(content) - len(strings.TrimLeft(content, " \t"))
+	if col == len(content) {
+		col = max(0, col-1)
+	}
+	var ops []editOp
+	if mark {
+		ops = append(ops, jumpMarkOp())
+	}
+	ops = append(ops, cursorOp(line, col))
+	if center {
+		ops = append(ops, centerOp(line))
+	}
+	return b.newEdit(ops...).Execute()
 }
 
 // AppendText appends text to the end of line (1-indexed) and moves the cursor
 // after it.
 func (b *NvimBuffer) AppendText(line int, text string) error {
-	batch := b.client.NewBatch()
-	batch.ExecLua(`
-		local buf, row, text = ...
-		local col = #vim.api.nvim_buf_get_lines(buf, row - 1, row, true)[1]
-		vim.api.nvim_buf_set_text(buf, row - 1, col, row - 1, col, { text })
-		vim.fn.setpos("''", vim.fn.getpos("."))
-		vim.api.nvim_win_set_cursor(0, { row, col + #text })
-	`, nil, int(b.id), line, text)
-	store := b.finishEdit(batch, &history.Edit{StartLine: line, EndLineInc: line, Lines: []string{text}})
-	if err := batch.Execute(); err != nil {
+	current, err := b.line(line)
+	if err != nil {
 		return err
 	}
-	store()
-	return nil
+	col := len(current)
+	return b.newEdit(
+		setTextOp(line-1, col, col, text),
+		jumpMarkOp(),
+		cursorOp(line, col+len(text)),
+	).Execute()
 }
 
 // SetLines applies edit and moves the cursor to the end of its last line.
@@ -267,15 +343,19 @@ func (b *NvimBuffer) SetLines(edit history.Edit) error {
 	if n := len(edit.Lines); n > 0 {
 		line, col = edit.StartLine+n-1, len(edit.Lines[n-1])
 	}
-	batch := b.client.NewBatch()
-	setBufferLines(batch, b.id, edit.StartLine, edit.EndLineInc, edit.Lines)
-	applyCursorMove(batch, max(1, min(line, len(edit.Apply(b.lines)))), col, false, true)
-	store := b.finishEdit(batch, &edit)
-	if err := batch.Execute(); err != nil {
-		return err
+	return b.newEdit(
+		setLinesOp(edit.StartLine-1, edit.EndLineInc, edit.Lines),
+		jumpMarkOp(),
+		cursorOp(max(1, min(line, len(edit.Apply(b.lines)))), col),
+	).Execute()
+}
+
+// line returns the synced text of line (1-indexed).
+func (b *NvimBuffer) line(line int) (string, error) {
+	if line < 1 || line > len(b.lines) {
+		return "", fmt.Errorf("line %d outside the buffer of %d lines", line, len(b.lines))
 	}
-	store()
-	return nil
+	return b.lines[line-1], nil
 }
 
 // Diagnostics retrieves LSP diagnostics for the current buffer.
@@ -437,24 +517,11 @@ func (b *NvimBuffer) executeLuaFunction(luaCode string, args ...any) {
 	}
 }
 
-func applyCursorMove(batch *nvim.Batch, line, col int, center bool, mark bool) {
-	if mark {
-		// Use vim.fn.setpos to set the ' mark without triggering mode changes
-		// (normal! m' would exit insert mode and cause ModeChanged events)
-		// The mark name "''" means: ' prefix for marks + ' as the mark name
-		batch.ExecLua("vim.fn.setpos(\"''\", vim.fn.getpos('.'))", nil, nil)
-	}
-	batch.SetWindowCursor(0, [2]int{line, col})
-	if center {
-		batch.ExecLua("vim.cmd('normal! zz')", nil, nil)
-	}
-}
-
 type bufferTextEdit struct {
 	row         int
 	startCol    int
 	endCol      int
-	replacement []byte
+	replacement string
 }
 
 func textEditForCharGroup(group *text.Group) (bufferTextEdit, bool) {
@@ -485,7 +552,7 @@ func textEditForCharGroup(group *text.Group) (bufferTextEdit, bool) {
 		row:         group.BufferLine - 1,
 		startCol:    startCol,
 		endCol:      oldEnd,
-		replacement: []byte(newLine[startCol:newEnd]),
+		replacement: newLine[startCol:newEnd],
 	}, true
 }
 
@@ -513,44 +580,26 @@ func charLevelTextEdits(groups []*text.Group) ([]bufferTextEdit, bool) {
 	return edits, true
 }
 
-func setBufferLines(batch *nvim.Batch, buf nvim.Buffer, startLine, replaceEnd int, lines []string) {
-	placeBytes := make([][]byte, len(lines))
-	for i, line := range lines {
-		placeBytes[i] = []byte(line)
-	}
-
-	// nvim_buf_set_lines uses 0-indexed [start, end) range.
-	// Replacement: 1-indexed inclusive [startLine, replaceEnd] maps to
-	// 0-indexed exclusive [startLine-1, replaceEnd) by indexing coincidence.
-	// Pure insertion: replaceEnd = startLine-1, so start == end inserts without replacing.
-	batch.SetBufferLines(buf, startLine-1, replaceEnd, false, placeBytes)
-}
-
-func (b *NvimBuffer) getApplyBatch(startLine, replaceEnd int, lines []string, groups []*text.Group, diffResult *text.DiffResult) *nvim.Batch {
-	applyBatch := b.client.NewBatch()
-
-	b.clearNamespace(applyBatch, b.nsID)
+// applyOps returns the operations that apply a completion replacing the
+// lines [startLine, replaceEnd] (1-indexed, inclusive; replaceEnd is
+// startLine-1 for a pure insertion) with lines, and move the cursor.
+func (b *NvimBuffer) applyOps(startLine, replaceEnd int, lines []string, groups []*text.Group, diffResult *text.DiffResult) []editOp {
+	ops := []editOp{clearNamespaceOp(b.nsID)}
 
 	if edits, ok := charLevelTextEdits(groups); ok {
 		for _, edit := range edits {
-			applyBatch.SetBufferText(b.id, edit.row, edit.startCol, edit.row, edit.endCol, [][]byte{edit.replacement})
+			ops = append(ops, setTextOp(edit.row, edit.startCol, edit.endCol, edit.replacement))
 		}
 	} else {
-		setBufferLines(applyBatch, b.id, startLine, replaceEnd, lines)
+		// The 1-indexed inclusive range is the 0-indexed [startLine-1, replaceEnd).
+		ops = append(ops, setLinesOp(startLine-1, replaceEnd, lines))
 	}
 
-	// Apply cursor positioning from diff changes
 	cursorLine, cursorCol := text.CalculateCursorPosition(diffResult.ChangesMap(), lines)
 	if cursorLine >= 0 && cursorCol >= 0 {
-		bufferLine := startLine + cursorLine - 1
-		applyCursorMove(applyBatch, bufferLine, cursorCol, false, true)
+		ops = append(ops, jumpMarkOp(), cursorOp(startLine+cursorLine-1, cursorCol))
 	}
-
-	return applyBatch
-}
-
-func (b *NvimBuffer) clearNamespace(batch *nvim.Batch, nsID int) {
-	batch.ClearBufferNamespace(b.id, nsID, 0, -1)
+	return ops
 }
 
 // Helper function to safely get string from map

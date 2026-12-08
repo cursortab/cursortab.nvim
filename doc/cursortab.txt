@@ -104,7 +104,7 @@ an error. A list option replaces the default list. >lua
       api_key_env = "",
       model = "",
       temperature = 0.0,
-      -- context_size: inline, fim, zeta-2.1, zeta-2: 1024; sweep, zeta: 512
+      -- context_size: inline, fim, zeta-2.1, zeta-2: 1024; sweep, zeta: max_tokens
       max_tokens = 512,      -- inline: 64, fim: 128
       top_k = 50,
       top_p = 0.0,
@@ -300,7 +300,7 @@ PROVIDER OPTIONS                                   *cursortab-config-provider*
     zeta-2.1 and zeta-2 rewrite up to `max_tokens` of the lines around the
     cursor and read the rest. Must be greater than 0. Copilot, windsurf,
     and mercuryapi ignore it. Default: 1024 for inline, fim, zeta-2.1, and
-    zeta-2; 512 for sweep and zeta.
+    zeta-2; `max_tokens` for sweep and zeta.
 
 `provider.max_diff_history_tokens`
     Most tokens of recent edits sent as context. 0 for no limit.

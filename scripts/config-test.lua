@@ -40,8 +40,8 @@ expect_error({ type = "fim", top_p = -0.1 }, "provider.top_p must be a number be
 
 -- Numeric options must be numbers in their range, and integer options whole numbers.
 expect_error({ top_p = "0.5" }, "provider.top_p must be a number between 0 and 1")
-expect_error({ max_tokens = "64" }, "provider.max_tokens must be an integer >= 0")
-expect_error({ max_tokens = 1.5 }, "provider.max_tokens must be an integer >= 0")
+expect_error({ max_tokens = "64" }, "provider.max_tokens must be an integer > 0")
+expect_error({ max_tokens = 1.5 }, "provider.max_tokens must be an integer > 0")
 assert(config.setup({ provider = { temperature = 0.5 } }).provider.temperature == 0.5)
 local ok, err = pcall(config.setup, { behavior = { text_change_debounce = -2 } })
 assert(not ok and tostring(err):find("behavior.text_change_debounce must be an integer >= -1", 1, true), tostring(err))
@@ -55,6 +55,10 @@ for _, provider_type in ipairs({ "copilot", "windsurf", "mercuryapi" }) do
 	assert(config.setup({ provider = { type = provider_type } }).provider.context_size == nil, provider_type)
 end
 assert(config.setup({ provider = { type = "sweep", context_size = 2048 } }).provider.context_size == 2048)
+-- Sweep and zeta rewrite their whole window, which follows max_tokens.
+assert(config.setup({ provider = { type = "sweep", max_tokens = 128 } }).provider.context_size == 128)
+assert(config.setup({ provider = { type = "zeta", max_tokens = 128 } }).provider.context_size == 128)
+expect_error({ max_tokens = 0 }, "provider.max_tokens must be an integer > 0")
 expect_error({ type = "sweep", context_size = 0 }, "provider.context_size must be an integer > 0")
 
 -- The state directory is absolute, so that it does not depend on the

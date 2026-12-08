@@ -161,17 +161,17 @@ local default_config = {
 }
 
 -- Defaults that depend on provider.type, for the options the user did not
--- set. Sweep and zeta rewrite their whole window, so their context_size is
--- the default max_tokens. Copilot, windsurf, and mercuryapi ignore
--- context_size and have none.
+-- set. Copilot, windsurf, and mercuryapi ignore context_size and have none.
 local provider_defaults = {
 	inline = { context_size = 1024, max_tokens = 64 },
 	fim = { context_size = 1024, max_tokens = 128 },
-	sweep = { context_size = 512 },
 	["zeta-2.1"] = { context_size = 1024 },
 	["zeta-2"] = { context_size = 1024 },
-	zeta = { context_size = 512 },
 }
+
+-- Providers that rewrite their whole window: their context_size defaults to
+-- max_tokens, so that the answer can cover the window.
+local rewrites_window = { sweep = true, zeta = true }
 
 -- Valid values for enum-like config options
 local valid_provider_types = {
@@ -209,7 +209,7 @@ local numeric_options = {
 	{ path = { "behavior", "cursor_prediction", "proximity_threshold" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0 (0 to disable)" },
 	{ path = { "provider", "temperature" }, min = 0, max = math.huge, rule = "a number >= 0" },
 	{ path = { "provider", "context_size" }, integer = true, min = 1, max = math.huge, rule = "an integer > 0" },
-	{ path = { "provider", "max_tokens" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0" },
+	{ path = { "provider", "max_tokens" }, integer = true, min = 1, max = math.huge, rule = "an integer > 0" },
 	{ path = { "provider", "top_k" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0" },
 	{ path = { "provider", "top_p" }, min = 0, max = 1, rule = "a number between 0 and 1 (0 = provider default)" },
 	{ path = { "provider", "completion_timeout" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0" },
@@ -387,6 +387,9 @@ function config.setup(user_config)
 		if user_p[key] == nil then
 			p[key] = value
 		end
+	end
+	if rewrites_window[p.type] and user_p.context_size == nil then
+		p.context_size = p.max_tokens
 	end
 
 	-- Qwen models (Qwen2.5-Coder, Qwen3.5) take repo-level tokens: configured

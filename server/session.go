@@ -104,7 +104,7 @@ func (c *SessionConfig) Validate() error {
 		{c.Behavior.TextChangeDebounce < -1, "behavior.text_change_debounce", c.Behavior.TextChangeDebounce, "must be >= -1"},
 		{c.Behavior.MaxVisibleLines < 0, "behavior.max_visible_lines", c.Behavior.MaxVisibleLines, "must be >= 0"},
 		{windowedProviders[types.ProviderType(c.Provider.Type)] && c.Provider.ContextSize <= 0, "provider.context_size", c.Provider.ContextSize, "must be > 0"},
-		{c.Provider.MaxTokens < 0, "provider.max_tokens", c.Provider.MaxTokens, "must be >= 0"},
+		{c.Provider.MaxTokens < 1, "provider.max_tokens", c.Provider.MaxTokens, "must be > 0"},
 		{c.Provider.CompletionTimeout < 0, "provider.completion_timeout", c.Provider.CompletionTimeout, "must be >= 0"},
 		{c.Provider.MaxDiffHistoryTokens < 0, "provider.max_diff_history_tokens", c.Provider.MaxDiffHistoryTokens, "must be >= 0"},
 		{c.Provider.TopP < 0 || c.Provider.TopP > 1, "provider.top_p", c.Provider.TopP, "must be between 0 and 1"},

@@ -169,8 +169,7 @@ func captureCopilotForScenario(n *nvim.Nvim, sc *scenario.Scenario, target scena
 	if err := n.SetWindowOption(0, "virtualedit", "onemore"); err != nil {
 		return nil, fmt.Errorf("set virtualedit: %w", err)
 	}
-	row, col := clampCursor(sc.Buffer.Row, sc.Buffer.Col, len(sc.Buffer.Lines))
-	if err := n.Call("nvim_win_set_cursor", nil, 0, []int{row, col}); err != nil {
+	if err := n.Call("nvim_win_set_cursor", nil, 0, []int{sc.Buffer.Row, sc.Buffer.Col}); err != nil {
 		return nil, fmt.Errorf("set cursor: %w", err)
 	}
 
@@ -304,19 +303,6 @@ func textPosition(text string, offset int) (row, col int) {
 	before := text[:offset]
 	row = strings.Count(before, "\n")
 	return row, offset - (strings.LastIndex(before, "\n") + 1)
-}
-
-func clampCursor(row, col, lineCount int) (int, int) {
-	if row < 1 {
-		row = 1
-	}
-	if row > lineCount {
-		row = lineCount
-	}
-	if col < 0 {
-		col = 0
-	}
-	return row, col
 }
 
 // applyEditsLua applies Copilot NES edits to the buffer via

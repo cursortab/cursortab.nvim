@@ -1,6 +1,11 @@
 package ctx
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
 
 // Materials is a set of context material values. The concrete Go type is the
 // material identity; zero-value materials are also collection requests.
@@ -44,4 +49,64 @@ type CursorPosition struct {
 	Row int
 	// Col is a 0-indexed byte column.
 	Col int
+}
+
+// URI returns the document URI of the file as vim.uri_from_bufnr builds it,
+// so that it names the same document as the language servers attached to
+// Neovim. A buffer name with a URL scheme, such as oil:///src, is its own
+// URI, and a path relative to the workspace is joined to it. A buffer
+// without a name has no URI: it returns "".
+func (c CurrentSnapshot) URI() string {
+	path := c.File.Path
+	switch {
+	case path == "":
+		return ""
+	case hasURLScheme(path):
+		return path
+	case c.WorkspacePath != "" && !filepath.IsAbs(path):
+		path = filepath.Join(c.WorkspacePath, path)
+	}
+	return FileURI(path)
+}
+
+// hasURLScheme reports whether name starts with scheme://, the buffer names
+// Neovim keeps as they are instead of expanding them to a path. The scheme
+// has at least two characters, so a drive letter is never one.
+func hasURLScheme(name string) bool {
+	i := strings.Index(name, "://")
+	if i < 2 || !isASCIILetter(name[0]) {
+		return false
+	}
+	for j := 1; j < i; j++ {
+		c := name[j]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// FileURI returns the file URI of an absolute path as vim.uri_from_fname
+// builds it.
+func FileURI(path string) string {
+	prefix := "file://"
+	if len(path) >= 2 && path[1] == ':' && isASCIILetter(path[0]) {
+		prefix += "/" + path[:2]
+		path = strings.ReplaceAll(path[2:], `\`, "/")
+	}
+	var b strings.Builder
+	b.WriteString(prefix)
+	for i := range len(path) {
+		c := path[i]
+		if isASCIILetter(c) || c >= '0' && c <= '9' || strings.IndexByte("-._~!$&'()*+,;=:@/", c) >= 0 {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02x", c)
+		}
+	}
+	return b.String()
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }

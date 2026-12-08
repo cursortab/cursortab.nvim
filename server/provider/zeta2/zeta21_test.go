@@ -24,306 +24,104 @@ func newZeta21TestProvider() *Provider21 {
 	})
 }
 
-func TestZeta21Build_UsesNumberedRegionProtocol(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{
-		"package main",
-		"",
-		"func main() {",
-		"\tprintln(\"hello\")",
-		"}",
-	}, 4, 10)
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.Equal(t, []string{zeta21EOSMarker}, req.Stop, "uses the model EOS stop token")
-	assert.True(t, strings.Contains(req.Prompt, "<|marker_1|>\n"), "contains opening numbered boundary")
-	assert.True(t, strings.Contains(req.Prompt, "<|marker_2|>\n"), "contains closing numbered boundary")
-	assert.True(t, strings.Contains(req.Prompt, "println(\""+cursorMarker+"hello\")"), "places the cursor inside the editable excerpt")
-	assert.False(t, strings.Contains(req.Prompt, currentMarker), "does not use Zeta-2 CURRENT scaffolding")
-	assert.False(t, strings.Contains(req.Prompt, separator), "does not use Zeta-2 separator scaffolding")
-	assert.True(t, strings.HasSuffix(req.Prompt, fimMiddle), "ends with fim-middle")
-}
-
-func TestZeta21Build_V0318BoundariesSplitLongEditableExcerpt(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 40)
-	for i := range lines {
-		lines[i] = "line " + strings.Repeat("x", i%3)
+func TestZeta21BuildPrompt(t *testing.T) {
+	tests := []struct {
+		name  string
+		state *provider.RequestState
+	}{
+		{"zeta21_full", handlerState()},
+		{"zeta21_rewrite_budget", rewriteBudgetState()},
+		{"zeta21_sparse", sparseState()},
+		{"zeta21_empty_buffer", emptyBufferState()},
 	}
-	ctx := stateForLines("main.go", lines, 20, 0)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := newZeta21TestProvider().Build(tt.state)
 
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	boundaries := zeta21MarkerBoundaryLines(ctx)
-
-	assert.Equal(t, []int{4, 20, 35}, boundaries, "hard cap creates deterministic line boundaries")
-	assert.True(t, strings.Contains(req.Prompt, "<|marker_3|>"), "renders every computed boundary")
-	assert.False(t, strings.Contains(req.Prompt, "<|marker_4|>"), "does not render an extra boundary")
-}
-
-func TestZeta21Build_PrefersBlankLineBoundary(t *testing.T) {
-	lines := make([]string, 31)
-	for i := range lines {
-		lines[i] = fmt.Sprintf("line %d", i)
-	}
-	lines[7] = ""
-	ctx := stateForLines("main.go", lines, 16, 0)
-
-	boundaries := zeta21MarkerBoundaryLines(ctx)
-
-	assert.GreaterOrEqual(t, len(boundaries), 3, "blank-line excerpt has multiple boundaries")
-	if len(boundaries) < 3 {
-		return
-	}
-	assert.Equal(t, 0, boundaries[0], "editable excerpt starts at the first line")
-	assert.Equal(t, 8, boundaries[1], "new block starts after the blank line")
-	assert.Equal(t, 31, boundaries[len(boundaries)-1], "last boundary ends the editable excerpt")
-}
-
-func TestZeta21Build_PreservesUTF8CursorByteOffset(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"яcursor"}, 1, 2)
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.True(t, strings.Contains(req.Prompt, "я"+cursorMarker+"cursor"), "cursor byte offset remains on a UTF-8 boundary")
-}
-
-func TestZeta21Build_EmptyBufferHasInsertionBoundaries(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", nil, 1, 0)
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.True(t, strings.Contains(req.Prompt, "<|marker_1|>\n"+cursorMarker+"\n<|marker_2|>"), "empty buffer exposes a zero-width editable span")
-}
-
-func TestZeta21Build_IncludesOnlyDiagnosticsIntersectingEditableExcerpt(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 60)
-	for i := range lines {
-		lines[i] = fmt.Sprintf("line %d", i+1)
-	}
-	diagnostics := &types.Diagnostics{Items: []*types.Diagnostic{
-		{Severity: types.SeverityError, Message: "before excerpt", Range: &types.CursorRange{StartLine: 14, EndLine: 14}},
-		{Severity: types.SeverityError, Message: "overlaps excerpt start", Range: &types.CursorRange{StartLine: 14, EndLine: 15}},
-		{Severity: types.SeverityError, Message: "inside excerpt", Range: &types.CursorRange{StartLine: 30}},
-		{Severity: types.SeverityError, Message: "overlaps excerpt end", Range: &types.CursorRange{StartLine: 45, EndLine: 46}},
-		{Severity: types.SeverityError, Message: "after excerpt", Range: &types.CursorRange{StartLine: 46, EndLine: 46}},
-		{Severity: types.SeverityError, Message: "without location"},
-	}}
-	ctx := stateForLines("main.go", lines, 30, 0, sourcectx.Materials{
-		sourcectx.Diagnostics{Data: diagnostics},
-	})
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.False(t, strings.Contains(req.Prompt, "before excerpt"), "diagnostic before editable excerpt is omitted")
-	assert.True(t, strings.Contains(req.Prompt, "overlaps excerpt start"), "diagnostic overlapping excerpt start is included")
-	assert.True(t, strings.Contains(req.Prompt, "inside excerpt"), "diagnostic inside editable excerpt is included")
-	assert.True(t, strings.Contains(req.Prompt, "overlaps excerpt end"), "diagnostic overlapping excerpt end is included")
-	assert.False(t, strings.Contains(req.Prompt, "after excerpt"), "diagnostic after editable excerpt is omitted")
-	assert.False(t, strings.Contains(req.Prompt, "without location"), "diagnostic without a range is omitted")
-}
-
-func TestZeta21Build_IncludesAllDiagnosticsInEditableExcerpt(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 40)
-	for i := range lines {
-		lines[i] = fmt.Sprintf("line %d", i+1)
-	}
-	diagnostics := &types.Diagnostics{}
-	for i := range 20 {
-		diagnostics.Items = append(diagnostics.Items, &types.Diagnostic{
-			Severity: types.SeverityWarning,
-			Message:  fmt.Sprintf("diagnostic-%03d-end", i),
-			Source:   "test",
-			Range:    &types.CursorRange{StartLine: 20},
+			assert.NoError(t, err, "build")
+			assert.Equal(t, zeta21StopTokens, req.Stop, "stop tokens")
+			assertGolden(t, tt.name, req.Prompt)
 		})
 	}
-	ctx := stateForLines("main.go", lines, 20, 0, sourcectx.Materials{
-		sourcectx.Diagnostics{Data: diagnostics},
-	})
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.Equal(t, 20, strings.Count(req.Prompt, "(source: test)"), "all diagnostics in the editable excerpt are included")
-	assert.True(t, strings.Contains(req.Prompt, "diagnostic-019-end"), "last matching diagnostic is included")
 }
 
-func TestZeta21Build_MapsDiagnosticFilterThroughTrimmedWindow(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 100)
-	for i := range lines {
-		lines[i] = fmt.Sprintf("line %d", i+1)
-	}
-	diagnostics := &types.Diagnostics{Items: []*types.Diagnostic{
-		{Severity: types.SeverityError, Message: "before trimmed excerpt", Range: &types.CursorRange{StartLine: 34}},
-		{Severity: types.SeverityError, Message: "at trimmed excerpt start", Range: &types.CursorRange{StartLine: 35}},
-		{Severity: types.SeverityError, Message: "at trimmed excerpt end", Range: &types.CursorRange{StartLine: 65}},
-		{Severity: types.SeverityError, Message: "after trimmed excerpt", Range: &types.CursorRange{StartLine: 66}},
-	}}
-	ctx := stateForLines("main.go", lines, 50, 0, sourcectx.Materials{
-		sourcectx.Diagnostics{Data: diagnostics},
-	})
-	ctx.Window = provider.RequestWindow{
-		Lines:      lines[20:80],
-		Start:      20,
-		CursorLine: 29,
-	}
-
-	req, err := p.Build(ctx)
-	assert.Equal(t, nil, err, "build should succeed")
-	assert.False(t, strings.Contains(req.Prompt, "before trimmed excerpt"), "diagnostic before document-relative excerpt is omitted")
-	assert.True(t, strings.Contains(req.Prompt, "at trimmed excerpt start"), "document-relative excerpt start is included")
-	assert.True(t, strings.Contains(req.Prompt, "at trimmed excerpt end"), "document-relative excerpt end is included")
-	assert.False(t, strings.Contains(req.Prompt, "after trimmed excerpt"), "diagnostic after document-relative excerpt is omitted")
-}
-
-func TestZeta21Parse_MapsNumberedSpanToDocumentLines(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 40)
+func numberedLines(n int) []string {
+	lines := make([]string, n)
 	for i := range lines {
 		lines[i] = fmt.Sprintf("line %d", i)
 	}
-	lines[20] = "old value"
-	ctx := stateForLines("main.go", lines, 20, 0)
-	replacement := append([]string(nil), lines[20:35]...)
-	replacement[0] = "new value"
-	result := &openai.CompletionResult{
-		Text: "<|marker_2|>\n" + strings.Join(replacement, "\n") + "\n<|marker_3|>" + zeta21EOSMarker,
-	}
-
-	resp, err := p.Parse(ctx, result)
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion != nil, "has a completion")
-	if resp.Completion == nil {
-		return
-	}
-	assert.Equal(t, 21, resp.Completion.StartLine, "starts at marker_2 boundary")
-	assert.Equal(t, 35, resp.Completion.EndLineInc, "ends before marker_3 boundary")
-	assert.Equal(t, replacement, resp.Completion.Lines, "uses only text inside the marker span")
+	return lines
 }
 
-func TestZeta21Parse_RejectsUnsafeMarkerSpans(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"a", "b", "c"}, 2, 0)
+func TestZeta21Parse(t *testing.T) {
+	forty := numberedLines(40)
+	replaced := append([]string{"new value"}, forty[21:35]...)
 
-	for _, output := range []string{
-		"changed",
-		"<|marker_1|>\nchanged",
-		"<|marker_2|>\nchanged\n<|marker_1|>",
-		"<|marker_1|>changed<|marker_1|>",
-		"<|marker_1|>\na\n<|marker_2|>\nb\n<|marker_3|>",
-		"<|marker_9|>\nchanged\n<|marker_10|>",
-	} {
-		resp, err := p.Parse(ctx, &openai.CompletionResult{Text: output})
-		assert.Equal(t, nil, err, "parse should not return an error")
-		assert.True(t, resp.Completion == nil, "malformed marker span is rejected")
+	sixty := numberedLines(60)
+	trimmed := stateForLines(sixty, 30)
+	trimmed.Window = provider.RequestWindow{Lines: sixty[10:50], Start: 10, CursorLine: 19}
+	trimmedReplaced := append([]string{"changed"}, sixty[31:45]...)
+
+	abc := stateForLines([]string{"a", "b", "c"}, 2)
+	empty := &types.CompletionResponse{}
+
+	tests := []struct {
+		name   string
+		state  *provider.RequestState
+		result openai.CompletionResult
+		want   *types.CompletionResponse
+	}{
+		{
+			name:   "maps the numbered span to document lines",
+			state:  stateForLines(forty, 20),
+			result: openai.CompletionResult{Text: "<|marker_2|>\n" + strings.Join(replaced, "\n") + "\n<|marker_3|>" + zeta21EOSMarker},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 21, EndLineInc: 35, Lines: replaced}},
+		},
+		{
+			name:   "applies the trimmed window offset",
+			state:  trimmed,
+			result: openai.CompletionResult{Text: "<|marker_2|>\n" + strings.Join(trimmedReplaced, "\n") + "\n<|marker_3|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 31, EndLineInc: 45, Lines: trimmedReplaced}},
+		},
+		{
+			name:   "keeps a deletion-only edit",
+			state:  stateForLines([]string{"obsolete()"}, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n<|marker_2|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{}}},
+		},
+		{
+			name:   "keeps an insertion into an empty buffer",
+			state:  stateForLines(nil, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\ninserted()\n<|marker_2|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 0, Lines: []string{"inserted()"}}},
+		},
+		{
+			name:   "maps the cursor marker inside the span to a cursor target",
+			state:  stateForLines([]string{"first", "old", "last"}, 2),
+			result: openai.CompletionResult{Text: "<|marker_1|>\r\nfirst\nnew" + cursorMarker + "\nlast\r\n<|marker_2|>"},
+			want: &types.CompletionResponse{
+				Completion:   &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"first", "new", "last"}},
+				CursorTarget: &types.CursorPredictionTarget{LineNumber: 2, ShouldRetrigger: true},
+			},
+		},
+		{"a repeated marker is NO_EDITS", abc, openai.CompletionResult{Text: "<|marker_1|><|marker_1|>"}, empty},
+		{"truncated generation is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\nx\n<|marker_2|>", FinishReason: "length"}, empty},
+		{"text without markers is rejected", abc, openai.CompletionResult{Text: "changed"}, empty},
+		{"a single marker is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\nchanged"}, empty},
+		{"descending markers are rejected", abc, openai.CompletionResult{Text: "<|marker_2|>\nchanged\n<|marker_1|>"}, empty},
+		{"text between repeated markers is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>changed<|marker_1|>"}, empty},
+		{"more than two markers are rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\na\n<|marker_2|>\nb\n<|marker_3|>"}, empty},
+		{"markers past the last boundary are rejected", abc, openai.CompletionResult{Text: "<|marker_9|>\nchanged\n<|marker_10|>"}, empty},
+		{"marker zero is rejected", abc, openai.CompletionResult{Text: "<|marker_0|>\nchanged\n<|marker_1|>"}, empty},
 	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := newZeta21TestProvider().Parse(tt.state, &tt.result)
 
-func TestZeta21Parse_RecognizesRepeatedMarkerAsNoEdits(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"first", "second", "third"}, 2, 0)
-	output := "<|marker_1|><|marker_1|>"
-
-	span, ok := decodeZeta21MarkerSpan(ctx, output)
-	assert.True(t, ok, "repeated marker is a valid protocol response")
-	assert.True(t, span.noEdits, "repeated marker represents NO_EDITS")
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{Text: output})
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion == nil, "NO_EDITS has no completion")
-	assert.True(t, resp.CursorTarget == nil, "NO_EDITS has no cursor target")
-}
-
-func TestZeta21Parse_AppliesTrimmedWindowOffset(t *testing.T) {
-	p := newZeta21TestProvider()
-	lines := make([]string, 60)
-	for i := range lines {
-		lines[i] = fmt.Sprintf("line %d", i)
+			assert.NoError(t, err, "parse")
+			assert.Equal(t, tt.want, resp, "response")
+		})
 	}
-	input := testInput("main.go", lines, 30, 0)
-	ctx := stateForInput(input, nil)
-	ctx.Window = provider.RequestWindow{
-		Lines:      lines[10:50],
-		Start:      10,
-		CursorLine: 19,
-	}
-	replacement := append([]string(nil), lines[30:45]...)
-	replacement[0] = "changed"
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{
-		Text: "<|marker_2|>\n" + strings.Join(replacement, "\n") + "\n<|marker_3|>",
-	})
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion != nil, "has a completion")
-	if resp.Completion == nil {
-		return
-	}
-	assert.Equal(t, 31, resp.Completion.StartLine, "start includes the trimmed window offset")
-	assert.Equal(t, 45, resp.Completion.EndLineInc, "end includes the trimmed window offset")
-}
-
-func TestZeta21Parse_PreservesDeletionOnlyEdit(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"obsolete()"}, 1, 0)
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{Text: "<|marker_1|>\n<|marker_2|>"})
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion != nil, "deletion is a completion")
-	if resp.Completion == nil {
-		return
-	}
-	assert.Equal(t, 1, resp.Completion.StartLine, "deletion starts at first boundary")
-	assert.Equal(t, 1, resp.Completion.EndLineInc, "deletion ends at second boundary")
-	assert.Equal(t, []string{}, resp.Completion.Lines, "replacement is empty")
-}
-
-func TestZeta21Parse_PreservesInsertionOnlyEdit(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", nil, 1, 0)
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{Text: "<|marker_1|>\ninserted()\n<|marker_2|>"})
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion != nil, "insertion is a completion")
-	if resp.Completion == nil {
-		return
-	}
-	assert.Equal(t, 1, resp.Completion.StartLine, "insertion starts at the first line")
-	assert.Equal(t, 0, resp.Completion.EndLineInc, "zero-width span replaces no existing line")
-	assert.Equal(t, []string{"inserted()"}, resp.Completion.Lines, "inserted content is preserved")
-}
-
-func TestZeta21Parse_MapsCursorMarkerInsideSelectedSpan(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"first", "old", "last"}, 2, 0)
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{
-		Text: "<|marker_1|>\nfirst\nnew" + cursorMarker + "\nlast\n<|marker_2|>",
-	})
-	assert.Equal(t, nil, err, "parse should succeed")
-	assert.True(t, resp.Completion != nil, "has a completion")
-	assert.True(t, resp.CursorTarget != nil, "has a cursor target")
-	if resp.Completion == nil || resp.CursorTarget == nil {
-		return
-	}
-	assert.Equal(t, []string{"first", "new", "last"}, resp.Completion.Lines, "cursor marker is removed from code")
-	assert.Equal(t, int32(2), resp.CursorTarget.LineNumber, "cursor target maps to the output line")
-}
-
-func TestZeta21Parse_RejectsTruncatedGeneration(t *testing.T) {
-	p := newZeta21TestProvider()
-	ctx := stateForLines("main.go", []string{"old"}, 1, 0)
-
-	resp, err := p.Parse(ctx, &openai.CompletionResult{
-		Text:         "<|marker_1|>\nnew\n<|marker_2|>",
-		FinishReason: "length",
-	})
-	assert.Equal(t, nil, err, "parse should not return an error")
-	assert.True(t, resp.Completion == nil, "truncated generation is rejected")
 }
 
 func TestZeta21StreamCompletion_PreservesFullReplacement(t *testing.T) {
@@ -345,11 +143,7 @@ func TestZeta21StreamCompletion_PreservesFullReplacement(t *testing.T) {
 	p := NewProvider21(&types.ProviderConfig{
 		URL: server.URL, Model: "zeta-2.1", MaxTokens: 2048,
 	})
-	input := sourcectx.CompletionInput{Current: sourcectx.CurrentSnapshot{
-		File:           sourcectx.FileSnapshot{Path: "main.go", Lines: []string{"old"}},
-		Cursor:         sourcectx.CursorPosition{Row: 1},
-		ViewportHeight: 1,
-	}}
+	input := zeta21StreamInput()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	batch, err := p.Complete(ctx, input)
@@ -373,6 +167,81 @@ func TestZeta21StreamCompletion_PreservesFullReplacement(t *testing.T) {
 	assert.Equal(t, batch, result, "stream preserves replacement beyond viewport")
 }
 
-func TestZeta21Complete_ImplementsBatchFlow(t *testing.T) {
-	var _ provider.CompletionFlow[*openai.CompletionRequest, *openai.CompletionResult] = newZeta21TestProvider()
+// zeta21StreamServer streams chunks as completion events, then blocks until
+// the client goes away when hold is set. sent is closed once the chunks are
+// sent, released once the server no longer holds the request.
+func zeta21StreamServer(t *testing.T, chunks []string, hold bool) (url string, sent, released <-chan struct{}) {
+	t.Helper()
+	sentCh, done := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, chunk := range chunks {
+			data, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"text": chunk}}})
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		}
+		close(sentCh)
+		if hold {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, sentCh, done
+}
+
+func zeta21StreamInput() sourcectx.CompletionInput {
+	return sourcectx.CompletionInput{Current: sourcectx.CurrentSnapshot{
+		File:           sourcectx.FileSnapshot{Path: "main.go", Lines: []string{"old"}},
+		Cursor:         sourcectx.CursorPosition{Row: 1},
+		ViewportHeight: 1,
+	}}
+}
+
+func TestZeta21StreamCompletion_JoinsChunksSplitInsideMarkers(t *testing.T) {
+	url, _, _ := zeta21StreamServer(t, []string{
+		"<|mar", "ker_1|>\nne", "w\nco", "de\n<|marker", "_2|><[end▁of", "▁sentence]>ignored",
+	}, false)
+	p := NewProvider21(&types.ProviderConfig{URL: url, Model: "zeta-2.1", MaxTokens: 2048})
+
+	stream, err := p.StreamCompletion(t.Context(), zeta21StreamInput())
+	assert.NoError(t, err, "start completion stream")
+	if err != nil {
+		return
+	}
+	defer stream.Cancel()
+	for range stream.Lines() {
+	}
+	result, err := stream.Finish()
+
+	assert.NoError(t, err, "finish completion stream")
+	assert.Equal(t, &types.CompletionResponse{Completion: &types.Completion{
+		StartLine: 1, EndLineInc: 1, Lines: []string{"new", "code"},
+	}}, result, "replacement from chunked markers")
+}
+
+func TestZeta21StreamCompletion_CancelReleasesTheServer(t *testing.T) {
+	url, sent, released := zeta21StreamServer(t, []string{"<|marker_1|>\n", "new\n"}, true)
+	p := NewProvider21(&types.ProviderConfig{URL: url, Model: "zeta-2.1", MaxTokens: 2048})
+
+	stream, err := p.StreamCompletion(t.Context(), zeta21StreamInput())
+	assert.NoError(t, err, "start completion stream")
+	if err != nil {
+		return
+	}
+	<-sent
+	stream.Cancel()
+	for range stream.Lines() {
+	}
+
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the model server still holds the request after cancel")
+	}
+	result, _ := stream.Finish()
+	assert.True(t, result == nil || result.Completion == nil, "a cancelled stream proposes no edit")
 }

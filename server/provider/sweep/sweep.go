@@ -43,11 +43,11 @@ func NewProvider(config *types.ProviderConfig) *Provider {
 }
 
 func (p *Provider) Complete(ctx context.Context, input sourcectx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(ctx, input, p.ProviderConfig(), p)
+	return provider.StartBatch(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
 }
 
 func (p *Provider) StreamCompletion(ctx context.Context, input sourcectx.CompletionInput) (engine.CompletionStream, error) {
-	return p.OpenAI.StartStream(ctx, input, p.ProviderConfig(), p)
+	return p.OpenAI.StartStream(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
 }
 
 func (p *Provider) Build(ctx *provider.RequestState) (*openai.CompletionRequest, error) {
@@ -403,7 +403,7 @@ func formatGitDiffSection(gd *types.GitDiffContext) string {
 	if gd == nil || gd.Diff == "" {
 		return ""
 	}
-	return "<|file_sep|>context/staged_diff\n" + gd.Diff
+	return "<|file_sep|>context/staged_diff\n" + gd.Diff + "\n"
 }
 
 func parseCompletion(ctx *provider.RequestState, completionText string, endLineInc int) *types.CompletionResponse {

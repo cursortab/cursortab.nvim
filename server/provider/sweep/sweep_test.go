@@ -2,153 +2,143 @@ package sweep
 
 import (
 	"context"
+	"flag"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
 	"cursortab/assert"
 	"cursortab/client/openai"
 	sourcectx "cursortab/ctx"
 	"cursortab/provider"
 	"cursortab/types"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
 )
 
-func completionInput(filePath string, lines []string, cursorRow int, cursorCol int, materials ...sourcectx.Materials) sourcectx.CompletionInput {
-	var collected sourcectx.Materials
-	for _, material := range materials {
-		collected = append(collected, material...)
+var update = flag.Bool("update", false, "rewrite golden prompt files")
+
+// assertGolden compares got with testdata/<name>.golden, rewriting the file
+// under -update.
+func assertGolden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", name+".golden")
+	if *update {
+		assert.NoError(t, os.WriteFile(path, []byte(got), 0o644), "write golden")
 	}
+	want, err := os.ReadFile(path)
+	assert.NoError(t, err, "read golden")
+	assert.Equal(t, string(want), got, path)
+}
+
+func completionInput(filePath string, lines []string, cursorRow int, cursorCol int, materials sourcectx.Materials) sourcectx.CompletionInput {
 	return sourcectx.CompletionInput{
 		Current: sourcectx.CurrentSnapshot{
-			File: sourcectx.FileSnapshot{
-				Path:  filePath,
-				Lines: lines,
-			},
-			Cursor: sourcectx.CursorPosition{
-				Row: cursorRow,
-				Col: cursorCol,
-			},
+			File:   sourcectx.FileSnapshot{Path: filePath, Lines: lines},
+			Cursor: sourcectx.CursorPosition{Row: cursorRow, Col: cursorCol},
 		},
-		Materials: collected,
+		Materials: materials,
 	}
 }
 
-func stateForInput(input sourcectx.CompletionInput, config *types.ProviderConfig) *provider.RequestState {
+func stateForInput(input sourcectx.CompletionInput) *provider.RequestState {
 	return &provider.RequestState{
 		Input:  input,
 		Window: provider.RequestWindow{Lines: input.Current.File.Lines, CursorLine: input.Current.Cursor.Row - 1},
 	}
 }
 
-func buildPromptForTest(p *Provider, ctx *provider.RequestState) *openai.CompletionRequest {
-	req, err := p.Build(ctx)
-	if err != nil {
-		panic(err)
-	}
-	return req
+var mainLines = []string{
+	"package main",
+	"",
+	"import \"fmt\"",
+	"",
+	"func add(a, b int) int {",
+	"\treturn a + b",
+	"}",
+	"",
+	"func sub(a, )",
+	"",
+	"func main() {",
+	"\tfmt.Println(add(1, 2))",
+	"}",
 }
 
-func parseCompletionForTest(p *Provider, ctx *provider.RequestState, result *openai.CompletionResult) *types.CompletionResponse {
-	resp, err := p.Parse(ctx, result)
-	if err != nil {
-		panic(err)
-	}
-	return resp
-}
-
-func TestBuildPrompt_EmptyLines(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForInput(completionInput("main.go", nil, 1, 0), config)
-
-	req := buildPromptForTest(p, ctx)
-
-	assert.True(t, strings.Contains(req.Prompt, "<|file_sep|>original/main.go"), "should have original marker")
-	assert.True(t, strings.Contains(req.Prompt, "<|file_sep|>current/main.go"), "should have current marker")
-	assert.True(t, strings.Contains(req.Prompt, "<|file_sep|>updated/main.go"), "should have updated marker")
-}
-
-func TestBuildPrompt_WithContent(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForInput(completionInput("main.go", []string{"line 1", "line 2"}, 1, 0), config)
-
-	req := buildPromptForTest(p, ctx)
-
-	assert.True(t, strings.Contains(req.Prompt, "line 1\nline 2"), "should contain file content")
-}
-
-func TestBuildPrompt_WithDiffHistory(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForInput(completionInput("main.go", []string{"line 1"}, 1, 0, sourcectx.Materials{
-		sourcectx.EditHistory{Files: []*types.FileDiffHistory{
-			{
-				FileName: "other.go",
-				DiffHistory: []*types.DiffEntry{
-					{Original: "old code", Updated: "new code"},
-				},
-			},
+// materials carries every material the Sweep prompt reads.
+func materials(actions ...*types.UserAction) sourcectx.Materials {
+	return sourcectx.Materials{
+		sourcectx.RecentFiles{Files: []*types.RecentBufferSnapshot{
+			{FilePath: "math.go", Lines: []string{"package main", "", "func mul(a, b int) int { return a * b }"}},
 		}},
-	}), config)
-
-	req := buildPromptForTest(p, ctx)
-
-	assert.True(t, strings.Contains(req.Prompt, "other.go.diff"), "should have diff section")
-	assert.True(t, strings.Contains(req.Prompt, "original:\nold code"), "should have original in diff")
-	assert.True(t, strings.Contains(req.Prompt, "updated:\nnew code"), "should have updated in diff")
+		sourcectx.Treesitter{Data: &types.TreesitterContext{
+			EnclosingSignature: "func sub(a, )",
+			Siblings:           []*types.TreesitterSymbol{{Line: 5, Signature: "func add(a, b int) int"}},
+			Imports:            []string{"\"fmt\""},
+		}},
+		sourcectx.Diagnostics{Data: &types.Diagnostics{Items: []*types.Diagnostic{
+			{Severity: types.SeverityError, Message: "expected type", Source: "gopls", Range: &types.CursorRange{StartLine: 9}},
+			{Severity: types.SeverityWarning, Message: "file not formatted"},
+		}}},
+		sourcectx.EditHistory{Files: []*types.FileDiffHistory{
+			{FileName: "main.go", DiffHistory: []*types.DiffEntry{
+				{Original: "func sub()", Updated: "func sub(a, )"},
+				{Original: "same", Updated: "same"},
+			}},
+			{FileName: "math.go"},
+		}},
+		sourcectx.GitDiff{Data: &types.GitDiffContext{Diff: "diff --git a/math.go b/math.go\n+func mul(a, b int) int { return a * b }"}},
+		sourcectx.UserActions{Actions: actions},
+	}
 }
 
-func TestParseCompletion_NoChange(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
+func TestBuildPrompt(t *testing.T) {
+	insertAbove := &types.UserAction{ActionType: types.ActionInsertChar, LineNumber: 6}
+	insertAtCursor := &types.UserAction{ActionType: types.ActionInsertChar, LineNumber: 9}
+
+	// A window that drops the first two lines numbers the sections from 3.
+	trimmed := stateForInput(completionInput("main.go", mainLines, 9, 12, materials(insertAtCursor)))
+	trimmed.Window = provider.RequestWindow{Lines: mainLines[2:], Start: 2, CursorLine: 6}
+
+	tests := []struct {
+		name  string
+		state *provider.RequestState
+	}{
+		{"sweep_full", trimmed},
+		{"sweep_insertion_above_cursor", stateForInput(completionInput("main.go", mainLines, 9, 12, materials(insertAbove)))},
+		{"sweep_empty_buffer", stateForInput(completionInput("main.go", nil, 1, 0, materials()))},
 	}
-	p := NewProvider(config)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := NewProvider(&types.ProviderConfig{Model: "test-model"}).Build(tt.state)
 
-	ctx := stateForInput(completionInput("", []string{"line 1", "line 2"}, 1, 0), config)
-
-	resp := parseCompletionForTest(p, ctx, &openai.CompletionResult{
-		Text: "line 1\nline 2",
-	})
-	assert.Nil(t, resp.Completion, "no completions when text is same")
+			assert.NoError(t, err, "build")
+			assert.Equal(t, stopTokens, req.Stop, "stop tokens")
+			assertGolden(t, tt.name, req.Prompt)
+		})
+	}
 }
 
-func TestParseCompletion_WithChange(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
+func TestParse(t *testing.T) {
+	lines := []string{"line 1", "line 2"}
+	tests := []struct {
+		name string
+		text string
+		want *types.Completion
+	}{
+		{"identical text proposes nothing", "line 1\nline 2", nil},
+		{"identical text before a stop marker proposes nothing", "line 1\nline 2\n<|file_sep|>", nil},
+		{"replaces the window with the changed text", "line 1\nmodified line 2", &types.Completion{StartLine: 1, EndLineInc: 2, Lines: []string{"line 1", "modified line 2"}}},
+		{"strips trailing stop markers", "line 1\nline 2!<|endoftext|>", &types.Completion{StartLine: 1, EndLineInc: 2, Lines: []string{"line 1", "line 2!"}}},
 	}
-	p := NewProvider(config)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := stateForInput(completionInput("main.go", lines, 1, 0, nil))
+			resp, err := NewProvider(&types.ProviderConfig{Model: "test-model"}).Parse(state, &openai.CompletionResult{Text: tt.text})
 
-	ctx := stateForInput(completionInput("", []string{"line 1", "line 2"}, 1, 0), config)
-
-	resp := parseCompletionForTest(p, ctx, &openai.CompletionResult{
-		Text: "line 1\nmodified line 2",
-	})
-	assert.NotNil(t, resp, "should have response")
-	assert.True(t, resp.Completion != nil, "should have completions")
-}
-
-func TestParseCompletion_StripsStopMarkers(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
+			assert.NoError(t, err, "parse")
+			assert.Equal(t, tt.want, resp.Completion, "completion")
+		})
 	}
-	p := NewProvider(config)
-
-	ctx := stateForInput(completionInput("", []string{"line 1"}, 1, 0), config)
-
-	resp := parseCompletionForTest(p, ctx, &openai.CompletionResult{
-		Text: "modified line 1<|file_sep|>",
-	})
-	assert.NotNil(t, resp, "should have response")
 }
 
 func TestStreamCompletion_EditBelowPrefill(t *testing.T) {
@@ -160,28 +150,13 @@ func TestStreamCompletion_EditBelowPrefill(t *testing.T) {
 	}))
 	defer server.Close()
 
-	lines := []string{
-		"package main",
-		"",
-		"import \"fmt\"",
-		"",
-		"func add(a, b int) int {",
-		"\treturn a + b",
-		"}",
-		"",
-		"func sub(a, )",
-		"",
-		"func main() {",
-		"\tfmt.Println(add(1, 2))",
-		"}",
-	}
 	p := NewProvider(&types.ProviderConfig{
 		URL:               server.URL,
 		MaxTokens:         512,
 		CompletionTimeout: 5000,
 	})
 
-	stream, err := p.StreamCompletion(context.Background(), completionInput("main.go", lines, 9, 12))
+	stream, err := p.StreamCompletion(context.Background(), completionInput("main.go", mainLines, 9, 12, nil))
 	assert.NoError(t, err, "start stream")
 
 	var streamed []string

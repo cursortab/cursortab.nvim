@@ -1,12 +1,18 @@
 package inline
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
 	"cursortab/assert"
 	"cursortab/client/openai"
 	sourcectx "cursortab/ctx"
 	"cursortab/provider"
 	"cursortab/types"
-	"testing"
 )
 
 func completionInput(lines []string, cursorRow int, cursorCol int) sourcectx.CompletionInput {
@@ -23,7 +29,7 @@ func completionInput(lines []string, cursorRow int, cursorCol int) sourcectx.Com
 	}
 }
 
-func stateForLines(lines []string, cursorRow int, cursorCol int, config *types.ProviderConfig) *provider.RequestState {
+func stateForLines(lines []string, cursorRow int, cursorCol int) *provider.RequestState {
 	input := completionInput(lines, cursorRow, cursorCol)
 	return &provider.RequestState{
 		Input:  input,
@@ -31,159 +37,85 @@ func stateForLines(lines []string, cursorRow int, cursorCol int, config *types.P
 	}
 }
 
-func buildPromptForTest(p *Provider, ctx *provider.RequestState) *openai.CompletionRequest {
-	req, err := p.Build(ctx)
-	if err != nil {
-		panic(err)
+func TestBuildPrompt(t *testing.T) {
+	tests := []struct {
+		name  string
+		lines []string
+		row   int
+		col   int
+		want  string
+	}{
+		{"empty buffer", nil, 1, 0, ""},
+		{"text before the cursor", []string{"hello world"}, 1, 5, "hello"},
+		{"lines above and the cursor line prefix", []string{"line 1", "line 2", "line 3"}, 3, 4, "line 1\nline 2\nline"},
+		{"whole line when the cursor is past its end", []string{"short"}, 1, 100, "short"},
+		// After Enter with auto-indent the model would see a finished line
+		// in trailing indentation and stop without generating anything.
+		{"no trailing whitespace on the cursor line", []string{"def bubble_sort(arr):", "    "}, 2, 4, "def bubble_sort(arr):\n"},
 	}
-	return req
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &types.ProviderConfig{Model: "test-model", Temperature: 0.5, MaxTokens: 50}
+			req, err := NewProvider(config).Build(stateForLines(tt.lines, tt.row, tt.col))
+
+			assert.NoError(t, err, "build")
+			assert.Equal(t, &openai.CompletionRequest{
+				Model:       "test-model",
+				Prompt:      tt.want,
+				Temperature: 0.5,
+				MaxTokens:   50,
+				Stop:        []string{"\n"},
+				N:           1,
+			}, req, "request")
+		})
+	}
 }
 
-func parseCompletion(p *Provider, ctx *provider.RequestState, result *openai.CompletionResult) *types.CompletionResponse {
-	resp, err := p.Parse(ctx, result)
-	if err != nil {
-		panic(err)
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name   string
+		lines  []string
+		row    int
+		col    int
+		result openai.CompletionResult
+		want   []string
+	}{
+		{"appends to the cursor line", []string{"func main() {"}, 1, 13, openai.CompletionResult{Text: " fmt.Println()"}, []string{"func main() { fmt.Println()"}},
+		{"clamps the cursor to the line end", []string{"abc"}, 1, 100, openai.CompletionResult{Text: "def"}, []string{"abcdef"}},
+		// The prompt drops the indentation, so the model sends it back and
+		// the line must not be indented twice.
+		{"does not double the indentation of a blank line", []string{"def bubble_sort(arr):", "    "}, 2, 4, openai.CompletionResult{Text: "    n = len(arr)"}, []string{"    n = len(arr)"}},
+		{"rejects a truncated result", []string{"abc"}, 1, 3, openai.CompletionResult{Text: "def", FinishReason: "length"}, nil},
 	}
-	return resp
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := NewProvider(&types.ProviderConfig{Model: "test-model"}).Parse(stateForLines(tt.lines, tt.row, tt.col), &tt.result)
+
+			assert.NoError(t, err, "parse")
+			if tt.want == nil {
+				assert.Nil(t, resp.Completion, "completion")
+				return
+			}
+			assert.Equal(t, &types.Completion{StartLine: tt.row, EndLineInc: tt.row, Lines: tt.want}, resp.Completion, "completion")
+		})
+	}
 }
 
-func TestBuildPrompt_EmptyLines(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model:       "test-model",
-		Temperature: 0.5,
-		MaxTokens:   50,
-	}
-	p := NewProvider(config)
+// max_tokens limits the generated text of an inline completion, not the
+// prompt, so a long cursor line within context_size still gets a completion.
+func TestCompleteSendsLongCursorLineWithinContextSize(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		io.WriteString(w, `{"choices":[{"text":" done","finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	p := NewProvider(&types.ProviderConfig{URL: server.URL, ContextSize: 4096, MaxTokens: 64})
+	line := "x := " + strings.Repeat("a", 4096)
 
-	ctx := stateForLines(nil, 1, 0, config)
+	resp, err := p.Complete(context.Background(), completionInput([]string{line}, 1, len(line)))
 
-	req := buildPromptForTest(p, ctx)
-
-	assert.Equal(t, "", req.Prompt, "prompt should be empty")
-	assert.Equal(t, "test-model", req.Model, "model")
-	assert.Equal(t, 0.5, req.Temperature, "temperature")
-	assert.Equal(t, 50, req.MaxTokens, "max tokens")
-}
-
-func TestBuildPrompt_SingleLine(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"hello world"}, 1, 5, config)
-
-	req := buildPromptForTest(p, ctx)
-
-	assert.Equal(t, "hello", req.Prompt, "prompt should include text before cursor")
-}
-
-func TestBuildPrompt_MultiLine(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"line 1", "line 2", "line 3"}, 3, 4, config)
-
-	req := buildPromptForTest(p, ctx)
-
-	expected := "line 1\nline 2\nline"
-	assert.Equal(t, expected, req.Prompt, "prompt should include lines before and partial current line")
-}
-
-func TestBuildPrompt_CursorBeyondLineLength(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"short"}, 1, 100, config)
-
-	req := buildPromptForTest(p, ctx)
-
-	assert.Equal(t, "short", req.Prompt, "prompt should include entire line when cursor is beyond")
-}
-
-func TestParseCompletion(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"func main() {"}, 1, 13, config)
-
-	resp := parseCompletion(p, ctx, &openai.CompletionResult{Text: " fmt.Println()"})
-	assert.NotNil(t, resp, "response should not be nil")
-	assert.NotNil(t, resp.Completion, "should have 1 completion")
-	assert.Equal(t, "func main() { fmt.Println()", resp.Completion.Lines[0], "completion merged with line")
-}
-
-func TestParseCompletion_CursorClamped(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"abc"}, 1, 100, config)
-
-	resp := parseCompletion(p, ctx, &openai.CompletionResult{Text: "def"})
-	assert.Equal(t, "abcdef", resp.Completion.Lines[0], "cursor clamped to line end")
-}
-
-func TestParseCompletion_RejectsTruncatedResult(t *testing.T) {
-	p := NewProvider(&types.ProviderConfig{Model: "test-model"})
-	ctx := stateForLines([]string{"abc"}, 1, 3, &types.ProviderConfig{Model: "test-model"})
-
-	resp := parseCompletion(p, ctx, &openai.CompletionResult{
-		Text:         "def",
-		FinishReason: "length",
-	})
-	assert.Nil(t, resp.Completion, "truncated result should not produce completion")
-}
-
-// TestBuildPrompt_StripsCursorLineTrailingWhitespace tests that when the cursor is at the
-// end of a whitespace-only line (e.g., after pressing Enter with auto-indent), the trailing
-// whitespace is stripped from the prompt. This prevents the model from seeing trailing
-// whitespace and generating an empty completion (the model stops immediately when the
-// prompt ends with indentation, as it considers the line already "complete").
-func TestBuildPrompt_StripsCursorLineTrailingWhitespace(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{
-		"def bubble_sort(arr):",
-		"    ", // auto-indent: cursor at col 4, all whitespace
-	}, 2, 4, config)
-
-	req := buildPromptForTest(p, ctx)
-
-	// Prompt should NOT end with "    " (trailing whitespace)
-	// It should end with the line before cursor (no whitespace-only suffix)
-	expected := "def bubble_sort(arr):\n"
-	assert.Equal(t, expected, req.Prompt, "prompt should not include trailing whitespace on cursor line")
-}
-
-// TestParseCompletion_WhitespaceOnlyCursorLine tests that when the cursor is on a
-// whitespace-only line and the model returns a completion with leading indentation
-// (because the prompt had the whitespace stripped), parseCompletion does not double-indent.
-// The model returns "    n = len(arr)" and beforeCursor should be "" (stripped from "    "),
-// so newLine = "" + "    n = len(arr)" = "    n = len(arr)".
-func TestParseCompletion_WhitespaceOnlyCursorLine(t *testing.T) {
-	config := &types.ProviderConfig{
-		Model: "test-model",
-	}
-	p := NewProvider(config)
-
-	ctx := stateForLines([]string{"def bubble_sort(arr):", "    "}, 2, 4, config)
-
-	resp := parseCompletion(p, ctx, &openai.CompletionResult{
-		Text: "    n = len(arr)", // Model includes indentation since prompt had it stripped
-	})
-	assert.NotNil(t, resp, "response should not be nil")
-	assert.NotNil(t, resp.Completion, "should have 1 completion")
-	// Should be "    n = len(arr)" — not "        n = len(arr)" (double-indented)
-	assert.Equal(t, "    n = len(arr)", resp.Completion.Lines[0], "should not double-indent")
+	assert.NoError(t, err, "complete")
+	assert.Equal(t, 1, requests, "requests")
+	assert.NotNil(t, resp.Completion, "completion")
 }

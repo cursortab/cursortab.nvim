@@ -1,0 +1,123 @@
+<[fim-suffix]>	if err := h.store.Remove(id); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.All()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for _, item := range items {
+		fmt.Fprintln(w, item.Name)
+<[fim-prefix]><filename>server/store.go
+package server
+
+type Store interface {
+	Find(id string) (Item, error)
+}
+
+<filename>diagnostics
+line 5: [WARNING] unused import (source: gopls)
+line 9: [ERROR] undefined: Store (source: gopls)
+line 30: [ERROR] undefined: Item (source: gopls)
+line 50: [HINT] omit return
+line 55: [ERROR] missing return (source: compiler)
+[INFORMATION] file not formatted
+
+<filename>context/treesitter
+Enclosing scope: func (h *Handler) Put(w http.ResponseWriter, r *http.Request)
+Sibling: line 13: func (h *Handler) Get(w http.ResponseWriter, r *http.Request)
+Sibling: line 40: func (h *Handler) Delete(w http.ResponseWriter, r *http.Request)
+Import: "fmt"
+Import: "net/http"
+
+<filename>context/staged_diff
+diff --git a/server/store.go b/server/store.go
++	All() ([]Item, error)
+
+<filename>edit_history
+--- a/server/store.go
++++ b/server/store.go
+@@ -1,1 +1,1 @@
+-type Store struct{}
++type Store interface {
+
+--- a/server/handler.go
++++ b/server/handler.go
+@@ -1,1 +1,1 @@
+-	log Logger
++	log   Logger
+
+--- a/server/handler.go
++++ b/server/handler.go
+@@ -1,1 +1,1 @@
+-	h.log.Printf("saved")
++	h.log.Printf("saved %s ✓", id)
+
+// User accepted prediction:
+--- a/server/store.go
++++ b/server/store.go
+@@ -1,1 +1,1 @@
+-	Find(id string) Item
++	Find(id string) (Item, error)
+
+--- a/server/handler.go
++++ b/server/handler.go
+@@ -1,1 +1,1 @@
+-
++func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+
+--- a/server/store.go
++++ b/server/store.go
+@@ -1,1 +1,2 @@
+-}
++	All() ([]Item, error)
++}
+
+<filename>server/handler.go
+import (
+	"fmt"
+	"net/http"
+)
+
+type Handler struct {
+	store Store
+	log   Logger
+}
+
+func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	item, err := h.store.Find(id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	fmt.Fprintf(w, "%s", item.Name)
+}
+
+func (h *Handler) Put(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	name := r.FormValue("name")
+	if name == "" {
+		http.Error(w, "missing name", http.StatusBadRequest)
+		return
+	}
+	item := Item{ID: id, Name: name}
+	if err := h.store.Save(item); err != nil {
+<<<<<<< CURRENT
+		h.log.Printf("save %s: %v", id, err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.log.Printf("saved %s ✓<|user_cursor|>", id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+=======
+<[fim-middle]>

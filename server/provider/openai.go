@@ -135,13 +135,14 @@ type lineStreamSession struct {
 	err       error
 }
 
-// StartStream returns nil when the cursor line does not fit the context
-// budget; the batch path then returns an empty response.
-func (o OpenAI) StartStream(ctx context.Context, input sourcectx.CompletionInput, config *types.ProviderConfig, flow OpenAIStreamFlow) (engine.CompletionStream, error) {
-	if !cursorLineFits(input, config) {
+// StartStream streams flow for input within budget, as StartBatch does. It
+// returns nil when the cursor line does not fit the budget; the batch path
+// then returns an empty response.
+func (o OpenAI) StartStream(ctx context.Context, input sourcectx.CompletionInput, budget Budget, flow OpenAIStreamFlow) (engine.CompletionStream, error) {
+	if !cursorLineFits(input, budget) {
 		return nil, nil
 	}
-	state := prepareRequestState(input, config)
+	state := prepareRequestState(input, budget)
 	req, err := flow.Build(state)
 	if err != nil {
 		return nil, err

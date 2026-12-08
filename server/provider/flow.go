@@ -26,6 +26,7 @@ type RequestWindow struct {
 type RequestState struct {
 	Input  sourcectx.CompletionInput
 	Window RequestWindow
+	Budget Budget
 }
 
 // Base carries the provider facts engine reads before execution.
@@ -80,49 +81,48 @@ type CompletionFlow[RequestPayload any, RawResult any] interface {
 	Parse(*RequestState, RawResult) (*types.CompletionResponse, error)
 }
 
-// contextTokens returns the token budget of the request window, 0 for none.
-func contextTokens(config *types.ProviderConfig) int {
-	if config == nil {
-		return 0
-	}
-	if config.ContextSize != 0 {
-		return config.ContextSize
-	}
-	return config.MaxTokens
+// Budget bounds one request in estimated tokens, 0 for no bound.
+type Budget struct {
+	// Window bounds the request window trimmed around the cursor.
+	Window int
+	// Rewrite bounds the span of the window around the cursor that the model
+	// writes back.
+	Rewrite int
 }
 
-// cursorLineFits reports whether the cursor line fits the context budget.
-// The window never splits a line, so a longer one, such as minified code,
-// would overflow the budget on its own.
-func cursorLineFits(input sourcectx.CompletionInput, config *types.ProviderConfig) bool {
-	tokens := contextTokens(config)
+// cursorLineFits reports whether the cursor line fits the budget. The window
+// never splits a line, so a longer one, such as minified code, would overflow
+// the window or the rewrite on its own.
+func cursorLineFits(input sourcectx.CompletionInput, budget Budget) bool {
 	lines, row := input.Current.File.Lines, input.Current.Cursor.Row
-	if tokens <= 0 || row < 1 || row > len(lines) {
+	if row < 1 || row > len(lines) {
 		return true
 	}
-	if len(lines[row-1]) <= utils.EstimateCharsFromTokens(tokens) {
-		return true
+	for _, tokens := range []int{budget.Window, budget.Rewrite} {
+		if tokens > 0 && len(lines[row-1]) > utils.EstimateCharsFromTokens(tokens) {
+			logger.Debug("skipping request: cursor line of %d bytes exceeds the budget of %d tokens", len(lines[row-1]), tokens)
+			return false
+		}
 	}
-	logger.Debug("skipping request: cursor line of %d bytes exceeds the context budget", len(lines[row-1]))
-	return false
+	return true
 }
 
 // prepareRequestState derives the source frame shared by Build, Parse, and
-// stream windowing.
-func prepareRequestState(input sourcectx.CompletionInput, config *types.ProviderConfig) *RequestState {
+// stream windowing. The window is trimmed around the cursor to the window
+// budget.
+func prepareRequestState(input sourcectx.CompletionInput, budget Budget) *RequestState {
 	current := input.Current
-	state := &RequestState{Input: input}
+	state := &RequestState{Input: input, Budget: budget}
 	cursorLine := current.Cursor.Row - 1
 	var syntaxRanges []*types.LineRange
 	if material, ok := sourcectx.Find[sourcectx.Treesitter](input.Materials); ok && material.Data != nil {
 		syntaxRanges = material.Data.SyntaxRanges
 	}
-	contextSize := contextTokens(config)
 	trimmedLines, newCursorLine, _, trimOffset, didTrim := utils.TrimContentAroundCursor(
 		current.File.Lines,
 		cursorLine,
 		current.Cursor.Col,
-		contextSize,
+		budget.Window,
 		syntaxRanges,
 	)
 	state.Window.Lines = trimmedLines
@@ -141,16 +141,18 @@ func prepareRequestState(input sourcectx.CompletionInput, config *types.Provider
 	return state
 }
 
+// StartBatch runs flow for input within budget. A cursor line that does not
+// fit the budget gets an empty response without a request.
 func StartBatch[RequestPayload any, RawResult any](
 	reqCtx context.Context,
 	input sourcectx.CompletionInput,
-	config *types.ProviderConfig,
+	budget Budget,
 	flow CompletionFlow[RequestPayload, RawResult],
 ) (*types.CompletionResponse, error) {
-	if !cursorLineFits(input, config) {
+	if !cursorLineFits(input, budget) {
 		return EmptyResponse(), nil
 	}
-	state := prepareRequestState(input, config)
+	state := prepareRequestState(input, budget)
 	payload, err := flow.Build(state)
 	if err != nil {
 		return nil, err

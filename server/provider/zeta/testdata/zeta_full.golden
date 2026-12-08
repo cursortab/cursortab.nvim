@@ -1,0 +1,76 @@
+### Instruction:
+You are a code completion assistant and your task is to analyze user edits and then rewrite an excerpt that the user provides, suggesting the appropriate edits within the excerpt, taking into account the cursor location.
+
+### User Edits:
+
+User edited "main.go":
+```diff
+@@ -1,1 +1,2 @@
+-	fmt.Println(add(1, 2))
++	fmt.Println(add(1, 2))
++	fmt.Println(sub(3, 1))
+```
+
+User edited "main.go":
+```diff
+@@ -1,1 +1,1 @@
+-func sub() {}
++func sub(a, b int) int {
+```
+
+### Diagnostics:
+
+Diagnostics in "main.go":
+```diagnostics
+line 11: [ERROR] undefined: mul (source: gopls)
+```
+
+### Code Context:
+
+Enclosing scope: func main()
+Sibling symbols:
+  line 5: func add(a, b int) int
+  line 14: func sub(a, b int) int
+Imports:
+  "fmt"
+
+
+### Staged Changes:
+
+diff --git a/math.go b/math.go
++func mul(a, b int) int { return a * b }
+
+### Recent Files:
+
+```math.go
+package main
+
+func mul(a, b int) int { return a * b }
+```
+
+```doc.go
+// Package main adds numbers.
+```
+
+### User Excerpt:
+
+```main.go
+import "fmt"
+
+func add(a, b int) int {
+	return a + b
+}
+<|editable_region_start|>
+
+func main() {
+	fmt.Println(add(1, 2))
+	fmt.Println(sub<|user_cursor_is_here|>(3, 1))
+}
+<|editable_region_end|>
+
+func sub(a, b int) int {
+	return a - b
+}
+```
+
+### Response:

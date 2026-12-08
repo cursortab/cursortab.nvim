@@ -43,11 +43,11 @@ func NewProvider21(config *types.ProviderConfig) *Provider21 {
 }
 
 func (p *Provider21) Complete(ctx context.Context, input sourcectx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(ctx, input, p.ProviderConfig(), p)
+	return provider.StartBatch(ctx, input, editBudget(p.ProviderConfig()), p)
 }
 
 func (p *Provider21) StreamCompletion(ctx context.Context, input sourcectx.CompletionInput) (engine.CompletionStream, error) {
-	return p.OpenAI.StartStream(ctx, input, p.ProviderConfig(), p)
+	return p.OpenAI.StartStream(ctx, input, editBudget(p.ProviderConfig()), p)
 }
 
 func (p *Provider21) Build(ctx *provider.RequestState) (*openai.CompletionRequest, error) {
@@ -65,7 +65,7 @@ func (p *Provider21) Parse(ctx *provider.RequestState, result *openai.Completion
 
 // StreamArgs opts out of stream preview entirely: zeta-2.1's rewritten span is
 // chosen by the trailing marker's number, so no window is correct before the
-// stream finishes. The stream exists for server-side abortability only — every
+// stream finishes. The stream exists for server-side abortability only: every
 // line is suppressed and Finish parses the full text exactly like the batch
 // path, with the engine adopting the result when no stages were built.
 func (p *Provider21) StreamArgs(state *provider.RequestState) provider.OpenAIStreamArgs {
@@ -81,7 +81,7 @@ func assembleZeta21Prompt(ctx *provider.RequestState) string {
 	trimmed := ctx.Window.Lines
 	input := ctx.Input
 	current := input.Current
-	editableStart, editableEnd := computeEditableRange(trimmed, ctx.Window.CursorLine, ctx.Window.Start, treesitterRanges(input.Materials))
+	editableStart, editableEnd := editableRange(ctx)
 
 	var b strings.Builder
 	b.WriteString(fimSuffix)
@@ -175,7 +175,7 @@ type renderedZeta21Editable struct {
 }
 
 func zeta21MarkerBoundaryLines(ctx *provider.RequestState) []int {
-	start, end := computeEditableRange(ctx.Window.Lines, ctx.Window.CursorLine, ctx.Window.Start, treesitterRanges(ctx.Input.Materials))
+	start, end := editableRange(ctx)
 	rendered := renderZeta21Editable(ctx.Window.Lines, start, end, ctx.Window.CursorLine, ctx.Input.Current.Cursor.Col)
 	return rendered.boundaryLines
 }

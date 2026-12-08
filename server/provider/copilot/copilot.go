@@ -1,17 +1,10 @@
 // Package copilot implements the GitHub Copilot NES (Next-Edit Suggestion) provider.
 //
 // This provider delegates to the Copilot LSP server already running in Neovim.
-// No prompt is built in Go — instead, a textDocument/copilotInlineEdit LSP request
-// is sent via Neovim RPC:
-//
-//	{
-//	  "textDocument": {"uri": "file:///path/to/file.go", "version": 5},
-//	  "position":     {"line": 9, "character": 12},     // 0-indexed, UTF-16
-//	  "context":      {"triggerKind": 2}
-//	}
-//
-// The Copilot LSP responds with an array of edits (LSP TextEdit format with
-// UTF-16 character offsets), which are converted to line-based completions.
+// No prompt is built in Go: instead, a textDocument/copilotInlineEdit LSP request
+// is sent via Neovim RPC with a 0-indexed UTF-16 position. The Copilot LSP
+// responds with an array of edits (LSP TextEdit format with UTF-16 character
+// offsets), which are converted to line-based completions.
 package copilot
 
 import (
@@ -109,19 +102,23 @@ func NewProvider(buf LSPBuffer) *Provider {
 }
 
 func (p *Provider) Complete(reqCtx context.Context, input ctx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(reqCtx, input, nil, p)
+	return provider.StartBatch(reqCtx, input, provider.Budget{}, p)
 }
 
 func (p *Provider) Build(state *provider.RequestState) (copilotRequest, error) {
 	current := state.Input.Current
 	return copilotRequest{
-		uri:       buildDocumentURI(current),
+		uri:       current.URI(),
 		cursorRow: current.Cursor.Row,
 		cursorCol: current.Cursor.Col,
 	}, nil
 }
 
 func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEdit, error) {
+	if req.uri == "" {
+		logger.Debug("copilot: skipping buffer without a name")
+		return nil, nil
+	}
 	clientInfo, err := p.buffer.GetCopilotClient()
 	if err != nil {
 		return nil, fmt.Errorf("check copilot client: %w", err)
@@ -176,14 +173,6 @@ func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEd
 
 func (p *Provider) Parse(state *provider.RequestState, edits []copilotEdit) (*types.CompletionResponse, error) {
 	return p.convertEdits(edits, state.Input.Current)
-}
-
-func buildDocumentURI(current ctx.CurrentSnapshot) string {
-	filePath := current.File.Path
-	if strings.HasPrefix(filePath, "/") {
-		return "file://" + filePath
-	}
-	return "file://" + current.WorkspacePath + "/" + filePath
 }
 
 // HandleNESResponse is called by the RPC handler when Copilot responds

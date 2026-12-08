@@ -62,10 +62,10 @@ func (c *Client) SendEvent(ctx context.Context, req *EventRequest) error {
 		return fmt.Errorf("send: %w", err)
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, respBody)
 	}
 
 	return nil

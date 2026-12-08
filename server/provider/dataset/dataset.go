@@ -41,6 +41,6 @@ func (s *Sender) SendMetric(ctx context.Context, event metrics.Event) {
 	}
 
 	if err := s.client.SendEvent(ctx, req); err != nil {
-		logger.Debug("dataset: failed to send %s event: %v", event.Type, err)
+		logger.Warn("dataset: failed to send %s event: %v", event.Type, err)
 	}
 }

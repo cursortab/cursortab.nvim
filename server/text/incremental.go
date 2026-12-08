@@ -2,6 +2,7 @@ package text
 
 import (
 	"cursortab/logger"
+	"slices"
 )
 
 // IncrementalDiffBuilder builds diff results incrementally as lines stream in.
@@ -269,10 +270,16 @@ func (b *IncrementalStageBuilder) Finalize() *StagingResult {
 // computeDiffSplit diffs oldLines and newLines in two parts that share old
 // line oldEnd and new line newEnd (1-indexed), which are equal: the lines up
 // to them and the lines from them. The first part classifies the shared line,
-// so the result up to it is ComputeDiff's on the first part alone.
+// so the result up to it is ComputeDiff's on the first part alone. The second
+// part replaces the shared line with a line found nowhere else, so its diff
+// keeps the line equal and places no change on it.
 func computeDiffSplit(oldLines, newLines []string, oldEnd, newEnd int) *DiffResult {
 	head := ComputeDiff(JoinLines(oldLines[:oldEnd]), JoinLines(newLines[:newEnd]))
-	tail := ComputeDiff(JoinLines(oldLines[oldEnd-1:]), JoinLines(newLines[newEnd-1:]))
+	sentinel := uniqueLine(oldLines, newLines)
+	tail := ComputeDiff(
+		JoinLines(slices.Concat([]string{sentinel}, oldLines[oldEnd:])),
+		JoinLines(slices.Concat([]string{sentinel}, newLines[newEnd:])),
+	)
 	oldShift, newShift := oldEnd-1, newEnd-1
 	shift := func(line, by int) int {
 		if line > 0 {
@@ -302,4 +309,13 @@ func computeDiffSplit(oldLines, newLines []string, oldEnd, newEnd int) *DiffResu
 		result.LineMapping.OldToNew = append(result.LineMapping.OldToNew, shift(line, newShift))
 	}
 	return result
+}
+
+// uniqueLine returns a line that is in neither oldLines nor newLines.
+func uniqueLine(oldLines, newLines []string) string {
+	line := "\x00"
+	for slices.Contains(oldLines, line) || slices.Contains(newLines, line) {
+		line += "\x00"
+	}
+	return line
 }

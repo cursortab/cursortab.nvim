@@ -3,6 +3,7 @@ package text
 import (
 	"cursortab/assert"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
 )
@@ -1451,4 +1452,50 @@ func TestIncrementalStageBuilder_ShownStageIsFinalStage(t *testing.T) {
 			assert.True(t, slices.Contains(finalJSON, toJSON(t, ToLuaFormat(shown, shown.BufferStart))), "shown stage is a final stage")
 		})
 	}
+}
+
+func TestIncrementalStageBuilder_FinalStagesRebuildTheStreamedText(t *testing.T) {
+	// Repeated lines such as braces and blank lines let a diff place an edit
+	// on either of two equal lines, which is where split diffs go wrong.
+	vocab := []string{"a", "a", "}", "}", "", "", "x := 1", "return", "c"}
+	rng := rand.New(rand.NewPCG(1, 2))
+	pick := func() string { return vocab[rng.IntN(len(vocab))] }
+	split := 0
+	for range 20000 {
+		old := make([]string, 4+rng.IntN(10))
+		for i := range old {
+			old[i] = pick()
+		}
+		new := slices.Clone(old)
+		for range 1 + rng.IntN(4) {
+			i := rng.IntN(len(new) + 1)
+			switch rng.IntN(3) {
+			case 0:
+				new = slices.Insert(new, i, pick())
+			case 1:
+				if i < len(new) {
+					new = slices.Delete(new, i, i+1)
+				}
+			default:
+				if i < len(new) {
+					new[i] += "!"
+				}
+			}
+		}
+		if len(new) == 0 || slices.Equal(old, new) {
+			continue
+		}
+		cursorRow := 1 + rng.IntN(len(old))
+		shown, final := streamStages(old, new, 1+rng.IntN(3), cursorRow)
+		if shown != nil {
+			split++
+		}
+		if final == nil {
+			t.Fatalf("no final stages\nold %q\nnew %q", old, new)
+		}
+		if got := applyAll(old, final.Stages); !slices.Equal(got, new) {
+			t.Fatalf("applying the final stages\nold  %q\nnew  %q\ngot  %q\ncursor %d, shown %v", old, new, got, cursorRow, shown != nil)
+		}
+	}
+	assert.True(t, split > 1000, "streams that show a stage before they end")
 }

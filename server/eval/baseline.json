@@ -1,83 +1,74 @@
 {
   "copilot": {
-    "score": 0.12723002762832217,
-    "deltaChrF": 22.265254834956377,
-    "showRate": 0.4,
+    "score": 0.21649377948092713,
+    "deltaChrF": 30.154490713414848,
+    "showRate": 0.56,
     "quietRate": 1,
-    "scored": 35,
+    "scored": 50,
     "stale": 0,
-    "missing": 15
+    "missing": 0
   },
   "mercuryapi": {
-    "score": 0.5553822032628577,
-    "deltaChrF": 64.48604471218736,
-    "showRate": 0.9090909090909091,
-    "quietRate": 0.8181818181818182,
-    "scored": 33,
-    "stale": 3,
-    "missing": 15
+    "score": 0.5381865393751749,
+    "deltaChrF": 64.85383846198656,
+    "showRate": 0.96,
+    "quietRate": 0.7307692307692307,
+    "scored": 51,
+    "stale": 0,
+    "missing": 0
   },
   "sweep-next-edit-0.5B": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
+    "score": 0.2099557428607569,
+    "deltaChrF": 29.681243410374858,
+    "showRate": 0.56,
+    "quietRate": 0.96,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   },
   "sweep-next-edit-1.5B": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
+    "score": 0.33530656641226403,
+    "deltaChrF": 43.706404044379326,
+    "showRate": 0.68,
+    "quietRate": 0.88,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   },
   "sweep-next-edit-7B": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
-  },
-  "windsurf": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 25,
-    "missing": 25
+    "score": 0.3571157107315678,
+    "deltaChrF": 47.61542809754238,
+    "showRate": 0.6,
+    "quietRate": 1,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   },
   "zeta": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
+    "score": 0.5888200394130529,
+    "deltaChrF": 64.12339444365634,
+    "showRate": 0.88,
+    "quietRate": 0.96,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   },
   "zeta-2": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
+    "score": 0.6271936673757571,
+    "deltaChrF": 65.44629572616596,
+    "showRate": 0.92,
+    "quietRate": 1,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   },
   "zeta-2.1": {
-    "score": 0,
-    "deltaChrF": 0,
-    "showRate": 0,
-    "quietRate": 0,
-    "scored": 0,
-    "stale": 35,
-    "missing": 15
+    "score": 0.5684330129033629,
+    "deltaChrF": 60.71898092376831,
+    "showRate": 0.88,
+    "quietRate": 1,
+    "scored": 50,
+    "stale": 0,
+    "missing": 0
   }
 }

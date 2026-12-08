@@ -105,15 +105,14 @@ better ([details](CONTRIBUTING.md#scoring)).
 
 | Target               | Type       |    Score | p50 (ms) | p90 (ms) |
 | -------------------- | ---------- | -------: | -------: | -------: |
-| zeta-2               | zeta-2     | **0.61** |      551 |      833 |
-| zeta-2.1             | zeta-2.1   |     0.58 |      447 |      776 |
-| zeta                 | zeta       |     0.56 |      413 |      662 |
-| mercuryapi           | mercuryapi |     0.49 |      332 |      393 |
-| sweep-next-edit-7B   | sweep      |     0.23 |      270 |      515 |
-| sweep-next-edit-1.5B | sweep      |     0.21 |      157 |      258 |
-| windsurf             | windsurf   |     0.13 |      682 |      995 |
-| copilot              | copilot    |     0.13 |      351 |      915 |
-| sweep-next-edit-0.5B | sweep      |     0.10 |      126 |  **207** |
+| zeta-2               | zeta-2     | **0.63** |      451 |      655 |
+| zeta                 | zeta       |     0.59 |      534 |     1052 |
+| zeta-2.1             | zeta-2.1   |     0.57 |      433 |      751 |
+| mercuryapi           | mercuryapi |     0.54 |      343 |      707 |
+| sweep-next-edit-7B   | sweep      |     0.36 |      373 |      749 |
+| sweep-next-edit-1.5B | sweep      |     0.34 |       82 |      179 |
+| copilot              | copilot    |     0.22 |      419 |     2281 |
+| sweep-next-edit-0.5B | sweep      |     0.21 |   **53** |  **127** |
 
 Local models were served by llama.cpp (Zeta-2.1 as `zeta-2.1.Q8_0.gguf`).
 Latency depends on hardware, network, and load.

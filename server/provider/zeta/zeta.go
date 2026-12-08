@@ -13,7 +13,15 @@ import (
 	"cursortab/types"
 )
 
-var stopTokens = []string{"\n<|editable_region_end|>"}
+// Markers of the editable region and of the cursor, in the prompt and in
+// the answer, which rewrites the region between them.
+const (
+	editableRegionStart = "<|editable_region_start|>"
+	editableRegionEnd   = "<|editable_region_end|>"
+	cursorMarker        = "<|user_cursor_is_here|>"
+)
+
+var stopTokens = []string{"\n" + editableRegionEnd}
 
 const providerName = "zeta"
 
@@ -87,7 +95,7 @@ func buildUserExcerpt(current sourcectx.CurrentSnapshot, ctx *provider.RequestSt
 	if len(lines) == 0 {
 		promptBuilder.WriteString("```")
 		promptBuilder.WriteString(current.File.Path)
-		promptBuilder.WriteString("\n<|start_of_file|>\n<|editable_region_start|>\n<|user_cursor_is_here|>\n<|editable_region_end|>\n```")
+		promptBuilder.WriteString("\n<|start_of_file|>\n" + editableRegionStart + "\n" + cursorMarker + "\n" + editableRegionEnd + "\n```")
 		return promptBuilder.String()
 	}
 
@@ -117,7 +125,7 @@ func buildUserExcerpt(current sourcectx.CurrentSnapshot, ctx *provider.RequestSt
 		promptBuilder.WriteString("\n")
 	}
 
-	promptBuilder.WriteString("<|editable_region_start|>\n")
+	promptBuilder.WriteString(editableRegionStart + "\n")
 
 	for i := editableStart; i < cursorLine; i++ {
 		promptBuilder.WriteString(lines[i])
@@ -131,14 +139,14 @@ func buildUserExcerpt(current sourcectx.CurrentSnapshot, ctx *provider.RequestSt
 			afterCursor := currentLine[cursorCol:]
 
 			promptBuilder.WriteString(beforeCursor)
-			promptBuilder.WriteString("<|user_cursor_is_here|>")
+			promptBuilder.WriteString(cursorMarker)
 			promptBuilder.WriteString(afterCursor)
 		} else {
 			promptBuilder.WriteString(currentLine)
-			promptBuilder.WriteString("<|user_cursor_is_here|>")
+			promptBuilder.WriteString(cursorMarker)
 		}
 	} else {
-		promptBuilder.WriteString("<|user_cursor_is_here|>")
+		promptBuilder.WriteString(cursorMarker)
 	}
 
 	for i := cursorLine + 1; i < editableEnd; i++ {
@@ -146,7 +154,7 @@ func buildUserExcerpt(current sourcectx.CurrentSnapshot, ctx *provider.RequestSt
 		promptBuilder.WriteString(lines[i])
 	}
 
-	promptBuilder.WriteString("\n<|editable_region_end|>")
+	promptBuilder.WriteString("\n" + editableRegionEnd)
 
 	for i := editableEnd; i < contextEnd; i++ {
 		promptBuilder.WriteString("\n")
@@ -299,6 +307,24 @@ func (p *Provider) StreamArgs(state *provider.RequestState) provider.OpenAIStrea
 		WindowStart:        windowStart,
 		OldLines:           oldLines,
 		FirstLineValidator: provider.FirstLineAnchorChecker(0.25),
+		LineTransform:      editableRegionLines(),
+	}
+}
+
+// editableRegionLines returns the transform of the streamed answer into the
+// lines of the editable region, as parseCompletion reads it: the start
+// marker is dropped, the cursor marker removed, and the end marker ends the
+// region.
+func editableRegionLines() func(string) (string, bool) {
+	ended := false
+	return func(line string) (string, bool) {
+		if strings.HasPrefix(line, editableRegionEnd) {
+			ended = true
+		}
+		if ended || line == editableRegionStart {
+			return "", false
+		}
+		return strings.ReplaceAll(line, cursorMarker, ""), true
 	}
 }
 
@@ -313,12 +339,9 @@ func defaultStreamWindow(state *provider.RequestState) (int, []string) {
 func parseCompletion(ctx *provider.RequestState, completionText string, endLineInc int) *types.CompletionResponse {
 	lines := ctx.Input.Current.File.Lines
 
-	content := strings.ReplaceAll(completionText, "<|user_cursor_is_here|>", "")
+	content := strings.ReplaceAll(completionText, cursorMarker, "")
 
-	startMarker := "<|editable_region_start|>"
-	endMarker := "<|editable_region_end|>"
-
-	startIdx := strings.Index(content, startMarker)
+	startIdx := strings.Index(content, editableRegionStart)
 	if startIdx == -1 {
 		return parseSimpleCompletion(ctx, completionText, endLineInc)
 	}
@@ -331,7 +354,7 @@ func parseCompletion(ctx *provider.RequestState, completionText string, endLineI
 	}
 	content = content[newlineIdx+1:]
 
-	endIdx := strings.Index(content, "\n"+endMarker)
+	endIdx := strings.Index(content, "\n"+editableRegionEnd)
 	var newText string
 	if endIdx == -1 {
 		newText = content

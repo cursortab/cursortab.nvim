@@ -180,3 +180,25 @@ func TestParse(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamLinesAreTheEditableRegion(t *testing.T) {
+	streamed := []string{
+		editableRegionStart,
+		"package db",
+		"",
+		"func get() {" + cursorMarker + "}",
+		cursorMarker,
+		editableRegionEnd,
+		"```",
+	}
+	transform := (&Provider{}).StreamArgs(&provider.RequestState{}).LineTransform
+
+	var got []string
+	for _, line := range streamed {
+		if line, emit := transform(line); emit {
+			got = append(got, line)
+		}
+	}
+
+	assert.Equal(t, []string{"package db", "", "func get() {}", ""}, got, "lines")
+}

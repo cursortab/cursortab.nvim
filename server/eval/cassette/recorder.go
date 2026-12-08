@@ -43,16 +43,14 @@ type Recorder struct {
 	SensitiveHeaders map[string]bool
 	RecordHeaders    bool // when false, request/response headers are not stored at all
 	run              Run
-	volatile         [][]string
 	mu               sync.Mutex
 	steps            int
 	interactions     []Interaction
 }
 
 // NewRecorder records the requests of run through inner (use
-// http.DefaultTransport if nil). Request bodies are stored with their
-// volatile fields redacted, see Redact.
-func NewRecorder(inner http.RoundTripper, run Run, volatile [][]string) *Recorder {
+// http.DefaultTransport if nil).
+func NewRecorder(inner http.RoundTripper, run Run) *Recorder {
 	if inner == nil {
 		inner = http.DefaultTransport
 	}
@@ -61,7 +59,6 @@ func NewRecorder(inner http.RoundTripper, run Run, volatile [][]string) *Recorde
 		AllowedHeaders:   DefaultAllowedHeaders,
 		SensitiveHeaders: DefaultSensitiveHeaders,
 		run:              run,
-		volatile:         volatile,
 	}
 }
 
@@ -106,7 +103,7 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 			Method:  req.Method,
 			URL:     redactedMarker,
 			Headers: r.snapshotHeaders(req.Header),
-			BodyB64: EncodeBody(Redact(reqBody, r.volatile)),
+			BodyB64: EncodeBody(reqBody),
 		},
 		Response: RecordedResponse{
 			Status:  resp.StatusCode,

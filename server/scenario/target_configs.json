@@ -52,16 +52,6 @@
     "completion_path": "/v1/completions",
     "max_diff_history_tokens": 512
   },
-  "windsurf": {
-    "url": "http://localhost:8000",
-    "temperature": 0,
-    "max_tokens": 512,
-    "top_k": 50,
-    "top_p": 0,
-    "completion_timeout": 5000,
-    "completion_path": "/v1/completions",
-    "max_diff_history_tokens": 512
-  },
   "zeta": {
     "url": "http://localhost:8000",
     "temperature": 0,

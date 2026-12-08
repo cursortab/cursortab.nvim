@@ -257,19 +257,14 @@ just eval-rerecord <target> <scenario>
 
 # Copilot (a running nvim with Copilot attached)
 just eval-record-copilot /tmp/nvim.sock --missing [--stale]
-
-# Windsurf (a running nvim with Windsurf authenticated and cursortab loaded)
-just eval-record-windsurf /tmp/nvim.sock --missing [--stale]
 ```
 
-Start the Neovim for Copilot or Windsurf with `nvim --listen /tmp/nvim.sock`.
-Windsurf records through the Windsurf provider with the port and API key of the
-language server that the plugin reports. Copilot records by driving the Neovim
-buffer: it opens the buffer as it was before the scenario `history`, makes the
-history edits so that Copilot receives them as changes, and requests at each
-`request-completion` step, applying the edits on `accept`. History edits of
-other files, or whose text is not once in the buffer (an excerpt of the file),
-are skipped with a note.
+Start the Neovim for Copilot with `nvim --listen /tmp/nvim.sock`. Copilot
+records by driving the Neovim buffer: it opens the buffer as it was before the
+scenario `history`, makes the history edits so that Copilot receives them as
+changes, and requests at each `request-completion` step, applying the edits on
+`accept`. History edits of other files, or whose text is not once in the buffer
+(an excerpt of the file), are skipped with a note.
 
 ### Adding a New Provider Type
 

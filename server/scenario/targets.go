@@ -18,7 +18,6 @@ func DefaultTargets() map[string]Target {
 	return map[string]Target{
 		"mercuryapi": {Name: "mercuryapi", Type: "mercuryapi", Model: mercuryclient.Model},
 		"copilot":    {Name: "copilot", Type: "copilot", Model: "github-copilot-nes"},
-		"windsurf":   {Name: "windsurf", Type: "windsurf", Model: "codeium-windsurf"},
 
 		"sweep-next-edit-0.5B": {Name: "sweep-next-edit-0.5B", Type: "sweep", Model: "sweep-next-edit-0.5B", URL: url},
 		"sweep-next-edit-1.5B": {Name: "sweep-next-edit-1.5B", Type: "sweep", Model: "sweep-next-edit-1.5B", URL: url},
@@ -74,10 +73,3 @@ var targetConfigs = sync.OnceValues(func() (map[string]pluginProvider, error) {
 	err := json.Unmarshal(targetConfigsJSON, &configs)
 	return configs, err
 })
-
-// volatileFields are, per provider type, the paths of the request body
-// fields that change between runs without changing the request: secrets
-// and request counters. Recording redacts them and replay ignores them.
-var volatileFields = map[string][][]string{
-	"windsurf": {{"metadata", "api_key"}, {"metadata", "request_id"}},
-}

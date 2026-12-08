@@ -9,7 +9,6 @@ import (
 	"cursortab/provider/fim"
 	"cursortab/provider/mercuryapi"
 	"cursortab/provider/sweep"
-	"cursortab/provider/windsurf"
 	"cursortab/provider/zeta"
 	"cursortab/provider/zeta2"
 	"cursortab/types"
@@ -59,14 +58,6 @@ func BuildProviderForTarget(t Target, runCfg Config, transport http.RoundTripper
 			return nil, fmt.Errorf("scenario: target %q (copilot) replays from a cassette only", t.Name)
 		}
 		return copilot.NewProvider(copilotLSP), nil
-	case "windsurf":
-		var info windsurf.InfoProvider = cassetteWindsurfInfo{}
-		if runCfg.WindsurfInfo != nil {
-			info = runCfg.WindsurfInfo
-		}
-		p := windsurf.NewProvider(info)
-		p.SetHTTPTransport(transport)
-		return p, nil
 	default:
 		return nil, fmt.Errorf("scenario: unknown provider type %q (target %q)", t.Type, t.Name)
 	}

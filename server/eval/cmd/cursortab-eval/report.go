@@ -243,8 +243,6 @@ func recordCommand(target scenario.Target, stale bool) string {
 	switch target.Type {
 	case "copilot":
 		cmd = fmt.Sprintf("just eval-record-copilot <socket> --target %s --missing", target.Name)
-	case "windsurf":
-		cmd = fmt.Sprintf("just eval-record-windsurf <socket> --target %s --missing", target.Name)
 	default:
 		cmd = fmt.Sprintf("just eval-record %s", target.Name)
 	}

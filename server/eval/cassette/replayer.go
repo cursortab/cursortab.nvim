@@ -36,25 +36,23 @@ func (m *Mismatch) Error() string {
 
 // Replayer is an http.RoundTripper that answers the requests of one run
 // with the interactions recorded for it: the n-th request takes the
-// interaction keyed by the run and step n, if its body is the recorded one
-// up to the volatile fields. A request without such an interaction fails
+// interaction keyed by the run and step n, if its body is the recorded one.
+// A request without such an interaction fails
 // rather than falling back to the network: evaluation never touches real
 // APIs. Err reports the first failure after the run, since providers may
 // turn a transport error into an empty completion.
 type Replayer struct {
 	cassette *Cassette
 	run      Run
-	volatile [][]string
 	mu       sync.Mutex
 	steps    int
 	totalMs  int64
 	err      error
 }
 
-// NewReplayer replays the interactions of run from c. volatile lists the
-// paths of the JSON body fields that comparisons ignore, see Redact.
-func NewReplayer(c *Cassette, run Run, volatile [][]string) *Replayer {
-	return &Replayer{cassette: c, run: run, volatile: volatile}
+// NewReplayer replays the interactions of run from c.
+func NewReplayer(c *Cassette, run Run) *Replayer {
+	return &Replayer{cassette: c, run: run}
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -109,7 +107,7 @@ func (r *Replayer) Replay(body []byte) (RecordedResponse, []byte, error) {
 	if err != nil {
 		return RecordedResponse{}, nil, r.fail(fmt.Errorf("cassette: decode request body of %s: %w", key, err))
 	}
-	if diff := FirstDifference(NormalizeBody(recorded, r.volatile), NormalizeBody(body, r.volatile)); diff != "" {
+	if diff := FirstDifference(recorded, body); diff != "" {
 		return RecordedResponse{}, nil, r.fail(&Mismatch{Key: key, Diff: diff})
 	}
 	data, err := DecodeBody(it.Response.BodyB64)
@@ -154,56 +152,12 @@ func (r *Replayer) TotalDurationMs() int64 {
 
 const redactedMarker = "<REDACTED>"
 
-// Redact returns body with the fields at the volatile paths replaced by
-// <REDACTED>: fields that change between runs without changing the request,
-// such as secrets and request counters. A body that is not JSON, or has none
-// of the fields, is returned as is.
-func Redact(body []byte, volatile [][]string) []byte {
-	var v any
-	if len(volatile) == 0 || json.Unmarshal(body, &v) != nil {
-		return body
-	}
-	redacted := false
-	for _, path := range volatile {
-		redacted = redactField(v, path) || redacted
-	}
-	if !redacted {
-		return body
-	}
-	return encodeJSON(v)
-}
-
-// NormalizeBody returns body in a canonical form for comparison: redacted
-// JSON with sorted keys. A body that is not JSON is returned as is.
-func NormalizeBody(body []byte, volatile [][]string) []byte {
-	var v any
-	if err := json.Unmarshal(Redact(body, volatile), &v); err != nil {
-		return body
-	}
-	return encodeJSON(v)
-}
-
 func encodeJSON(v any) []byte {
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(v)
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
-}
-
-func redactField(v any, path []string) bool {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return false
-	}
-	if len(path) == 1 {
-		if _, ok := m[path[0]]; !ok {
-			return false
-		}
-		m[path[0]] = redactedMarker
-		return true
-	}
-	return redactField(m[path[0]], path[1:])
 }
 
 // diffContext is the number of bytes shown on each side of a difference.

@@ -52,7 +52,7 @@ func mismatch(t *testing.T, r *Replayer) *Mismatch {
 }
 
 func TestReplayerAnswersEachStepWithItsRecording(t *testing.T) {
-	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A", `{"prompt":"b"}`, "B"), greet, nil)
+	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A", `{"prompt":"b"}`, "B"), greet)
 
 	got := post(r, `{"prompt":"a"}`, `{"prompt":"b"}`)
 
@@ -62,7 +62,7 @@ func TestReplayerAnswersEachStepWithItsRecording(t *testing.T) {
 
 func TestReplayerAnswersOnlyTheRecordingsOfItsRun(t *testing.T) {
 	other := Run{Scenario: "greet", Row: 3, Col: 0}
-	r := NewReplayer(recorded(other, `{"prompt":"a"}`, "A"), greet, nil)
+	r := NewReplayer(recorded(other, `{"prompt":"a"}`, "A"), greet)
 
 	got := post(r, `{"prompt":"a"}`)
 
@@ -72,18 +72,17 @@ func TestReplayerAnswersOnlyTheRecordingsOfItsRun(t *testing.T) {
 	assert.Equal(t, Key{Run: greet, Step: 1}, m.Key, "key")
 }
 
-func TestReplayerIgnoresKeyOrderAndVolatileFields(t *testing.T) {
-	cs := recorded(greet, `{"prompt":"a","metadata":{"api_key":"<REDACTED>","request_id":7,"ide":"neovim"}}`, "A")
-	r := NewReplayer(cs, greet, [][]string{{"metadata", "api_key"}, {"metadata", "request_id"}})
+func TestReplayerIgnoresKeyOrder(t *testing.T) {
+	r := NewReplayer(recorded(greet, `{"prompt":"a","metadata":{"ide":"neovim","n":1}}`, "A"), greet)
 
-	got := post(r, `{"metadata":{"ide":"neovim","request_id":1,"api_key":"key"},"prompt":"a"}`)
+	got := post(r, `{"metadata":{"n":1,"ide":"neovim"},"prompt":"a"}`)
 
 	assert.Equal(t, []string{"A"}, got, "responses")
 	assert.NoError(t, r.Err(), "replay")
 }
 
 func TestReplayerReportsAStaleStepWithItsFirstDifference(t *testing.T) {
-	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A", `{"n":1,"prompt":"<|repo_name|>server\nmain.go"}`, "B"), greet, nil)
+	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A", `{"n":1,"prompt":"<|repo_name|>server\nmain.go"}`, "B"), greet)
 
 	got := post(r, `{"prompt":"a"}`, `{"n":1,"prompt":"<|repo_name|>workspace\nmain.go"}`)
 
@@ -95,7 +94,7 @@ func TestReplayerReportsAStaleStepWithItsFirstDifference(t *testing.T) {
 }
 
 func TestReplayerReportsAStepNeverRecordedAsMissing(t *testing.T) {
-	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A"), greet, nil)
+	r := NewReplayer(recorded(greet, `{"prompt":"a"}`, "A"), greet)
 
 	got := post(r, `{"prompt":"a"}`, `{"prompt":"a"}`)
 
@@ -137,6 +136,6 @@ func TestMergeReplacesTheInteractionsOfTheRecordedRuns(t *testing.T) {
 
 	assert.Equal(t, "v2", merged.Meta.ModelVersion, "meta of the recording")
 	assert.Len(t, 2, merged.Interactions, "interactions")
-	assert.Equal(t, []string{"new A", ""}, post(NewReplayer(merged, greet, nil), `{"prompt":"a"}`, `{"prompt":"b"}`), "recorded run")
-	assert.Equal(t, []string{"C"}, post(NewReplayer(merged, other, nil), `{"prompt":"c"}`), "other run")
+	assert.Equal(t, []string{"new A", ""}, post(NewReplayer(merged, greet), `{"prompt":"a"}`, `{"prompt":"b"}`), "recorded run")
+	assert.Equal(t, []string{"C"}, post(NewReplayer(merged, other), `{"prompt":"c"}`), "other run")
 }

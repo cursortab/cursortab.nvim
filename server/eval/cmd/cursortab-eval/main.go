@@ -5,7 +5,6 @@
 //	run              Replay cassettes through the engine and report quality.
 //	record           Hit real provider APIs and capture responses as cassettes.
 //	record-copilot   Record Copilot cassettes by driving a running Neovim.
-//	record-windsurf  Record Windsurf cassettes by driving a running Neovim.
 //
 // Cassettes live in a directory next to each scenario .txtar, one
 // <target>.ndjson per target holding the interactions of every cursor
@@ -40,8 +39,6 @@ func main() {
 		err = recordCmd(args)
 	case "record-copilot":
 		err = recordCopilotCmd(args)
-	case "record-windsurf":
-		err = recordWindsurfCmd(args)
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -65,7 +62,6 @@ COMMANDS:
   run              Replay cassettes and emit quality reports
   record           Hit real provider APIs and capture cassettes (HTTP targets)
   record-copilot   Drive an external nvim session to capture Copilot NES cassettes
-  record-windsurf  Drive an external nvim session to capture Windsurf cassettes
   help             Show this help
 
 Run "cursortab-eval <command> --help" for command-specific flags.`)

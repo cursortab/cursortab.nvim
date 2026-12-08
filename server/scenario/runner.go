@@ -13,7 +13,6 @@ import (
 	"cursortab/eval/clock"
 	hist "cursortab/history"
 	"cursortab/provider/sweep"
-	"cursortab/provider/windsurf"
 	"cursortab/types"
 )
 
@@ -45,9 +44,6 @@ type Config struct {
 	// StrictModelVersion fails replay when a cassette's meta model_version
 	// doesn't match the target's configured model.
 	StrictModelVersion bool
-	// WindsurfInfo locates the Windsurf language server to record from.
-	// Replay uses a placeholder.
-	WindsurfInfo windsurf.InfoProvider
 }
 
 // StepOutcome records what happened for one step of a scenario run.
@@ -212,7 +208,6 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 	row, col := sc.StartCursor(t)
 	buf := newFakeBuffer(sc.FilePath, sc.Buffer, row, col)
 	run := sc.RunKey(t)
-	volatile := volatileFields[t.Type]
 
 	// HTTP targets replay through a cassette transport; copilot goes through
 	// an LSP cassette client that doesn't touch the HTTP layer at all.
@@ -234,7 +229,7 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 			return to
 		}
 		to.Cassette = cs
-		replayer = cassette.NewReplayer(cs, run, volatile)
+		replayer = cassette.NewReplayer(cs, run)
 		if t.Type == "copilot" {
 			copilotLSP = newCassetteCopilotLSP(replayer, buf)
 		} else {
@@ -249,7 +244,7 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		if inner == nil {
 			inner = http.DefaultTransport
 		}
-		recorder = cassette.NewRecorder(inner, run, volatile)
+		recorder = cassette.NewRecorder(inner, run)
 		recorder.RecordHeaders = true
 		transport = recorder
 	}

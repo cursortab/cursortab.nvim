@@ -19,7 +19,7 @@ jobs:
         with:
           go-version-file: server/go.mod
 
-      - name: Build daemon
+      - name: Build server
         run: cd server && go build
 
       - name: Run tests
@@ -28,7 +28,7 @@ jobs:
       - name: Check for dead code
         run: |
           go install golang.org/x/tools/cmd/deadcode@v0.49.0
-          cd server && deadcode .
+          cd server && test -z "$(deadcode -test ./... | tee /dev/stderr)"
 
   release:
     name: Create Release

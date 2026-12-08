@@ -46,17 +46,20 @@ jobs:
           cd server
           test -z "$(gofmt -l .)" || (gofmt -d . && exit 1)
 
-      - name: Build daemon
+      - name: Build server
         run: cd server && go build
 
       - name: Run tests
         run: cd server && go test ./...
 
+      - name: Run Lua tests
+        run: for f in scripts/*-test.lua; do nvim --headless -u NONE -l "$f" || exit 1; done
+
       - name: Check for dead code
         run: |
           # pin: deadcode@latest (v0.50.0+) requires go >= 1.26, workflow pins go 1.25
           go install golang.org/x/tools/cmd/deadcode@v0.49.0
-          cd server && deadcode .
+          cd server && test -z "$(deadcode -test ./... | tee /dev/stderr)"
 
       - name: Eval baseline check
         run: cd server && go run ./eval/cmd/cursortab-eval run --scenarios eval/scenarios --baseline eval/baseline.json --check

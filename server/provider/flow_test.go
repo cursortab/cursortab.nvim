@@ -85,3 +85,31 @@ func TestPrepareRequestStateTrimsTheWindowAroundTheCursor(t *testing.T) {
 	assert.Equal(t, 3, state.Window.CursorLine, "cursor line")
 	assert.Equal(t, Budget{Window: 32, Rewrite: 8}, state.Budget, "budget")
 }
+
+func TestPrepareRequestStateStreamsTheWindowUpToTheViewportBottom(t *testing.T) {
+	lines := make([]string, 18)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %02d", i+1)
+	}
+	tests := []struct {
+		name           string
+		viewportHeight int
+		maxLines       int
+	}{
+		{"viewport past the window", 13, 0},
+		{"viewport ending inside the window", 3, 15},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := sourcectx.CompletionInput{Current: sourcectx.CurrentSnapshot{
+				File:           sourcectx.FileSnapshot{Lines: lines},
+				Cursor:         sourcectx.CursorPosition{Row: 13},
+				ViewportHeight: tt.viewportHeight,
+			}}
+
+			state := prepareRequestState(input, Budget{})
+
+			assert.Equal(t, tt.maxLines, state.Window.MaxLines, "max lines")
+		})
+	}
+}

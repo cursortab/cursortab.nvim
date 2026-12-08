@@ -33,9 +33,11 @@ type CompletionInput struct {
 }
 
 type CurrentSnapshot struct {
-	WorkspacePath  string
-	File           FileSnapshot
-	Cursor         CursorPosition
+	WorkspacePath string
+	File          FileSnapshot
+	Cursor        CursorPosition
+	// ViewportHeight is the number of lines from the cursor down to the
+	// bottom of the viewport, 0 for no limit.
 	ViewportHeight int
 }
 

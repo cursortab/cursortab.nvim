@@ -19,7 +19,9 @@ type RequestWindow struct {
 	Lines      []string
 	Start      int
 	CursorLine int
-	MaxLines   int
+	// MaxLines is the most lines of the window a stream delivers before it
+	// stops, 0 for no limit.
+	MaxLines int
 }
 
 // RequestState is the shared fact source for one provider call.
@@ -132,10 +134,10 @@ func prepareRequestState(input sourcectx.CompletionInput, budget Budget) *Reques
 	if didTrim {
 		state.Window.MaxLines = len(trimmedLines)
 	}
-	if current.ViewportHeight > 0 {
-		if state.Window.MaxLines == 0 || current.ViewportHeight < state.Window.MaxLines {
-			state.Window.MaxLines = current.ViewportHeight
-		}
+	// ViewportHeight counts the lines from the cursor down to the bottom of
+	// the viewport; the window lines down to there are visible.
+	if visible := newCursorLine + current.ViewportHeight; current.ViewportHeight > 0 && visible < len(trimmedLines) {
+		state.Window.MaxLines = visible
 	}
 
 	return state

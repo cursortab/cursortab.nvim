@@ -18,7 +18,7 @@ local on_key_ns = nil
 
 -- Events of cursortab's own edits are not sent: the text event handler finds
 -- no user change (see buffer.take_change), and the cursor event handler finds
--- the cursor that apply_edit recorded in b:cursortab_cursor. Neovim fires
+-- the cursor that apply_edit recorded in w:cursortab_cursor. Neovim fires
 -- CursorMoved(I) before TextChanged(I/P) for the same edit, so a cursor event
 -- that comes with a user change is left to the text event.
 
@@ -167,7 +167,7 @@ local function setup_autocommands()
 		callback = function(args)
 			buffer.attach(args.buf)
 			buffer.take_change(args.buf)
-			vim.b[args.buf].cursortab_cursor = nil
+			vim.w.cursortab_cursor = nil
 			vim.schedule(function()
 				buffer.update_state()
 				server.send_event("buf_enter")
@@ -202,8 +202,8 @@ local function setup_autocommands()
 	---@return boolean suppressed true if the event was suppressed (skip sending)
 	local function handle_cursor_moved()
 		local cursor = vim.api.nvim_win_get_cursor(0)
-		local last = vim.b.cursortab_cursor
-		vim.b.cursortab_cursor = cursor
+		local last = vim.w.cursortab_cursor
+		vim.w.cursortab_cursor = cursor
 		if buffer.has_unhandled_change(vim.api.nvim_get_current_buf()) then
 			return true
 		end
@@ -361,7 +361,7 @@ function events.apply_edit(buf, tick, ops)
 		end
 	end)
 	local cursor = vim.api.nvim_win_get_cursor(0)
-	vim.b.cursortab_cursor = cursor
+	vim.w.cursortab_cursor = cursor
 	if not ok then
 		return { error = tostring(err) }
 	end

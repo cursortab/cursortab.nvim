@@ -136,6 +136,15 @@ test("entering a buffer opens it in the server once", { lazy = false }, function
 	t.eq(1, count, "buf_enter events after entering a new buffer")
 end)
 
+test("entering another window of the buffer is a cursor move", {}, function(t)
+	t.keys("j")
+	t.sent()
+	t.eq({ shown = true }, t.show_completion(), "render")
+	t.keys("<C-w>s")
+	t.eq("cursor_moved", t.sent(), "events after entering a window of the same buffer")
+	t.eq(false, t.lua("return require('cursortab.ui').has_completion()"), "completion shown")
+end)
+
 test("partial accept without a completion reports false", { config = { keymaps = { partial_accept = false } } }, function(t)
 	t.eq(false, t.lua("return require('cursortab').partial_accept()"), "partial accept")
 	t.eq(false, t.lua("return require('cursortab').accept()"), "accept")

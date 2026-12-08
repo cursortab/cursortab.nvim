@@ -93,26 +93,30 @@ func (e *Engine) sendMetric(eventType metrics.EventType) {
 	}
 }
 
-// classifyScope maps a treesitter enclosing signature to a coarse scope bucket.
-func classifyScope(signature string) string {
-	if signature == "" {
-		return "top_level"
+// classifyScope maps the treesitter node types from the cursor to the root to
+// a coarse scope bucket. The innermost node that matches a bucket decides.
+// No node types means the buffer has no parser.
+func classifyScope(nodeTypes []string) string {
+	if len(nodeTypes) == 0 {
+		return "unknown"
 	}
-	sig := strings.ToLower(signature)
-	switch {
-	case strings.Contains(sig, "func") || strings.Contains(sig, "function") ||
-		strings.Contains(sig, "method") || strings.Contains(sig, "def "):
-		return "function"
-	case strings.Contains(sig, "class") || strings.Contains(sig, "struct") ||
-		strings.Contains(sig, "impl") || strings.Contains(sig, "interface"):
-		return "class"
-	case strings.Contains(sig, "comment"):
-		return "comment"
-	case strings.Contains(sig, "string") || strings.Contains(sig, "template"):
-		return "string"
-	default:
-		return "other"
+	for _, t := range nodeTypes {
+		switch {
+		case strings.Contains(t, "comment"):
+			return "comment"
+		case strings.Contains(t, "string") || strings.Contains(t, "template"):
+			return "string"
+		case strings.Contains(t, "function") || strings.Contains(t, "method") ||
+			strings.Contains(t, "lambda") || strings.Contains(t, "closure") ||
+			strings.HasPrefix(t, "func_"):
+			return "function"
+		case strings.Contains(t, "class") || strings.Contains(t, "struct") ||
+			strings.Contains(t, "interface") || strings.Contains(t, "trait") ||
+			strings.Contains(t, "enum") || t == "impl_item":
+			return "class"
+		}
 	}
+	return "top_level"
 }
 
 func (e *Engine) captureSnapshot() *metrics.Snapshot {
@@ -160,10 +164,6 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 	if diagnostics := e.buffer.Diagnostics(); diagnostics != nil && len(diagnostics.Items) > 0 {
 		hasDiagnostics = true
 	}
-	treesitterScope := "other"
-	if treesitter := e.buffer.TreesitterSymbols(row, current.Cursor.Col, defaultMaxSiblings); treesitter != nil {
-		treesitterScope = classifyScope(treesitter.EnclosingSignature)
-	}
 
 	stageIndex := 0
 	if e.staged != nil {
@@ -203,7 +203,7 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 		TypingSpeed:            typingSpeed,
 		RecentActions:          recentActions,
 		HasDiagnostics:         hasDiagnostics,
-		TreesitterScope:        treesitterScope,
+		TreesitterScope:        classifyScope(e.buffer.CursorScopes()),
 		EditCount:              editCount,
 		PredictedEditRatio:     predictedEditRatio,
 		CompletionsSinceAccept: e.completionsSinceAccept,

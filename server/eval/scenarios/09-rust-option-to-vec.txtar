@@ -3,7 +3,7 @@ id: rust-option-to-vec
 language: rust
 file: users.rs
 row: 18
-col: 12
+col: 5
 viewportTop: 1
 viewportBottom: 40
 fim-row: 16

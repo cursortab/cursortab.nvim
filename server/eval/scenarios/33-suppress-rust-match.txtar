@@ -7,7 +7,7 @@ col: 49
 viewportTop: 1
 viewportBottom: 20
 modified: true
-cursor-positions: 6:38
+cursor-positions: 6:37
 -- buffer.txt --
 pub fn describe(value: Option<i32>) -> String {
     match value {

@@ -204,7 +204,7 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		},
 	}
 
-	targetNames, providerLine, err := sc.parseHeader(string(ar.Comment))
+	targetNames, headerLines, err := sc.parseHeader(string(ar.Comment))
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +268,9 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		}
 	}
 
+	if err := sc.checkCursors(headerLines); err != nil {
+		return nil, err
+	}
 	if sc.FilePath == "" {
 		sc.FilePath = "eval." + extForLanguage(sc.Language)
 	}
@@ -278,7 +281,7 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 		return sc, nil
 	}
 	if sc.Provider != "" {
-		return nil, errorAt(providerLine, "provider: only for scenarios without targets")
+		return nil, errorAt(headerLines["provider"], "provider: only for scenarios without targets")
 	}
 	for _, step := range sc.Steps {
 		if step.Action == ActionRespond {
@@ -290,10 +293,10 @@ func ParseScenario(data []byte, targets map[string]Target) (*Scenario, error) {
 
 // parseHeader reads the header lines: the first one is the description
 // unless it looks like a key (lowercase letters and dashes before a colon),
-// then one `key: value` per line. It returns the
-// target names and the line of the provider header.
-func (sc *Scenario) parseHeader(comment string) (targetNames []string, providerLine int, err error) {
-	seen := map[string]bool{}
+// then one `key: value` per line. It returns the target names and the line
+// of each header key.
+func (sc *Scenario) parseHeader(comment string) (targetNames []string, lines map[string]int, err error) {
+	lines = map[string]int{}
 	for i, raw := range strings.Split(comment, "\n") {
 		line := i + 1
 		text := strings.TrimSpace(raw)
@@ -307,15 +310,15 @@ func (sc *Scenario) parseHeader(comment string) (targetNames []string, providerL
 			continue
 		}
 		if !found {
-			return nil, 0, errorAt(line, "want <key>: <value>, got %q", text)
+			return nil, nil, errorAt(line, "want <key>: <value>, got %q", text)
 		}
 		if !headerKeys[key] {
-			return nil, 0, errorAt(line, "unknown header %q", key)
+			return nil, nil, errorAt(line, "unknown header %q", key)
 		}
-		if seen[key] {
-			return nil, 0, errorAt(line, "duplicate header %q", key)
+		if lines[key] != 0 {
+			return nil, nil, errorAt(line, "duplicate header %q", key)
 		}
-		seen[key] = true
+		lines[key] = line
 
 		number := func(min int) (int, error) {
 			n, err := strconv.Atoi(value)
@@ -336,9 +339,9 @@ func (sc *Scenario) parseHeader(comment string) (targetNames []string, providerL
 			sc.FilePath = value
 		case "provider":
 			if value != ProviderScripted && value != ProviderSweep {
-				return nil, 0, errorAt(line, "provider: want %s or %s, got %q", ProviderScripted, ProviderSweep, value)
+				return nil, nil, errorAt(line, "provider: want %s or %s, got %q", ProviderScripted, ProviderSweep, value)
 			}
-			sc.Provider, providerLine = value, line
+			sc.Provider = value
 		case "row":
 			sc.Buffer.Row, err = number(1)
 		case "col":
@@ -356,12 +359,12 @@ func (sc *Scenario) parseHeader(comment string) (targetNames []string, providerL
 			case "true", "false":
 				sc.Buffer.Modified = value == "true"
 			default:
-				return nil, 0, errorAt(line, "modified: want true or false, got %q", value)
+				return nil, nil, errorAt(line, "modified: want true or false, got %q", value)
 			}
 		case "cursor-positions":
 			sc.CursorPositions, err = parseCursorPositions(value)
 			if err != nil {
-				return nil, 0, errorAt(line, "cursor-positions: %v", err)
+				return nil, nil, errorAt(line, "cursor-positions: %v", err)
 			}
 		case "targets":
 			for _, name := range strings.Split(value, ",") {
@@ -371,13 +374,51 @@ func (sc *Scenario) parseHeader(comment string) (targetNames []string, providerL
 			}
 		}
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, err
 		}
 	}
 	if sc.Buffer.Row == 0 {
 		sc.Buffer.Row = 1
 	}
-	return targetNames, providerLine, nil
+	return targetNames, lines, nil
+}
+
+// checkCursors rejects a cursor of the header that Neovim cannot hold:
+// past the last line, or past the end of its line. headerLines locates the
+// header keys for the error.
+func (sc *Scenario) checkCursors(headerLines map[string]int) error {
+	check := func(key string, row, col int) error {
+		lines := max(len(sc.Buffer.Lines), 1)
+		if row > lines {
+			return errorAt(headerLines[key], "cursor %d:%d: the buffer ends at line %d", row, col, lines)
+		}
+		var length int
+		if row <= len(sc.Buffer.Lines) {
+			length = len(sc.Buffer.Lines[row-1])
+		}
+		if col > length {
+			return errorAt(headerLines[key], "cursor %d:%d: line %d ends at col %d", row, col, row, length)
+		}
+		return nil
+	}
+	cursorKey := "row"
+	if headerLines["col"] != 0 {
+		cursorKey = "col"
+	}
+	if err := check(cursorKey, sc.Buffer.Row, sc.Buffer.Col); err != nil {
+		return err
+	}
+	if sc.FIMRow > 0 {
+		if err := check("fim-row", sc.FIMRow, sc.FIMCol); err != nil {
+			return err
+		}
+	}
+	for _, pos := range sc.CursorPositions {
+		if err := check("cursor-positions", pos[0], pos[1]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // headerKey matches the form of a header key.

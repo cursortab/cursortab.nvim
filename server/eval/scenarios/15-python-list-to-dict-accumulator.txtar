@@ -3,7 +3,7 @@ id: python-list-to-dict-accumulator
 language: python
 file: tally.py
 row: 12
-col: 35
+col: 17
 viewportTop: 1
 viewportBottom: 40
 fim-row: 4

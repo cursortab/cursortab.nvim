@@ -3,7 +3,7 @@ id: rust-enum-variant-payload
 language: rust
 file: state.rs
 row: 16
-col: 22
+col: 5
 viewportTop: 1
 viewportBottom: 40
 fim-row: 14

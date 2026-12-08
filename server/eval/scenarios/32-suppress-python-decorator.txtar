@@ -3,7 +3,7 @@ id: suppress-python-decorator
 language: python
 file: decorators.py
 row: 9
-col: 35
+col: 33
 viewportTop: 1
 viewportBottom: 20
 modified: true

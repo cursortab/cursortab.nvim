@@ -3,7 +3,7 @@ id: go-map-value-to-slice
 language: go
 file: headers.go
 row: 16
-col: 11
+col: 0
 viewportTop: 1
 viewportBottom: 40
 fim-row: 14

@@ -212,6 +212,9 @@ Stale and missing runs are left out of the scores, counted per target in
   0–100)
 - **Show rate**: fraction of quality scenarios where a completion was shown
 - **Quiet rate**: fraction of suppress scenarios correctly producing nothing
+- **First stage**: for targets that stream, the mean share of the answer
+  received when the first stage showed, 100% when it showed only at the end;
+  lower shows earlier
 - **Score**: `deltaChrF × gateScore / 100` where
   `gateScore = 2 × showRate × quietRate / (showRate + quietRate)` (harmonic
   mean)

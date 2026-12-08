@@ -159,6 +159,7 @@ type activeStream struct {
 	stream       CompletionStream
 	lines        <-chan string
 	stageBuilder *text.IncrementalStageBuilder
+	progress     StreamProgress
 
 	// pendingLine holds the last received line until the next one arrives,
 	// so a line truncated by the end of the stream is never staged.

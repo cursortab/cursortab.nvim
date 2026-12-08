@@ -354,3 +354,42 @@ func TestSettledEngineHoldsNoRequest(t *testing.T) {
 	assert.Equal(t, 0, prov.live(), "running requests")
 	close(prefetch.lines)
 }
+
+func TestStreamProgressTellsWhenTheFirstStageShowed(t *testing.T) {
+	t.Run("during the stream", func(t *testing.T) {
+		final := slices.Clone(streamBuffer)
+		final[1] = "line two"
+		stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+		h, _ := newStreamHarness(t, stream)
+		streamFirstStage(t, h, stream)
+		for _, line := range final[6:] {
+			stream.lines <- line
+		}
+		close(stream.lines)
+
+		progress := h.settle().Stream
+
+		assert.Equal(t, len(final), progress.Lines, "lines")
+		assert.True(t, progress.ShownAt > 0 && progress.ShownAt < len(final), "shown before the last line")
+	})
+	t.Run("at its end", func(t *testing.T) {
+		final := slices.Clone(streamBuffer)
+		final[len(final)-1] = "line twelve"
+		stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+		for _, line := range final {
+			stream.lines <- line
+		}
+		close(stream.lines)
+		h, _ := newStreamHarness(t, stream)
+
+		snapshot := h.send("trigger_completion")
+
+		assert.NotNil(t, snapshot.StagedLines, "staged")
+		assert.Equal(t, StreamProgress{Lines: len(final)}, snapshot.Stream, "progress")
+	})
+	t.Run("without a stream", func(t *testing.T) {
+		h := newHarness(t, newMockBuffer(streamBuffer...), newMockProvider())
+
+		assert.Equal(t, StreamProgress{}, h.send("trigger_completion").Stream, "progress")
+	})
+}

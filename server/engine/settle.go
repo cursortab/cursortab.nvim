@@ -12,6 +12,18 @@ type Snapshot struct {
 	// StagedLines is the buffer with every stage of the staged completion
 	// still to accept applied, or nil without a staged completion.
 	StagedLines []string
+	// Stream is the progress of the stream of the last request, zero when
+	// it did not stream to its end.
+	Stream StreamProgress
+}
+
+// StreamProgress tells how early a stream showed its first stage.
+type StreamProgress struct {
+	// Lines is the number of lines the stream delivered.
+	Lines int
+	// ShownAt is the number of lines delivered when a stage was first shown
+	// while the stream went on, 0 when none was.
+	ShownAt int
 }
 
 var errEngineClosed = errors.New("engine closed")
@@ -62,7 +74,7 @@ func (e *Engine) releaseSettled() {
 	if len(e.settleWaiters) == 0 || !e.settled() {
 		return
 	}
-	snapshot := Snapshot{State: e.state.String()}
+	snapshot := Snapshot{State: e.state.String(), Stream: e.lastStream}
 	if e.staged != nil {
 		snapshot.StagedLines = applyAllStages(e.buffer.Lines(), e.staged.stages[e.staged.current:])
 	}

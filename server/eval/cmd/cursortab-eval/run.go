@@ -23,6 +23,11 @@ type runResult struct {
 	suppress bool
 	score    metrics.Score // Quality runs
 	quiet    bool          // Suppress runs: nothing was shown
+	// firstStage is the share of its stream that the first streamed request
+	// to show a stage had delivered when the stage showed: 1 when it showed
+	// at the end. Set when streamed is.
+	firstStage float64
+	streamed   bool
 }
 
 // targetRuns collects the runs of one target.
@@ -128,10 +133,18 @@ func runCmd(args []string) error {
 // scored on the buffer its last suggestion leaves, which holds the accepted
 // ones before it, or else on its final buffer.
 func scoreRun(sc *scenario.Scenario, to *scenario.TargetOutcome) runResult {
+	result := runResult{id: sc.ID}
 	shown := false
 	var latencyMs int64
 	produced := to.FinalBuffer
 	for _, step := range to.Steps {
+		if step.Shown && step.Stream.Lines > 0 && !result.streamed {
+			result.streamed = true
+			result.firstStage = 1
+			if step.Stream.ShownAt > 0 {
+				result.firstStage = float64(step.Stream.ShownAt) / float64(step.Stream.Lines)
+			}
+		}
 		shown = shown || step.Shown
 		latencyMs = max(latencyMs, step.ProviderLatencyMs)
 		if step.StagedLines != nil {
@@ -139,9 +152,11 @@ func scoreRun(sc *scenario.Scenario, to *scenario.TargetOutcome) runResult {
 		}
 	}
 	if len(sc.Expected) == 0 {
-		return runResult{id: sc.ID, suppress: true, quiet: !shown}
+		result.suppress, result.quiet = true, !shown
+		return result
 	}
-	return runResult{id: sc.ID, score: metrics.Compute(sc.Buffer.Lines, produced, sc.Expected, latencyMs, shown)}
+	result.score = metrics.Compute(sc.Buffer.Lines, produced, sc.Expected, latencyMs, shown)
+	return result
 }
 
 // updateBaseline compares cur with the baseline at path. A run owns the

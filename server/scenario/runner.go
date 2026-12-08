@@ -58,6 +58,8 @@ type StepOutcome struct {
 	// step, nil without a staged completion.
 	StagedLines       []string
 	ProviderLatencyMs int64
+	// Stream is the progress of the stream of a request step.
+	Stream engine.StreamProgress
 }
 
 // TargetOutcome is the full result of running one scenario against one
@@ -410,6 +412,7 @@ func (s *session) step(step Step) (StepOutcome, error) {
 		snapshot, err = s.events(event)
 		out.Shown = snapshot.StagedLines != nil
 		out.StagedLines = snapshot.StagedLines
+		out.Stream = snapshot.Stream
 		if s.latencyMs != nil {
 			out.ProviderLatencyMs = s.latencyMs() - before
 		}

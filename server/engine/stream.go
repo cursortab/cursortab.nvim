@@ -49,6 +49,7 @@ func (e *Engine) handleStreamLine(line string) {
 		return
 	}
 	if s.hasPendingLine {
+		s.progress.Lines++
 		if stage := s.stageBuilder.AddLine(s.pendingLine); stage != nil && e.display.completion == nil {
 			e.showStreamedStage(stage)
 			if e.stream == nil {
@@ -77,6 +78,9 @@ func (e *Engine) showStreamedStage(stage *text.Stage) {
 	e.cursorTarget = stage.CursorTarget
 	if e.displayStage(stage, stage.Groups) {
 		e.recordMetricsShown(nil)
+		if e.stream.progress.ShownAt == 0 {
+			e.stream.progress.ShownAt = e.stream.progress.Lines
+		}
 	}
 }
 
@@ -95,8 +99,10 @@ func (e *Engine) handleStreamComplete() {
 	}
 
 	if s.hasPendingLine {
+		s.progress.Lines++
 		s.stageBuilder.AddLine(s.pendingLine)
 	}
+	e.lastStream = s.progress
 	result := s.stageBuilder.Finalize()
 	if result == nil || len(result.Stages) == 0 {
 		// A stream may emit no preview lines and deliver its completion only

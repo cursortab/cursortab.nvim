@@ -22,16 +22,26 @@ import (
 // rewards targets that produce high-quality completions (deltaChrF) while
 // also showing them at the right time (showRate) and staying quiet when
 // appropriate (quietRate).
+//
+// firstStage is the mean share of the stream delivered when the first stage
+// showed, over the streamed runs that showed one, 0 without such runs.
 type targetStats struct {
-	agg       metrics.Aggregate
-	quietRate float64
-	score     float64
+	agg        metrics.Aggregate
+	quietRate  float64
+	score      float64
+	firstStage float64
 }
 
 func summarize(runs []runResult) targetStats {
 	var scores []metrics.Score
 	quiet, suppress := 0, 0
+	var firstStage float64
+	streamed := 0
 	for _, r := range runs {
+		if r.streamed {
+			firstStage += r.firstStage
+			streamed++
+		}
 		if !r.suppress {
 			scores = append(scores, r.score)
 			continue
@@ -42,6 +52,9 @@ func summarize(runs []runResult) targetStats {
 		}
 	}
 	ts := targetStats{agg: metrics.Summarize(scores)}
+	if streamed > 0 {
+		ts.firstStage = firstStage / float64(streamed)
+	}
 	if suppress > 0 {
 		ts.quietRate = float64(quiet) / float64(suppress)
 	}
@@ -110,18 +123,22 @@ func (r *report) render(includePerScenario bool) {
 
 	fmt.Println()
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "Target\tType\tScore\tCommon\tCoverage\tdeltaChrF\tShow rate\tQuiet rate\tp50 (ms)\tp90 (ms)")
+	fmt.Fprintln(w, "Target\tType\tScore\tCommon\tCoverage\tdeltaChrF\tShow rate\tQuiet rate\tFirst stage\tp50 (ms)\tp90 (ms)")
 	for _, tr := range r.targets {
 		name := tr.target.Name
 		coverage := fmt.Sprintf("%d/%d", len(tr.scored), tr.total)
 		if len(tr.scored) == 0 {
-			fmt.Fprintf(w, "%s\t%s\t-\t-\t%s\t-\t-\t-\t-\t-\n", name, tr.target.Type, coverage)
+			fmt.Fprintf(w, "%s\t%s\t-\t-\t%s\t-\t-\t-\t-\t-\t-\n", name, tr.target.Type, coverage)
 			continue
 		}
 		ts := r.full[name]
-		fmt.Fprintf(w, "%s\t%s\t%.2f\t%.2f\t%s\t%.1f\t%.0f%%\t%.0f%%\t%d\t%d\n",
+		firstStage := "-"
+		if ts.firstStage > 0 {
+			firstStage = fmt.Sprintf("%.0f%%", ts.firstStage*100)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%.2f\t%.2f\t%s\t%.1f\t%.0f%%\t%.0f%%\t%s\t%d\t%d\n",
 			name, tr.target.Type, ts.score, r.common[name].score, coverage, ts.agg.MeanDeltaChrF,
-			ts.agg.ShowRate*100, ts.quietRate*100, ts.agg.MedianLatencyMs, ts.agg.P90LatencyMs)
+			ts.agg.ShowRate*100, ts.quietRate*100, firstStage, ts.agg.MedianLatencyMs, ts.agg.P90LatencyMs)
 	}
 	w.Flush()
 
@@ -139,6 +156,7 @@ func (r *report) render(includePerScenario bool) {
 		}
 	}
 	fmt.Printf("\nScore covers the scored runs of each target (Coverage: scored/all).\n")
+	fmt.Printf("First stage is the mean share of the stream received when the first stage showed (100%% = at its end).\n")
 	fmt.Printf("Common covers the %d runs (%d quality, %d suppress) scored for every target with a score.\n", quality+suppress, quality, suppress)
 }
 
@@ -187,14 +205,15 @@ func (r *report) baseline() Baseline {
 	for _, tr := range r.targets {
 		ts := r.full[tr.target.Name]
 		b[tr.target.Name] = TargetBaseline{
-			Score:     ts.score,
-			DeltaChrF: ts.agg.MeanDeltaChrF,
-			ShowRate:  ts.agg.ShowRate,
-			QuietRate: ts.quietRate,
-			Scored:    len(tr.scored),
-			Stale:     tr.stale,
-			Missing:   tr.missing,
-			Errors:    tr.errors,
+			Score:      ts.score,
+			DeltaChrF:  ts.agg.MeanDeltaChrF,
+			ShowRate:   ts.agg.ShowRate,
+			QuietRate:  ts.quietRate,
+			FirstStage: ts.firstStage,
+			Scored:     len(tr.scored),
+			Stale:      tr.stale,
+			Missing:    tr.missing,
+			Errors:     tr.errors,
 		}
 	}
 	return b

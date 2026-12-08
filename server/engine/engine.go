@@ -99,6 +99,9 @@ type Engine struct {
 	request       *request
 	stream        *activeStream
 	prefetch      *prefetch
+	// lastStream is the progress of the stream of the last request, once
+	// it streamed to its end.
+	lastStream StreamProgress
 
 	// origin is how the completion in progress came to be: set when its
 	// request starts or a prefetch is shown, and reset back in Idle.

@@ -106,6 +106,7 @@ func logCompletionSuppression(reason string) {
 // prefetch.
 func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
 	e.cancelPrefetch()
+	e.lastStream = StreamProgress{}
 	e.syncBuffer()
 
 	if reason := e.suppressCompletionRequest(source, manual); reason != "" {

@@ -28,10 +28,10 @@ Follow semantic versioning.
 
 ## Version Location
 
-The version is defined in `server/daemon.go`:
+The version is defined in `server/main.go`:
 
 ```go
-Version: "0.7.0", // AUTO-UPDATED by release workflow
+var Version = "0.7.0" // AUTO-UPDATED by release workflow
 ```
 
 The release workflow automatically updates this when a tag is pushed.
@@ -47,6 +47,6 @@ The release workflow automatically updates this when a tag is pushed.
 
 2. The release workflow will:
    - Run tests
-   - Update the version in `server/daemon.go`
+   - Update the version in `server/main.go`
    - Commit and push the version update to main
    - Create the GitHub release with auto-generated notes

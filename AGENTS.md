@@ -21,6 +21,12 @@ NOT:
 
 Treat the new code as if it was always the correct implementation.
 
+### Comments
+
+Comment contracts, invariants, units and indexing (0- or 1-based, inclusive or
+exclusive), and reasons a reader could not infer from the code. Do not narrate
+steps, restate names or signatures, or paste sample payloads.
+
 ## Bug Investigation
 
 When working on bugs, follow this process:

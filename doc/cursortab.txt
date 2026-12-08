@@ -1,450 +1,528 @@
-*cursortab.txt*  AI-powered code completion for Neovim
+*cursortab.txt*  Edit completions and cursor predictions for Neovim
 
 Author: Leonard
 License: MIT
 
 ==============================================================================
-CONTENTS                                                   *cursortab-contents*
+CONTENTS                                                  *cursortab-contents*
 
-  1. Introduction ..................................... |cursortab-introduction|
-  2. Setup ............................................ |cursortab-setup|
-  3. Configuration .................................... |cursortab-config|
-  4. Highlight Groups ................................. |cursortab-highlights|
-  5. Commands ......................................... |cursortab-commands|
-  6. Architecture ..................................... |cursortab-architecture|
-
-==============================================================================
-INTRODUCTION                                           *cursortab-introduction*
-
-cursortab.nvim is an AI-powered code completion plugin with a hybrid Lua/Go
-architecture. It provides intelligent code completions with support for
-multi-stage edits and cursor prediction.
+  1. Introduction ................................ |cursortab-introduction|
+  2. Setup ....................................... |cursortab-setup|
+  3. Configuration ............................... |cursortab-config|
+  4. Providers ................................... |cursortab-providers|
+  5. Highlight groups ............................ |cursortab-highlights|
+  6. Commands .................................... |cursortab-commands|
+  7. Lua API ..................................... |cursortab-api|
+  8. Events ...................................... |cursortab-events|
+  9. blink.cmp ................................... |cursortab-blink|
+  10. Troubleshooting ............................ |cursortab-troubleshooting|
 
 ==============================================================================
-SETUP                                                         *cursortab-setup*
+INTRODUCTION                                          *cursortab-introduction*
 
-Using lazy.nvim: >lua
+cursortab.nvim shows completions that can add, change, or delete text near
+the cursor, and predicts where the cursor goes next. Completions come from a
+local model server or a hosted provider (|cursortab-providers|).
+
+Each Neovim starts its own server process when |cursortab-setup| runs. The
+server exits when Neovim closes.
+
+==============================================================================
+SETUP                                                        *cursortab-setup*
+
+Requires Neovim 0.11+ and Go 1.25.0+ to build the server. With lazy.nvim: >lua
 
   {
     "cursortab/cursortab.nvim",
+    lazy = false,
     build = "cd server && go build",
     config = function()
       require("cursortab").setup({
-        -- your config here
+        provider = {
+          type = "mercuryapi",
+          api_key_env = "MERCURY_AI_TOKEN",
+        },
       })
     end,
   }
 <
+Then run `:checkhealth cursortab`.
 
 ==============================================================================
-CONFIGURATION                                                *cursortab-config*
+CONFIGURATION                                               *cursortab-config*
 
-The configuration uses a nested structure for better organization and
-maintainability.
-
-Full configuration with defaults: >lua
+`setup()` takes a table that overrides these defaults. Unknown options are
+an error. A list option replaces the default list. >lua
 
   require("cursortab").setup({
     enabled = true,
-    log_level = "info",  -- "trace", "debug", "info", "warn", "error"
-    state_dir = vim.fn.stdpath("state") .. "/cursortab",  -- Directory for runtime files
+    log_level = "info",
+    state_dir = vim.fn.stdpath("state") .. "/cursortab",
+    contribute_data = false,
 
     keymaps = {
-      accept = "<Tab>",           -- Keymap to accept completion, or false to disable
-      partial_accept = "<S-Tab>", -- Keymap to partially accept, or false to disable
-      trigger = false,            -- Keymap to manually trigger completion, or false to disable
+      accept = "<Tab>",
+      partial_accept = "<S-Tab>",
+      trigger = false,
     },
 
     ui = {
       completions = {
-        addition_style = "dimmed", -- "dimmed" or "highlight"
-        fg_opacity = 0.6,          -- 0=invisible, 1=fully visible
+        addition_style = "dimmed",
+        fg_opacity = 0.6,
       },
       jump = {
-        symbol = "",
+        symbol = "",
         text = " TAB ",
         show_distance = true,
       },
     },
 
     behavior = {
-      idle_completion_delay = 50,   -- ms, -1 to disable
-      text_change_debounce = 50,    -- ms, -1 to disable
-      max_visible_lines = 12,       -- max visible lines per completion, 0 to disable
-      disabled_in = {},                         -- Tree-sitter scopes to suppress completions
-      enabled_modes = { "insert", "normal" },  -- modes where completions are active
+      idle_completion_delay = 50,
+      text_change_debounce = 50,
+      max_visible_lines = 12,
       cursor_prediction = {
         enabled = true,
         auto_advance = true,
         proximity_threshold = 2,
       },
-      ignore_paths = {              -- glob patterns for files to skip
-        "*.min.js",
-        "*.min.css",
-        "*.map",
-        "*-lock.json",
-        "*.lock",
-        "*.sum",
-        "*.csv",
-        "*.tsv",
-        "*.parquet",
-        "*.zip",
-        "*.tar",
-        "*.gz",
-        "*.pem",
-        "*.key",
-        ".env",
-        ".env.*",
-        "*.log",
+      disabled_in = {},
+      enabled_modes = { "insert", "normal" },
+      ignore_paths = {
+        "*.min.js", "*.min.css", "*.map", "*-lock.json", "*.lock", "*.sum",
+        "*.csv", "*.tsv", "*.parquet", "*.zip", "*.tar", "*.gz",
+        "*.pem", "*.key", ".env", ".env.*", "*.log",
       },
-      ignore_filetypes = { "", "terminal" }, -- filetypes to skip completions
-      ignore_gitignored = true,     -- skip files matched by .gitignore
+      ignore_filetypes = { "", "terminal" },
+      ignore_gitignored = true,
     },
 
     provider = {
-      type = "inline",              -- "inline", "fim", "sweep", "zeta-2.1", "zeta-2", "zeta", "copilot", "windsurf", "mercuryapi"
+      type = "inline",
       url = "http://localhost:8000",
-      api_key_env = "",             -- Env var name for API key
+      api_key_env = "",
       model = "",
       temperature = 0.0,
-      context_size = 0,               -- 0 = use max_tokens (inline/fim default: 1024)
-      max_tokens = 512,               -- inline default: 64, fim default: 128
+      -- context_size: inline, fim, zeta-2.1, zeta-2: 1024; sweep, zeta: 512
+      max_tokens = 512,      -- inline: 64, fim: 128
       top_k = 50,
-      top_p = 0.0,                  -- 0 = provider default
-      completion_timeout = 5000,    -- ms
+      top_p = 0.0,
+      completion_timeout = 5000,
       max_diff_history_tokens = 512,
       completion_path = "/v1/completions",
-      -- fim_tokens is optional. Omit (the default) to use OpenAI prompt+suffix
-      -- format (e.g. DeepSeek). Set it to opt into tokenized FIM:
-      --   fim_tokens = {
-      --     prefix = "<|fim_prefix|>",
-      --     suffix = "<|fim_suffix|>",
-      --     middle = "<|fim_middle|>",
-      --     repo_name = "<|repo_name|>", -- optional; auto-detected for Qwen
-      --     file_sep = "<|file_sep|>",   -- optional; auto-detected for Qwen
-      --   },
+      -- fim_tokens: not set by default, see |cursortab-provider-fim|
     },
 
     blink = {
       enabled = false,
       ghost_text = true,
     },
-
-    debug = {
-      immediate_shutdown = false,
-    },
   })
 <
-
-KEYMAP OPTIONS                                      *cursortab-config-keymap*
-
-keymaps.accept                                  *cursortab-config-keymaps-accept*
-
-  The keymap to accept completions in insert/normal mode. Can be a keymap
-  string (e.g., "<Tab>") or `false` to disable the built-in keymap entirely.
-  Default: "<Tab>".
-  Set to `false` when managing the accept keymap yourself (e.g., blink.cmp).
-
-keymaps.partial_accept                  *cursortab-config-keymaps-partial-accept*
-
-  The keymap to partially accept completions in insert mode. For inline
-  completions (append_chars), accepts text up to the next word boundary
-  (space or punctuation). For multi-line completions, accepts one line at
-  a time. Can be a keymap string (e.g., "<S-Tab>") or `false` to disable.
-  Default: "<S-Tab>".
-
-keymaps.trigger                              *cursortab-config-keymaps-trigger*
-
-  The keymap to manually trigger a completion. For fully manual completions,
-  disable both automatic triggers: >lua
-
-    behavior = {
-      text_change_debounce = -1,   -- Disable auto-trigger on typing
-      idle_completion_delay = -1,  -- Disable auto-trigger on idle
-    },
-    keymaps = {
-      trigger = "<C-Space>",  -- Manual trigger
-    },
-<
-  Can be a keymap string (e.g., "<C-Space>") or `false` to disable.
-  Default: false (disabled).
+Configuration changes made after startup apply after |:CursortabRestart|.
 
 ------------------------------------------------------------------------------
-UI OPTIONS                                                *cursortab-config-ui*
+GENERAL OPTIONS                                     *cursortab-config-general*
 
-ui.completions                            *cursortab-config-ui-completions*
+`enabled`
+    Whether completions are on at startup. |:CursortabToggle| switches it.
+    Default: true.
 
-  `addition_style` Rendering style for addition groups (default: "dimmed").
-                  "dimmed"    - Dimmed treesitter-highlighted overlay.
-                  "highlight" - Classic green background highlight.
+`log_level`
+    Level of the log of this Neovim (|:CursortabShowLog|): "trace", "debug",
+    "info", "warn", or "error". Default: "info".
 
-  `fg_opacity`     Opacity for completion overlays (default: 0.6).
-                  0 = invisible, 1 = fully visible.
+`state_dir`
+    Directory for the logs and the device ID. Each Neovim writes its log to
+    `cursortab-<pid>.log` there, with the process ID of Neovim. Logs of
+    Neovims that exited and were not written for 7 days are deleted. Default:
+    `vim.fn.stdpath("state") .. "/cursortab"`.
 
-ui.jump                                              *cursortab-config-ui-jump*
-
-  `symbol`        Symbol shown before jump indicator (default: "").
-                  U+E0B2, Powerline separator; requires a compatible font.
-                  Set to "" to hide it.
-  `text`          Text shown in jump indicator (default: " TAB ").
-  `show_distance` Show line distance for off-screen jumps (default: true).
-
-------------------------------------------------------------------------------
-BEHAVIOR OPTIONS                                    *cursortab-config-behavior*
-
-  `idle_completion_delay`
-      Delay in milliseconds after being idle in normal mode before triggering
-      completion. Set to -1 to disable idle completions.
-
-  `text_change_debounce`
-      Debounce in milliseconds after text changes before triggering completion.
-      Set to -1 to disable automatic completions on text change. This is useful
-      when combined with `keymaps.trigger` for manual-only completion triggering.
-
-  `max_visible_lines`
-      Maximum visible lines per completion. When set to a positive value,
-      completions will be split into stages if they exceed this line limit, in
-      addition to the existing proximity threshold and viewport constraints.
-      Set to 0 to disable (default: 12).
-
-  `enabled_modes`
-      List of modes where completions are active. Valid values: "insert",
-      "normal". When a mode is not listed, no completions are triggered or
-      shown in that mode, and switching to it cancels any in-flight
-      completion. Manual triggers via `keymaps.trigger` still work.
-      Default: { "insert", "normal" }.
-      Examples: >lua
-        enabled_modes = { "insert" }          -- insert-only
-        enabled_modes = { "normal" }          -- normal-only
-        enabled_modes = {}                    -- manual-only
-<
-
-behavior.cursor_prediction            *cursortab-config-behavior-cursor-prediction*
-
-  `enabled`
-      Show jump indicators after completions (default: true).
-
-  `auto_advance`
-      When a completion results in no code changes, show a cursor jump to the
-      last line of the completion (default: true).
-
-  `proximity_threshold`
-      Minimum lines apart to show a cursor jump between completions. When
-      completions span multiple distant locations, this controls when to show
-      a jump indicator instead of applying changes directly. Set to 0 to
-      disable (default: 2).
-
-behavior.ignore_paths                  *cursortab-config-behavior-ignore-paths*
-
-  List of gitignore-style glob patterns. Files matching any pattern will not
-  receive completions. If a pattern contains "/", it is matched against the
-  file's path relative to the working directory; otherwise it is matched
-  against the filename only. Supports "*" (any non-"/" characters) and "**"
-  (any characters including "/").
-
-  Default: >lua
-    {
-      "*.min.js",
-      "*.min.css",
-      "*.map",
-      "*-lock.json",
-      "*.lock",
-      "*.sum",
-      "*.csv",
-      "*.tsv",
-      "*.parquet",
-      "*.zip",
-      "*.tar",
-      "*.gz",
-      "*.pem",
-      "*.key",
-      ".env",
-      ".env.*",
-      "*.log",
-    }
-<
-
-behavior.ignore_filetypes      *cursortab-config-behavior-ignore-filetypes*
-
-  List of Neovim filetypes to skip completions. Matches the exact filetype
-  string returned by `vim.api.nvim_get_option_value("filetype", ...)`.
-  Buffers that are read-only or non-modifiable are already skipped
-  automatically, so filetypes like "help", "qf", and "netrw" do not need to
-  be listed here. Default: >lua
-    { "", "terminal" }
-<
-
-behavior.ignore_gitignored      *cursortab-config-behavior-ignore-gitignored*
-
-  When true, files matched by the repository's `.gitignore` are skipped for
-  completions. Uses `git check-ignore` and only runs on buffer/window enter.
-  Default: true.
+`contribute_data`
+    Opt in to sending anonymous completion metrics to the public cursortab
+    dataset, used to train a better model for when to show completions. No
+    code content or file paths are collected. Schema:
+    https://github.com/cursortab/api/blob/main/docs/community-data-schema.md
+    Default: false.
 
 ------------------------------------------------------------------------------
-PROVIDER OPTIONS                                    *cursortab-config-provider*
+KEYMAP OPTIONS                                      *cursortab-config-keymaps*
 
-  `type`
-      Provider type: "inline", "fim", "sweep", "zeta-2.1", "zeta-2", "zeta", "copilot", "windsurf", or "mercuryapi".
-      - inline: End-of-line completion, stops at newline
-      - fim: Fill-in-the-middle, multi-line with prefix/suffix context
-      - sweep: SweepAI Next-Edit model for multi-line edits (local)
-      - zeta-2.1: Zed's Zeta-2.1 model (SeedCoder-8B, multi-region). Includes
-        ranged diagnostics intersecting the editable excerpt.
-      - zeta-2: Zed's Zeta-2 model (SeedCoder-8B)
-      - zeta: Zed's original Zeta model (Qwen2.5-Coder-7B, legacy)
-      - copilot: GitHub Copilot completions
-      - windsurf: Windsurf completions
-      - mercuryapi: Inception Labs' Mercury hosted Next-Edit model
+Each keymap is set globally in insert and normal mode. Set it to `false`
+to not create it; |cursortab.accept()| and |cursortab.partial_accept()|
+still work.
 
-  `url`
-      URL of the provider server.
+When nothing is shown, the accept and partial accept keys do what they do
+without mappings. A keymap replaces a global mapping of the key made before
+setup; a buffer-local mapping, or one made after setup, takes precedence
+over it. To share a key with nvim-cmp, blink.cmp, or a snippet plugin, call
+|cursortab.accept()| from your own mapping of it.
 
-  `api_key_env`
-      Environment variable name containing the API key for authenticated
-      requests. Neovim reads the value from its environment when it
-      connects to the daemon, and shows a warning when it is not set.
-      Example: "OPENAI_API_KEY" reads from $OPENAI_API_KEY. Leave empty
-      for unauthenticated local servers.
+`keymaps.accept`
+    Accept the completion, or jump to the predicted cursor position.
+    Default: "<Tab>".
 
-  `model`
-      Model name to use.
+`keymaps.partial_accept`
+    Accept the next word of an end-of-line completion, or the next line of
+    a multi-line completion. Default: "<S-Tab>".
 
-  `temperature`
-      Sampling temperature for generation.
+`keymaps.trigger`
+    Request a completion now. Manual requests skip the checks that keep
+    automatic ones quiet (|cursortab-config-behavior|). Default: false.
+    For completions only on request: >lua
 
-  `max_tokens`
-      Maximum tokens to generate. For sweep/zeta/zeta-2/zeta-2.1 providers,
-      this also determines the input context size when `context_size` is 0.
-
-  `top_k`
-      Top-k sampling parameter.
-
-  `completion_timeout`
-      Timeout in milliseconds for completion requests.
-
-  `max_diff_history_tokens`
-      Maximum tokens for diff history context. Set to 0 for no limit.
-
-  `completion_path`
-      API endpoint path for completions. Default: "/v1/completions".
-      Must start with "/". Override when using non-standard API endpoints.
-
-  `fim_tokens`                                 *cursortab-config-provider-fim*
-      FIM (Fill-in-the-Middle) tokens configuration. Only used by the FIM
-      provider.
-
-      When omitted (nil), the FIM provider uses the standard OpenAI
-      completions API `prompt` + `suffix` format. This is the format used
-      by APIs such as DeepSeek.
-
-      When set, the provider concatenates prefix content, suffix content,
-      and special delimiter tokens into a single `prompt` string (tokenized
-      FIM format).
-
-      When `repo_name` and `file_sep` are set, the FIM provider prepends
-      cross-file context (recent files, diagnostics, treesitter, diff history,
-      staged git diff) using repo-level FIM tokens. These are auto-detected
-      for Qwen models (Qwen2.5-Coder, Qwen3.5). Example: >lua
-
-        fim_tokens = {
-          prefix = "<|fim_prefix|>",   -- Token before prefix content
-          suffix = "<|fim_suffix|>",   -- Token before suffix content
-          middle = "<|fim_middle|>",   -- Token before completion
-          repo_name = "<|repo_name|>", -- Optional: repo-level context header
-          file_sep = "<|file_sep|>",   -- Optional: file separator for context
-        }
+      keymaps = { trigger = "<C-Space>" },
+      behavior = { text_change_debounce = -1, idle_completion_delay = -1 },
 <
-  `privacy_mode`                         *cursortab-config-provider-privacy-mode*
-      Don't send telemetry to provider. When enabled, providers that support
-      this option will not send usage metrics. Default: true.
+------------------------------------------------------------------------------
+UI OPTIONS                                               *cursortab-config-ui*
+
+`ui.completions.addition_style`
+    How added text is drawn: "dimmed" (syntax highlighted, at
+    `fg_opacity`) or "highlight" (|hl-CursorTabAddition| background).
+    Default: "dimmed".
+
+`ui.completions.fg_opacity`
+    Opacity of completion text, from 0 (invisible) to 1. Default: 0.6.
+
+`ui.jump.symbol`
+    Symbol before the jump indicator. The default is U+E0B2, a Powerline
+    separator that needs a compatible font; set "" to hide it.
+
+`ui.jump.text`
+    Text of the jump indicator. Default: " TAB ".
+
+`ui.jump.show_distance`
+    Show the line distance of a jump target outside the window.
+    Default: true.
 
 ------------------------------------------------------------------------------
-BLINK OPTIONS                                            *cursortab-config-blink*
+BEHAVIOR OPTIONS                                   *cursortab-config-behavior*
 
-  `blink.enabled`
-      Enable the built-in blink.cmp source (default: false).
+`behavior.text_change_debounce`
+    Milliseconds after the last text change before a completion is
+    requested. -1 turns off requests on text change. Default: 50.
 
-  `blink.ghost_text`
-      Show native ghost text alongside blink menu (default: true).
+`behavior.idle_completion_delay`
+    Milliseconds the cursor must rest in normal mode, after moving or
+    leaving insert mode, before a completion is requested. -1 turns it off.
+    Default: 50.
+
+`behavior.max_visible_lines`
+    Longest part of a completion shown at once, in lines. Longer
+    completions are shown in parts, one per accept. 0 for no limit.
+    Default: 12.
+
+`behavior.cursor_prediction.enabled`
+    Show where the cursor goes next after a completion. Default: true.
+
+`behavior.cursor_prediction.auto_advance`
+    When a completion changes nothing, show a jump to its last line.
+    Default: true.
+
+`behavior.cursor_prediction.proximity_threshold`
+    Minimum distance, in lines, between two parts of a completion for the
+    next part to be shown as a jump instead of being shown at once. 0 turns
+    it off. Default: 2.
+
+`behavior.disabled_in`
+    Tree-sitter node types, such as "comment" or "string". No completion is
+    requested on its own while the cursor is inside a node of one of these
+    types. Needs a Tree-sitter parser for the buffer. Default: {}.
+
+`behavior.enabled_modes`
+    Modes where completions are requested on their own: "insert",
+    "normal". In a mode not listed, completions are not triggered on their
+    own; manual triggers (`keymaps.trigger`) still work, with their cursor
+    targets and the predictions that follow them. Default:
+    { "insert", "normal" }. Examples: >lua
+
+      enabled_modes = { "insert" }  -- insert mode only
+      enabled_modes = {}            -- manual triggers only
+<
+`behavior.ignore_paths`
+    Glob patterns of files that get no completions. A pattern with a "/"
+    matches the path relative to the working directory, any other pattern
+    matches the file name. "*" matches any characters except "/", "**"
+    matches any characters. The default list is in |cursortab-config|.
+
+`behavior.ignore_filetypes`
+    Filetypes that get no completions. Read-only and non-modifiable buffers
+    get none either way. Default: { "", "terminal" }.
+
+`behavior.ignore_gitignored`
+    Give no completions in files ignored by git (`git check-ignore`).
+    Default: true.
+
+Automatic requests are also skipped in a buffer without unsaved changes,
+and, for the inline provider, with code to the right of the cursor.
 
 ------------------------------------------------------------------------------
-DEBUG OPTIONS                                          *cursortab-config-debug*
+PROVIDER OPTIONS                                   *cursortab-config-provider*
 
-  `immediate_shutdown`
-      Shutdown daemon immediately when no clients are connected. Useful for
-      development.
+`provider.type`
+    "inline", "fim", "sweep", "zeta-2.1", "zeta-2", "zeta", "copilot",
+    "windsurf", or "mercuryapi". See |cursortab-providers|.
+    Default: "inline".
+
+`provider.url`
+    Base URL of the model server, for the local providers.
+    Default: "http://localhost:8000".
+
+`provider.completion_path`
+    Path of the completions endpoint, appended to `url`. Must start with
+    "/". Default: "/v1/completions".
+
+`provider.api_key_env`
+    Name of the environment variable that holds the API key, such as
+    "MERCURY_AI_TOKEN". The server reads it when it starts; run
+    |:CursortabRestart| after changing it. Leave empty for servers without
+    a key. Default: "".
+
+`provider.model`
+    Model name sent with each request by the local providers. Default: "".
+
+`provider.temperature`, `provider.top_k`, `provider.top_p`
+    Sampling parameters sent by the local providers. `top_p` is between 0
+    and 1; 0 leaves the default of the model server. Defaults: 0.0, 50, 0.0.
+
+`provider.max_tokens`
+    Most tokens to generate. Default: 512, or 64 for inline and 128 for fim
+    when not set.
+
+`provider.context_size`
+    Most tokens of the current file sent around the cursor; the file is
+    trimmed to fit, and a request whose cursor line alone does not fit is
+    skipped. Recent files (3, their first 30 lines) and the edit history
+    (`max_diff_history_tokens`) come on top. Sweep and zeta rewrite all
+    the lines they send, so keep it at most `max_tokens` for them;
+    zeta-2.1 and zeta-2 rewrite up to `max_tokens` of the lines around the
+    cursor and read the rest. Must be greater than 0. Copilot, windsurf,
+    and mercuryapi ignore it. Default: 1024 for inline, fim, zeta-2.1, and
+    zeta-2; 512 for sweep and zeta.
+
+`provider.max_diff_history_tokens`
+    Most tokens of recent edits sent as context. 0 for no limit.
+    Default: 512.
+
+`provider.completion_timeout`
+    Milliseconds before a request is abandoned. Default: 5000.
+
+`provider.fim_tokens`
+    Special tokens of the fim provider. See |cursortab-provider-fim|.
+    Default: not set.
+
+------------------------------------------------------------------------------
+BLINK OPTIONS                                         *cursortab-config-blink*
+
+`blink.enabled`
+    Turn on the blink.cmp source (|cursortab-blink|). Default: false.
+
+`blink.ghost_text`
+    Also draw end-of-line completions in the buffer while the blink source
+    is on. Default: true.
 
 ==============================================================================
-HIGHLIGHT GROUPS                                       *cursortab-highlights*
+PROVIDERS                                                *cursortab-providers*
 
-All highlight groups are defined with `default = true`, so they can be
-overridden by your colorscheme or by calling `nvim_set_hl` before or after
-`setup()`.
+Provider      Runs    Multi-line  Multi-edit  Cursor prediction  Streaming ~
+inline        local
+fim           local   yes
+sweep         local   yes         yes         yes                yes
+zeta-2.1      local   yes         yes         yes
+zeta-2        local   yes         yes         yes                yes
+zeta          local   yes         yes         yes                yes
+copilot       hosted  yes         yes         yes
+windsurf      hosted  yes
+mercuryapi    hosted  yes         yes         yes
 
-CursorTabDeletion                                        *hl-CursorTabDeletion*
-    Background highlight for deleted text.
-    Default: `ctermbg=DarkRed bg=#4f2f2f`
+Streaming providers show a completion while the model is still writing it.
 
-CursorTabAddition                                        *hl-CursorTabAddition*
-    Background highlight for added text.
+The local providers send requests to an OpenAI-compatible completions server
+at `provider.url`, such as llama.cpp's `llama-server`. They use `model`,
+`temperature`, `top_k`, and `top_p`; copilot, windsurf, and mercuryapi
+ignore these and `url`.
+
+inline                                             *cursortab-provider-inline*
+    Completes the rest of the current line with any base model, such as
+    Qwen3.5-0.8B. The default provider.
+
+fim                                                   *cursortab-provider-fim*
+    Fill-in-the-middle, from the text before and after the cursor. Works
+    with FIM models such as Qwen or DeepSeek-Coder; larger models give more
+    consistent results.
+
+    Without `fim_tokens`, requests use the `prompt` and `suffix` fields of
+    the OpenAI completions API, as DeepSeek does. With `fim_tokens`, the
+    provider builds one prompt from the tokens: >lua
+
+      fim_tokens = {
+        prefix = "<|fim_prefix|>",   -- required
+        suffix = "<|fim_suffix|>",   -- required
+        middle = "<|fim_middle|>",   -- required
+        repo_name = "<|repo_name|>", -- optional
+        file_sep = "<|file_sep|>",   -- optional
+      }
+<
+    With both `repo_name` and `file_sep`, the prompt also carries the
+    cross-file context of the table below. When `fim_tokens` sets neither
+    and `model` contains "qwen" (any case), they are set to the Qwen
+    tokens shown above.
+
+sweep                                               *cursortab-provider-sweep*
+    Sweep Next-Edit models (sweep-next-edit 0.5B, 1.5B, 7B).
+
+zeta-2.1                                             *cursortab-provider-zeta*
+zeta-2
+zeta
+    Zed's Zeta models: Zeta-2.1 and Zeta-2 (SeedCoder-8B), and the earlier
+    Zeta (Qwen2.5-Coder-7B). Zeta-2.1 sends only the diagnostics with a
+    range inside the edited region. Run it with a context of at least 16384
+    tokens (`llama-server --ctx-size 16384`). Zeta-2.1 streams too, but its
+    completion is shown when the model finishes.
+
+copilot                                           *cursortab-provider-copilot*
+    GitHub Copilot, through copilot-language-server attached to the buffer
+    as an LSP client named `copilot` or `GitHub Copilot`. Needs a Copilot
+    subscription.
+
+windsurf                                         *cursortab-provider-windsurf*
+    Windsurf, through the language server of the windsurf.nvim plugin. The
+    port and key come from the plugin; authenticate with `:Codeium Auth`.
+
+mercuryapi                                     *cursortab-provider-mercuryapi*
+    Inception Labs' hosted `mercury-edit-2` model. Set `api_key_env` to the
+    variable that holds your API key.
+
+Context sent by each provider ("fim+" is fim with `repo_name` and
+`file_sep`; copilot and windsurf gather their own):
+
+Context             inline  fim  fim+  sweep  zeta*  mercuryapi  windsurf ~
+Buffer content      yes     yes  yes   yes    yes    yes         yes
+Edit history                     yes   yes    yes    yes
+Previous file state                    yes
+LSP diagnostics                  yes   yes    yes    yes
+Tree-sitter context              yes   yes    yes    yes
+Git diff                         yes   yes    yes    yes
+Recent files                     yes   yes    yes    yes
+User actions                           yes
+
+zeta* is zeta-2.1, zeta-2, and zeta.
+
+==============================================================================
+HIGHLIGHT GROUPS                                        *cursortab-highlights*
+
+The groups are defined with `default = true`, so a colorscheme or a
+|nvim_set_hl()| call, before or after `setup()`, overrides them: >lua
+
+  vim.api.nvim_set_hl(0, "CursorTabAddition", { bg = "#1a3a1a" })
+<
+CursorTabDeletion                                       *hl-CursorTabDeletion*
+    Deleted text. Default: `ctermbg=DarkRed bg=#4f2f2f`
+
+CursorTabAddition                                       *hl-CursorTabAddition*
+    Added text with `addition_style = "highlight"`.
     Default: `ctermbg=DarkGreen bg=#394f2f`
 
-CursorTabModification                                *hl-CursorTabModification*
-    Background highlight for modified text shown beside the original.
+CursorTabModification                               *hl-CursorTabModification*
+    Changed text shown beside the original.
     Default: `ctermbg=DarkGray bg=#282e38`
 
-CursorTabCompletion                                    *hl-CursorTabCompletion*
-    Foreground color for inline completion ghost text.
-    Default: `ctermfg=DarkBlue fg=#80899c`
+CursorTabCompletion                                   *hl-CursorTabCompletion*
+    End-of-line completion text. Default: `ctermfg=DarkBlue fg=#80899c`
 
-CursorTabJumpSymbol                                    *hl-CursorTabJumpSymbol*
-    Foreground color for the jump indicator symbol.
-    Default: `ctermfg=Cyan fg=#373b45`
+CursorTabJumpSymbol                                   *hl-CursorTabJumpSymbol*
+    Jump indicator symbol. Default: `ctermfg=Cyan fg=#373b45`
 
-CursorTabJumpText                                        *hl-CursorTabJumpText*
-    Colors for the jump indicator text label.
+CursorTabJumpText                                       *hl-CursorTabJumpText*
+    Jump indicator text.
     Default: `ctermbg=Cyan ctermfg=Black bg=#373b45 fg=#bac1d1`
 
-Example override: >lua
-    vim.api.nvim_set_hl(0, "CursorTabAddition", { bg = "#1a3a1a" })
-<
-
 ==============================================================================
-COMMANDS                                                   *cursortab-commands*
+COMMANDS                                                  *cursortab-commands*
 
 :CursortabToggle                                            *:CursortabToggle*
-    Toggle cursortab functionality on/off.
+    Turn completions on or off.
 
 :CursortabStatus                                            *:CursortabStatus*
-    Show daemon and connection status.
+    Run `:checkhealth cursortab`.
 
 :CursortabShowLog                                          *:CursortabShowLog*
-    Open the daemon log file in a scratch buffer.
+    Open the log of this Neovim in a new tab.
 
 :CursortabClearLog                                        *:CursortabClearLog*
-    Clear the daemon log file.
+    Empty the log of this Neovim.
 
 :CursortabRestart                                          *:CursortabRestart*
-    Stop the daemon and start a new one. Every open Neovim that uses the
-    same build reconnects to it.
+    Stop the server of this Neovim and start a new one with the current
+    configuration and environment.
 
 ==============================================================================
-BLINK.CMP INTEGRATION                            *cursortab-blink-integration*
+LUA API                                                        *cursortab-api*
 
-cursortab.nvim provides a minimal blink.cmp source that only consumes
-append_chars (end-of-line ghost text). Complex diffs (multi-line edits,
-replacements, deletions, cursor prediction UI) still render via the native UI.
+require("cursortab").accept()                             *cursortab.accept()*
+    Accept the shown completion, or jump to the shown cursor target.
+    Returns false when nothing is shown.
 
-Example: >lua
+require("cursortab").partial_accept()             *cursortab.partial_accept()*
+    Accept the next word (end-of-line completion) or line (multi-line
+    completion) of the shown completion. Returns false when no completion
+    is shown.
+
+    Both work whether or not the keymaps are set, so a mapping can share
+    its key with another plugin (|cursortab-config-keymaps|): >lua
+
+      require("cursortab").setup({ keymaps = { accept = false } })
+      vim.keymap.set("i", "<Tab>", function()
+        if require("cursortab").accept() then
+          return ""
+        end
+        return "<Tab>" -- or what the other plugin does with the key
+      end, { expr = true })
+<
+require("cursortab").is_completing()               *cursortab.is_completing()*
+    True from an accept until the server handled it, and then while the
+    buffer and the cursor stay as the edit left them. nvim-cmp and
+    blink.cmp are patched to stay closed meanwhile.
+
+require("cursortab").restart()                           *cursortab.restart()*
+    Same as |:CursortabRestart|.
+
+==============================================================================
+EVENTS                                                      *cursortab-events*
+
+CursortabStateChanged                                  *CursortabStateChanged*
+    |User| autocmd fired when the state or the request activity changes,
+    when the server starts, and when it exits. Its `data` is a table:
+
+    `state`    "Idle": nothing shown or requested.
+               "PendingCompletion": a request is in flight.
+               "StreamingCompletion": a completion is shown while it streams.
+               "HasCompletion": a completion is shown.
+               "HasCursorTarget": a jump indicator is shown.
+    `pending`  true while any request, prefetch, or stream runs, also after
+               accepting a part of a completion that is still streaming.
+
+    Create the autocmd before `setup()` to get the first event. Example: >lua
+
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "CursortabStateChanged",
+        callback = function(args)
+          vim.g.cursortab_pending = args.data.pending
+          require("lualine").refresh({})
+        end,
+      })
+<
+==============================================================================
+BLINK.CMP                                                    *cursortab-blink*
+
+The blink.cmp source offers end-of-line completions in the blink menu. Other
+completions are still drawn in the buffer. >lua
 
   require("cursortab").setup({
-    keymaps = {
-      accept = false,
-    },
-    blink = {
-      enabled = true,
-      ghost_text = false,
-    },
+    keymaps = { accept = false },  -- let blink handle <Tab>
+    blink = { enabled = true, ghost_text = false },
   })
 
   require("blink.cmp").setup({
@@ -454,40 +532,41 @@ Example: >lua
           module = "cursortab.blink",
           name = "cursortab",
           async = true,
-          -- Should match provider.completion_timeout in cursortab config
-          timeout_ms = 5000,
-          score_offset = 50, -- Higher priority among suggestions
+          timeout_ms = 5000,  -- provider.completion_timeout
+          score_offset = 50,
         },
       },
     },
   })
 <
-
 ==============================================================================
-ARCHITECTURE                                           *cursortab-architecture*
+TROUBLESHOOTING                                    *cursortab-troubleshooting*
 
-cursortab.nvim uses a hybrid Lua/Go architecture:
+Start with `:checkhealth cursortab`. Its Server section shows the version of
+the binary, the version and process ID of the running server, the log path,
+and why the server is not running. It warns when the running server is not
+the binary on disk.
 
-  Lua Plugin (lua/cursortab/)
-      Handles UI rendering, keybindings, and Neovim event subscriptions.
-      Communicates with the daemon via Neovim RPC.
+Log ~
+    |:CursortabShowLog| opens the log of this Neovim. Set `log_level` to
+    "debug" for more detail.
 
-  Go Daemon (server/)
-      Runs as a separate process, communicating via Unix socket.
-      Manages the completion state machine and AI provider calls.
+API key and environment ~
+    The server reads the environment, including the API key named by
+    `provider.api_key_env` and proxy settings, when it starts. Export the
+    variable in the shell that starts Neovim, or set it with
+    `:let $MY_API_KEY = '...'`, then run |:CursortabRestart|.
 
-Communication flow: >
+Server errors ~
+    A server that fails to start or exits shows the error once. Fix the
+    cause, then run |:CursortabRestart|. If the plugin and the binary speak
+    different protocols, the error says so: restart Neovim if the plugin was
+    updated, or rebuild the server (`cd server && go build`).
 
-  Neovim Events ---> Lua Plugin ---> RPC ---> Go Daemon ---> AI Provider
-                          |                        |
-                          +<-- UI Rendering <------+
-                                              Completion Response
-<
-
-State machine: >
-
-  Idle ---> PendingCompletion ---> HasCompletion ---> HasCursorTarget
-<
+Slow completions ~
+    Use a smaller or more quantized model, or lower `provider.max_tokens`
+    and `provider.context_size`. Raise `provider.completion_timeout` for a
+    slow model.
 
 ==============================================================================
 vim:tw=78:ts=8:ft=help:norl:

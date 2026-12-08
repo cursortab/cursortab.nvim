@@ -124,24 +124,22 @@ func runCmd(args []string) error {
 	return updateBaseline(*baselineFile, report.baseline(), *checkOnly, *accept)
 }
 
-// scoreRun scores a run that got every recorded response.
+// scoreRun scores a run that got every recorded response. A quality run is
+// scored on the buffer its last suggestion leaves, which holds the accepted
+// ones before it, or else on its final buffer.
 func scoreRun(sc *scenario.Scenario, to *scenario.TargetOutcome) runResult {
 	shown := false
+	var latencyMs int64
+	produced := to.FinalBuffer
 	for _, step := range to.Steps {
 		shown = shown || step.Shown
+		latencyMs = max(latencyMs, step.ProviderLatencyMs)
+		if step.StagedLines != nil {
+			produced = step.StagedLines
+		}
 	}
 	if len(sc.Expected) == 0 {
 		return runResult{id: sc.ID, suppress: true, quiet: !shown}
-	}
-	var latencyMs int64
-	produced := to.FinalBuffer
-	producedSet := false
-	for _, step := range to.Steps {
-		latencyMs = max(latencyMs, step.ProviderLatencyMs)
-		if !producedSet && len(step.StagedLines) > 0 {
-			produced = step.StagedLines
-			producedSet = true
-		}
 	}
 	return runResult{id: sc.ID, score: metrics.Compute(sc.Buffer.Lines, produced, sc.Expected, latencyMs, shown)}
 }

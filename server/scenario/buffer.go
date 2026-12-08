@@ -77,6 +77,7 @@ func (b *fakeBuffer) Sync() (bool, error) {
 func (b *fakeBuffer) ID() int                         { return 1 }
 func (b *fakeBuffer) WorkspacePath() string           { return Workspace }
 func (b *fakeBuffer) Path() string                    { return b.path }
+func (b *fakeBuffer) Filetype() string                { return "" }
 func (b *fakeBuffer) Modified() bool                  { return b.modified }
 func (b *fakeBuffer) ViewportBounds() (int, int)      { return b.viewportTop, b.viewportBottom }
 func (b *fakeBuffer) AvailableWidth() int             { return 120 }

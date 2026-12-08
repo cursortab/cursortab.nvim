@@ -142,10 +142,6 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 	}
 
 	fileExt := strings.ToLower(filepath.Ext(current.File.Path))
-	language := extToLanguage[fileExt]
-	if language == "" {
-		language = "unknown"
-	}
 
 	source := "typing"
 	if e.lastCompletionSource == types.CompletionSourceIdle {
@@ -185,7 +181,7 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 
 	snapshot := &metrics.Snapshot{
 		FileExt:                fileExt,
-		Language:               language,
+		Language:               e.buffer.Filetype(),
 		PrefixLength:           len(prefix),
 		TrimmedPrefixLength:    len(trimmedPrefix),
 		LineCount:              len(lines),

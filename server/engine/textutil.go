@@ -5,37 +5,6 @@ import (
 	"unicode/utf8"
 )
 
-// extToLanguage maps file extensions to language identifiers for metrics.
-var extToLanguage = map[string]string{
-	".js":   "javascript",
-	".mjs":  "javascript",
-	".cjs":  "javascript",
-	".jsx":  "javascriptreact",
-	".ts":   "typescript",
-	".tsx":  "typescriptreact",
-	".py":   "python",
-	".vue":  "vue",
-	".php":  "php",
-	".dart": "dart",
-	".go":   "go",
-	".css":  "css",
-	".cpp":  "cpp",
-	".cc":   "cpp",
-	".cxx":  "cpp",
-	".h":    "cpp",
-	".hpp":  "cpp",
-	".html": "html",
-	".htm":  "html",
-	".scss": "scss",
-	".md":   "markdown",
-	".cs":   "csharp",
-	".java": "java",
-	".json": "json",
-	".rs":   "rust",
-	".rb":   "ruby",
-	".c":    "c",
-}
-
 // currentLine returns the line at the given 1-based row with col clamped.
 func currentLine(lines []string, row, col int) (string, int) {
 	if row < 1 || row > len(lines) {

@@ -136,6 +136,8 @@ func (b *mockBuffer) Path() string {
 	return b.path
 }
 
+func (b *mockBuffer) Filetype() string { return "" }
+
 func (b *mockBuffer) ViewportBounds() (top, bottom int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -31,6 +31,7 @@ type NvimBuffer struct {
 	row           int // 1-indexed
 	col           int // 0-indexed
 	path          string
+	filetype      string
 	workspacePath string
 	modified      bool
 
@@ -62,6 +63,9 @@ func (b *NvimBuffer) Col() int { return b.col }
 // buffer name unchanged when the buffer is not a file inside it.
 func (b *NvimBuffer) Path() string { return b.path }
 
+// Filetype is the buffer's Neovim filetype, empty when unset.
+func (b *NvimBuffer) Filetype() string { return b.filetype }
+
 // Modified reports whether the buffer has changes since it was last written.
 func (b *NvimBuffer) Modified() bool { return b.modified }
 
@@ -87,6 +91,7 @@ func (b *NvimBuffer) Sync() (bool, error) {
 		cursor     [2]int
 		cwd        string
 		modified   bool
+		filetype   string
 		tick       int
 		// Window height instead of w$ so that short files still report the
 		// full visible area (w$ only returns the last line with content).
@@ -105,6 +110,7 @@ func (b *NvimBuffer) Sync() (bool, error) {
 	batch.WindowCursor(nvim.Window(0), &cursor)
 	batch.ExecLua(`return vim.fn.getcwd()`, &cwd, nil)
 	batch.ExecLua(`return vim.bo.modified`, &modified, nil)
+	batch.ExecLua(`return vim.bo.filetype`, &filetype, nil)
 	batch.ExecLua(`return require("cursortab.buffer").text_tick(0)`, &tick, nil)
 	batch.ExecLua(`
 		local top = vim.fn.line("w0")
@@ -128,6 +134,7 @@ func (b *NvimBuffer) Sync() (bool, error) {
 	b.viewportTop, b.viewportBottom, b.availableWidth = viewport[0], viewport[1], viewport[2]
 	b.workspacePath = cwd
 	b.modified = modified
+	b.filetype = filetype
 	b.tick = tick
 	b.path = relativeToWorkspace(path, cwd)
 

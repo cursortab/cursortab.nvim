@@ -25,7 +25,8 @@ type Buffer interface {
 	Tick() int
 	WorkspacePath() string
 	Path() string
-	Modified() bool // Changes since the buffer was last written
+	Filetype() string // Neovim filetype, empty when unset
+	Modified() bool   // Changes since the buffer was last written
 	Lines() []string
 	Row() int // 1-indexed
 	Col() int // 0-indexed byte column

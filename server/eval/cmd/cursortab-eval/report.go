@@ -194,6 +194,7 @@ func (r *report) baseline() Baseline {
 			Scored:    len(tr.scored),
 			Stale:     tr.stale,
 			Missing:   tr.missing,
+			Errors:    tr.errors,
 		}
 	}
 	return b
@@ -252,20 +253,21 @@ func recordCommand(target scenario.Target, stale bool) string {
 	return cmd
 }
 
-// printUnscored counts, per target, the stale and missing runs, with the
-// command that records them.
+// printUnscored counts, per target, the stale, missing and failed runs, with
+// the command that records the stale and missing ones. The errors of the
+// failed runs are printed as they happen.
 func printUnscored(w io.Writer, runs map[string]*targetRuns) {
 	names := slices.Sorted(maps.Keys(runs))
 	header := false
 	for _, name := range names {
 		tr := runs[name]
-		if tr.stale == 0 && tr.missing == 0 {
+		if tr.stale == 0 && tr.missing == 0 && tr.errors == 0 {
 			continue
 		}
 		if !header {
 			fmt.Fprintf(w, "\nunscored runs (re-record stale runs once their differences above are intended):\n")
 			header = true
 		}
-		fmt.Fprintf(w, "  %-22s stale %-3d missing %-3d %s\n", name, tr.stale, tr.missing, recordCommand(tr.target, tr.stale > 0))
+		fmt.Fprintf(w, "  %-22s stale %-3d missing %-3d errors %-3d %s\n", name, tr.stale, tr.missing, tr.errors, recordCommand(tr.target, tr.stale > 0))
 	}
 }

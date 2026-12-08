@@ -31,6 +31,7 @@ type targetRuns struct {
 	scored  []runResult
 	stale   int
 	missing int
+	errors  int
 	total   int // Every run, including the failed ones
 }
 
@@ -105,6 +106,7 @@ func runCmd(args []string) error {
 			case mismatch != nil:
 				tr.missing++
 			case to.Error != nil:
+				tr.errors++
 				fmt.Fprintf(os.Stderr, "[error] %s / %s: %v\n", sc.ID, to.Target.Name, to.Error)
 			default:
 				tr.scored = append(tr.scored, scoreRun(sc, to))

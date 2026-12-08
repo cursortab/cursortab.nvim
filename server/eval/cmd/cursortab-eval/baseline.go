@@ -9,7 +9,7 @@ import (
 )
 
 // TargetBaseline stores the quality metrics of the scored runs of one
-// target, and how many of its runs were scored, stale or missing.
+// target, and how many of its runs were scored, stale, missing or failed.
 type TargetBaseline struct {
 	Score     float64 `json:"score"`
 	DeltaChrF float64 `json:"deltaChrF"`
@@ -18,6 +18,7 @@ type TargetBaseline struct {
 	Scored    int     `json:"scored"`
 	Stale     int     `json:"stale"`
 	Missing   int     `json:"missing"`
+	Errors    int     `json:"errors"`
 }
 
 // Baseline maps target names to their quality metrics.
@@ -72,20 +73,20 @@ type baselineDiff struct {
 	new    float64
 }
 
-// regressed reports a lower score, or more stale or missing runs. The other
-// fields explain the score, and fewer scored runs come with more stale or
-// missing ones, unless scenarios were removed.
+// regressed reports a lower score, or more stale, missing or failed runs.
+// The other fields explain the score, and fewer scored runs come with more
+// unscored ones, unless scenarios were removed.
 func (d baselineDiff) regressed() bool {
 	switch d.field {
 	case "score":
 		return d.new < d.old
-	case "stale", "missing":
+	case "stale", "missing", "errors":
 		return d.new > d.old
 	}
 	return false
 }
 
-var baselineFields = []string{"score", "deltaChrF", "showRate", "quietRate", "scored", "stale", "missing"}
+var baselineFields = []string{"score", "deltaChrF", "showRate", "quietRate", "scored", "stale", "missing", "errors"}
 
 // compareBaselines returns diffs between old and new. If old is nil (first run),
 // returns no diffs.
@@ -142,6 +143,8 @@ func getField(b TargetBaseline, field string) float64 {
 		return float64(b.Stale)
 	case "missing":
 		return float64(b.Missing)
+	case "errors":
+		return float64(b.Errors)
 	}
 	return 0
 }

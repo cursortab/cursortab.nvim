@@ -44,6 +44,7 @@ func TestUpdateBaselineKeepsTheBaselineOfARegressionUnlessAccepted(t *testing.T)
 		"lower score":  {Score: 0.4, Scored: 8, Stale: 1, Missing: 1},
 		"more stale":   {Score: 0.5, Scored: 7, Stale: 2, Missing: 1},
 		"more missing": {Score: 0.5, Scored: 7, Stale: 1, Missing: 2},
+		"more errors":  {Score: 0.6, Scored: 7, Stale: 1, Missing: 1, Errors: 1},
 	}
 	for name, zeta := range regressions {
 		t.Run(name, func(t *testing.T) {

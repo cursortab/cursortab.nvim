@@ -5,13 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  pull_request_target:
-    types: [opened, reopened, edited]
+    types: [opened, synchronize, reopened, edited]
 
 jobs:
   pr-title:
     name: Validate PR Title
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -23,7 +22,8 @@ jobs:
 
   test:
     name: Test
-    if: github.event_name != 'pull_request_target'
+    # A title edit changes no code.
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
 
     steps:

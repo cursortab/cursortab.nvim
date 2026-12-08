@@ -154,7 +154,9 @@ to not create it; |cursortab.accept()| and |cursortab.partial_accept()|
 still work.
 
 When nothing is shown, the accept and partial accept keys do what they do
-without mappings. A keymap replaces a global mapping of the key made before
+without mappings. While what is shown is about to be drawn again or
+cleared, after a change or a cursor move or during an accept, they do
+nothing, so that a fast second press does not insert text beside it. A keymap replaces a global mapping of the key made before
 setup; a buffer-local mapping, or one made after setup, takes precedence
 over it. To share a key with nvim-cmp, blink.cmp, or a snippet plugin, call
 |cursortab.accept()| from your own mapping of it.
@@ -463,12 +465,13 @@ LUA API                                                        *cursortab-api*
 
 require("cursortab").accept()                             *cursortab.accept()*
     Accept the shown completion, or jump to the shown cursor target.
-    Returns false when nothing is shown.
+    Returns false when nothing is shown. Returns true without accepting
+    while what is shown is about to be drawn again or cleared.
 
 require("cursortab").partial_accept()             *cursortab.partial_accept()*
     Accept the next word (end-of-line completion) or line (multi-line
     completion) of the shown completion. Returns false when no completion
-    is shown.
+    is shown, and true without accepting as |cursortab.accept()| does.
 
     Both work whether or not the keymaps are set, so a mapping can share
     its key with another plugin (|cursortab-config-keymaps|): >lua

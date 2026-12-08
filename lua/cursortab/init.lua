@@ -22,14 +22,14 @@ function M.on_accept_handled()
 end
 
 ---Accept the shown completion, or jump to the shown cursor target.
----@return boolean accepted false when nothing is shown
+---@return boolean taken false when nothing is shown
 function M.accept()
 	return events.accept()
 end
 
 ---Accept the next word (end-of-line completion) or line (multi-line
 ---completion) of the shown completion.
----@return boolean accepted false when no completion is shown
+---@return boolean taken false when no completion is shown
 function M.partial_accept()
 	return events.partial_accept()
 end

@@ -49,16 +49,19 @@ end
 
 -- Send an accept of what is shown, while the user sees it as it is: no text
 -- change or cursor move since it was rendered or typed through, and no
--- accept pending, whose edit is about to change it. Safe in expr mappings.
+-- accept pending, whose edit is about to change it. Otherwise, what is shown
+-- is about to be drawn again or cleared, and the accept is taken without
+-- effect, so that the key does not edit text beside a suggestion. Safe in
+-- expr mappings.
 ---@param event "accept"|"partial_accept"
----@return boolean sent
+---@return boolean taken
 local function send_accept(event)
 	local shown = ui.shown()
-	if not shown or accept_pending or not ui.shown_is_current(buffer.text_tick()) then
+	if not shown or (event == "partial_accept" and not ui.has_completion()) then
 		return false
 	end
-	if event == "partial_accept" and not ui.has_completion() then
-		return false
+	if accept_pending or not ui.shown_is_current(buffer.text_tick()) then
+		return true
 	end
 	if not server.send_event(event, { shown = shown.id }) then
 		return false
@@ -376,13 +379,13 @@ function events.on_accept_handled()
 end
 
 ---Accept the shown completion, or jump to the shown cursor target.
----@return boolean accepted false when nothing is shown, or not as it was rendered
+---@return boolean taken false when nothing is shown
 function events.accept()
 	return send_accept("accept")
 end
 
 ---Accept the next word or line of the shown completion.
----@return boolean accepted false when no completion is shown, or not as it was rendered
+---@return boolean taken false when no completion is shown
 function events.partial_accept()
 	return send_accept("partial_accept")
 end

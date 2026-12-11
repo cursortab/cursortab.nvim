@@ -23,7 +23,8 @@ Contributions are welcome! Please open an issue or a pull request.
 - **Server** (`server/`): a Go binary. Each editor starts its own server and
   talks JSON-RPC with it over stdin and stdout (`server/jsonrpc`); the server
   exits when the editor closes. It owns the completion engine, the context
-  collection, and the providers (`server/provider/`). The messages are in
+  collection, the providers (`server/provider/`), and the session options with
+  their defaults (`server/config`). The messages are in
   `server/protocol` and [docs/protocol.md](docs/protocol.md); the frontend and
   the server check the protocol version in `initialize` (`protocol.Version`).
 - **Engine** (`server/engine/`): a state machine (Idle, PendingCompletion,
@@ -195,12 +196,10 @@ alike, so the engine shows its stages as it does for the user. Cassettes pin a
 with `--strict-model=false` for local iteration). Cassettes are not the prompt
 check: the golden prompt tests in `server/provider/*/testdata` are.
 
-Each target runs with the provider config the plugin gives its user, kept in
-`server/scenario/target_configs.json`; the target overrides only its model and
-URL. `TestTargetConfigsMatchThePlugin` fails when the plugin defaults change.
-Regenerate the file with
-`go test ./scenario -run TestTargetConfigsMatchThePlugin -update`, then
-re-record the targets that turn stale.
+Each target runs with the session config its user gets, the defaults of the
+server (`server/config`) for its provider type; the target sets only its model
+and URL. A change of those defaults turns the runs whose requests change stale:
+re-record them.
 
 Each run of a scenario for a target has one of three outcomes:
 

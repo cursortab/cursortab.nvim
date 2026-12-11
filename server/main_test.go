@@ -78,14 +78,25 @@ func (e *editor) wait(t *testing.T) int {
 	}
 }
 
-func validConfig() SessionConfig {
-	return SessionConfig{
-		LogLevel: "debug",
-		Provider: ProviderConfig{Type: "inline", URL: "http://127.0.0.1:1", ContextSize: 1024, MaxTokens: 64, CompletionPath: "/v1/completions"},
-	}
+// options is the session config a frontend sends: only the options its
+// user set.
+type options map[string]any
+
+func validConfig() options {
+	return options{"log_level": "debug", "provider": options{"type": "inline", "url": "http://127.0.0.1:1"}}
 }
 
-func initializeParams(t *testing.T, config SessionConfig) protocol.InitializeParams {
+// withProvider is validConfig with the provider options set over its own.
+func withProvider(set options) options {
+	config := validConfig()
+	provider := config["provider"].(options)
+	for key, value := range set {
+		provider[key] = value
+	}
+	return config
+}
+
+func initializeParams(t *testing.T, config options) protocol.InitializeParams {
 	t.Helper()
 	raw, err := json.Marshal(config)
 	assert.NoError(t, err, "session config")
@@ -96,43 +107,17 @@ func initializeParams(t *testing.T, config SessionConfig) protocol.InitializePar
 	}
 }
 
-// Providers that send a window around the cursor need a positive
-// context_size; the others ignore it.
-func TestValidateRequiresContextSizeForWindowedProviders(t *testing.T) {
-	tests := []struct {
-		providerType string
-		contextSize  int
-		valid        bool
-	}{
-		{"inline", 1024, true},
-		{"sweep", 0, false},
-		{"zeta-2", -1, false},
-		{"copilot", 0, true},
-		{"mercuryapi", 0, true},
-	}
-	for _, tt := range tests {
-		config := validConfig()
-		config.Provider.Type = tt.providerType
-		config.Provider.ContextSize = tt.contextSize
-
-		err := config.Validate()
-
-		name := fmt.Sprintf("%s with context_size %d", tt.providerType, tt.contextSize)
-		if tt.valid {
-			assert.NoError(t, err, name)
-		} else {
-			assert.Error(t, err, name)
-		}
-	}
-}
-
 func TestSessionStartsAndEndsWhenTheEditorClosesStdin(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "cursortab-1.log")
 	e := startServer(t, logPath)
 
-	info, err := e.initialize(t, initializeParams(t, validConfig()))
+	info, err := e.initialize(t, initializeParams(t, withProvider(options{"api_key": "secret"})))
 	assert.NoError(t, err, "initialize")
 	assert.Equal(t, logPath, info.Log, "log path")
+	reported, err := json.Marshal(info.Config)
+	assert.NoError(t, err, "config")
+	assert.Contains(t, string(reported), `"max_tokens":64`, "config in effect")
+	assert.False(t, strings.Contains(string(reported), "secret"), "config without the API key")
 	assert.Equal(t, Version, info.Version, "version")
 	assert.Equal(t, e.cmd.Process.Pid, info.PID, "pid")
 
@@ -172,19 +157,13 @@ func TestSessionInitErrorIsAnsweredAndEndsTheServer(t *testing.T) {
 		message string
 	}{
 		{"invalid option", func(p *protocol.InitializeParams) {
-			config := validConfig()
-			config.Provider.TopP = 2
-			p.Config, _ = json.Marshal(config)
+			p.Config, _ = json.Marshal(withProvider(options{"top_p": 2}))
 		}, "invalid provider.top_p 2"},
-		{"unknown provider", func(p *protocol.InitializeParams) {
-			config := validConfig()
-			config.Provider.Type = "nope"
-			p.Config, _ = json.Marshal(config)
-		}, "unsupported provider type: nope"},
+		{"unknown option", func(p *protocol.InitializeParams) {
+			p.Config, _ = json.Marshal(withProvider(options{"typo": 1}))
+		}, "unknown option provider.typo"},
 		{"provider without its capability", func(p *protocol.InitializeParams) {
-			config := validConfig()
-			config.Provider.Type = "copilot"
-			p.Config, _ = json.Marshal(config)
+			p.Config, _ = json.Marshal(withProvider(options{"type": "copilot"}))
 		}, "copilot capability"},
 		{"other protocol", func(p *protocol.InitializeParams) { p.Protocol = protocol.Version + 1 }, "restart the editor"},
 	}

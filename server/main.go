@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -105,14 +104,4 @@ func pruneLogs(stateDir, own string) {
 			os.Remove(path)
 		}
 	}
-}
-
-var logLevels = []string{"trace", "debug", "info", "warn", "error"}
-
-// validateEnum checks that value is one of the valid options for the named field.
-func validateEnum(value, field string, valid []string) error {
-	if slices.Contains(valid, value) {
-		return nil
-	}
-	return fmt.Errorf("invalid %s %q: must be one of %s", field, value, strings.Join(valid, ", "))
 }

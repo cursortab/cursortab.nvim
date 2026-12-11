@@ -66,12 +66,16 @@ end
 
 local warned_missing_api_key = false
 
--- Settings of the session, sent when the server starts.
+-- Options of the session, sent when the server starts: those the user set,
+-- the modes, and the API key. The server defaults the others.
 ---@param cfg CursortabConfig
 local function session_config(cfg)
-	local api_key = ""
-	if (cfg.provider.api_key_env or "") ~= "" then
-		api_key = vim.env[cfg.provider.api_key_env] or ""
+	local session = vim.deepcopy(config.session())
+	session.behavior = session.behavior or {}
+	session.behavior.complete_in_insert = vim.tbl_contains(cfg.behavior.enabled_modes, "insert")
+	session.behavior.complete_in_normal = vim.tbl_contains(cfg.behavior.enabled_modes, "normal")
+	if cfg.provider.api_key_env ~= "" then
+		local api_key = vim.env[cfg.provider.api_key_env] or ""
 		if api_key == "" and not warned_missing_api_key then
 			warned_missing_api_key = true
 			vim.notify(
@@ -79,39 +83,14 @@ local function session_config(cfg)
 				vim.log.levels.WARN
 			)
 		end
+		session.provider = session.provider or {}
+		session.provider.api_key = api_key
 	end
-	return {
-		contribute_data = cfg.contribute_data,
-		log_level = cfg.log_level,
-		behavior = {
-			idle_completion_delay = cfg.behavior.idle_completion_delay,
-			text_change_debounce = cfg.behavior.text_change_debounce,
-			max_visible_lines = cfg.behavior.max_visible_lines,
-			disabled_in = cfg.behavior.disabled_in,
-			complete_in_insert = vim.tbl_contains(cfg.behavior.enabled_modes, "insert"),
-			complete_in_normal = vim.tbl_contains(cfg.behavior.enabled_modes, "normal"),
-			cursor_prediction = {
-				enabled = cfg.behavior.cursor_prediction.enabled,
-				auto_advance = cfg.behavior.cursor_prediction.auto_advance,
-				proximity_threshold = cfg.behavior.cursor_prediction.proximity_threshold,
-			},
-		},
-		provider = {
-			type = cfg.provider.type,
-			url = cfg.provider.url,
-			api_key = api_key,
-			model = cfg.provider.model,
-			temperature = cfg.provider.temperature,
-			context_size = cfg.provider.context_size,
-			max_tokens = cfg.provider.max_tokens,
-			top_k = cfg.provider.top_k,
-			top_p = cfg.provider.top_p,
-			completion_timeout = cfg.provider.completion_timeout,
-			max_diff_history_tokens = cfg.provider.max_diff_history_tokens,
-			completion_path = cfg.provider.completion_path,
-			fim_tokens = cfg.provider.fim_tokens,
-		},
-	}
+	-- An empty table encodes as a JSON array, not as an object.
+	if session.provider and next(session.provider) == nil then
+		session.provider = nil
+	end
+	return session
 end
 
 -- Parameters of initialize: Neovim answers every optional request.

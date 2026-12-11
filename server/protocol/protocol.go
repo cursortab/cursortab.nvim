@@ -45,7 +45,8 @@ type InitializeParams struct {
 	Protocol     int          `json:"protocol"`
 	Client       Client       `json:"client"`
 	Capabilities Capabilities `json:"capabilities"`
-	// Config is the session configuration, which the server validates.
+	// Config holds the session options the user set; the server fills in
+	// the defaults and validates them.
 	Config json.RawMessage `json:"config"`
 }
 
@@ -69,6 +70,9 @@ type InitializeResult struct {
 	PID     int    `json:"pid"`
 	Version string `json:"version"` // Server version
 	Log     string `json:"log"`     // Path of the server log
+	// Config is the session configuration in effect, the defaults filled in,
+	// without the API key.
+	Config any `json:"config"`
 }
 
 // Document is the current document in full. The frontend sends it when the

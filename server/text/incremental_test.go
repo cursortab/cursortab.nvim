@@ -41,7 +41,7 @@ func TestIncrementalDiffBuilder_DeletionsOfSkippedLines(t *testing.T) {
 func TestIncrementalStageBuilder_DeletionShownBeforeStreamEnds(t *testing.T) {
 	oldLines := []string{"func f() {", "	a()", "	debug()", "	debug()", "	b()", "	c()", "	d()", "	return", "}"}
 	newLines := []string{"func f() {", "	a()", "	b()", "	c()", "	d()", "	return", "}"}
-	builder := NewIncrementalStageBuilder(oldLines, 1, 2, 0, 0, 3, 0, "test.go", 0)
+	builder := NewIncrementalStageBuilder(oldLines, 1, 2, 0, 0, 3, 0, "test.go")
 
 	var stage *Stage
 	shownAt := 0
@@ -73,7 +73,6 @@ func TestIncrementalStageBuilder_StageFinalizationOnGap(t *testing.T) {
 		0,    // viewportBottom (disabled)
 		1, 0, // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Line 1: exact match
@@ -131,7 +130,6 @@ func TestIncrementalStageBuilder_ViewportBoundary(t *testing.T) {
 		3,  // cursorRow
 		0,  // cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Modifications in viewport (lines 1-5)
@@ -190,7 +188,6 @@ func TestIncrementalStageBuilder_BaseLineOffset(t *testing.T) {
 		30,    // viewportBottom (lines 15-30 visible)
 		22, 0, // cursorRow, cursorCol
 		"test.ts",
-		0, // availableWidth
 	)
 
 	// Model outputs modified content
@@ -249,7 +246,6 @@ func TestIncrementalStageBuilder_BaseLineOffsetWithGap(t *testing.T) {
 		60,    // viewportBottom
 		52, 0, // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Feed lines with a modification at the beginning
@@ -290,7 +286,6 @@ func TestIncrementalStageBuilder_GapDetectionBehavior(t *testing.T) {
 		20,    // viewportBottom
 		12, 0, // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Output lines where:
@@ -510,7 +505,6 @@ func TestIncrementalStageBuilder_EmptyInput(t *testing.T) {
 		0,          // viewportBottom (disabled)
 		1, 0,       // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	builder.AddLine("new content")
@@ -572,7 +566,6 @@ func TestIncrementalStageBuilder_ModificationBufferLineUsesOldPosition(t *testin
 		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Stream the new content
@@ -621,7 +614,6 @@ func TestIncrementalStageBuilder_AdditionsBeforeCursorModificationAnchoredAtCurs
 		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Stream: first line modified, additions inserted, cursor line modified
@@ -677,7 +669,6 @@ func TestIncrementalStageBuilder_WhitespaceLineExpansion(t *testing.T) {
 		0,    // viewportBottom (disabled)
 		6, 0, // cursorRow, cursorCol
 		"test.py",
-		0, // availableWidth
 	)
 
 	// Stream the completion: adds content before cursor line, then modifies cursor line
@@ -767,7 +758,6 @@ func TestIncrementalStageBuilder_LowSimilarityModification(t *testing.T) {
 				0,                    // viewportBottom (disabled)
 				tt.baseLineOffset, 0, // cursor at the line being modified
 				"test.ts",
-				0, // availableWidth
 			)
 
 			builder.AddLine(tt.newLine)
@@ -805,7 +795,6 @@ func TestIncrementalStageBuilder_InsertedLineIsAddition(t *testing.T) {
 		0,    // viewportBottom (disabled)
 		1, 0, // cursor at line 1
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Insert an empty line between line 1 and line 2
@@ -868,7 +857,6 @@ func TestIncrementalStageBuilder_BlankLineInsertionsBetweenFunctions(t *testing.
 		50,    // viewportBottom
 		10, 0, // cursorRow, cursorCol
 		"test.py",
-		0, // availableWidth
 	)
 
 	// Stream all new lines (model adds 2 blank lines before each def/if block)
@@ -945,7 +933,6 @@ func TestIncrementalStageBuilder_LowSimilarityModificationBufferRange(t *testing
 		0,    // viewportBottom (disabled)
 		6, 0, // cursor at the printf line
 		"test.c",
-		0, // availableWidth
 	)
 
 	builder.AddLine(`#include "header.h"`)
@@ -991,7 +978,6 @@ func TestIncrementalStageBuilder_EmptyStreamProducesNoStages(t *testing.T) {
 		1,  // cursorRow
 		0,  // cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// No lines added: simulates a provider returning empty content
@@ -1017,7 +1003,6 @@ func TestIncrementalStageBuilder_FewModificationsInLargeFile(t *testing.T) {
 		15, // cursorRow (near the modifications)
 		0,  // cursorCol
 		"test.go",
-		0, // availableWidth
 	)
 
 	// Stream the full file with 4 modifications in the middle (lines 12-15)
@@ -1094,7 +1079,6 @@ func TestIncrementalStageBuilder_MaxVisibleLinesSplitNoSpuriousDeletions(t *test
 		3, // cursorRow
 		0, // cursorCol
 		"test.ts",
-		0, // availableWidth
 	)
 
 	// Stream emits the full modified file: first 5 lines unchanged, then 8 changed routes
@@ -1223,7 +1207,6 @@ func TestIncrementalStageBuilder_DuplicateLinesAcrossFunctions(t *testing.T) {
 				14, // cursorRow (on the "    " line inside ecg_highpass)
 				4,  // cursorCol
 				"test.c",
-				0, // availableWidth
 			)
 
 			var streamed int
@@ -1271,7 +1254,6 @@ func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testi
 		0,      // viewportBottom (disabled)
 		11, 10, // cursorRow (line 11), cursorCol (end of "def insers")
 		"test.py",
-		0, // availableWidth
 	)
 
 	for _, line := range oldLines[:10] {
@@ -1308,8 +1290,8 @@ func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testi
 	assert.Equal(t, []string{"def insers"}, stage.Groups[0].OldLines, "first group old lines")
 
 	final := builder.Finalize()
-	assert.Equal(t, toJSON(t, ToLuaFormat(final.Stages[0], final.Stages[0].BufferStart)),
-		toJSON(t, ToLuaFormat(stage, stage.BufferStart)), "streamed stage is the first final stage")
+	assert.Equal(t, toJSON(t, stageView(final.Stages[0])),
+		toJSON(t, stageView(stage)), "streamed stage is the first final stage")
 }
 
 // A streamed change is staged once enough unchanged lines follow it, wherever
@@ -1317,7 +1299,7 @@ func TestIncrementalStageBuilder_PartialLineModificationDuringStreaming(t *testi
 func TestIncrementalStageBuilder_StagesChangeMidStream(t *testing.T) {
 	oldLines := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
 	for _, changed := range []int{1, 3} {
-		builder := NewIncrementalStageBuilder(oldLines, 10, 2, 0, 0, 10, 0, "test.go", 0)
+		builder := NewIncrementalStageBuilder(oldLines, 10, 2, 0, 0, 10, 0, "test.go")
 		var stage *Stage
 		for i, line := range oldLines {
 			if i+1 == changed {
@@ -1339,7 +1321,7 @@ func TestIncrementalStageBuilder_StagesChangeMidStream(t *testing.T) {
 // streamStages streams newLines and returns the first stage shown before the
 // stream ends, if any, and the stages of Finalize.
 func streamStages(oldLines, newLines []string, threshold, cursorRow int) (*Stage, *StagingResult) {
-	builder := NewIncrementalStageBuilder(oldLines, 1, threshold, 0, 0, cursorRow, 0, "test.go", 0)
+	builder := NewIncrementalStageBuilder(oldLines, 1, threshold, 0, 0, cursorRow, 0, "test.go")
 	var shown *Stage
 	for _, line := range newLines {
 		if stage := builder.AddLine(line); stage != nil && shown == nil {
@@ -1447,9 +1429,9 @@ func TestIncrementalStageBuilder_ShownStageIsFinalStage(t *testing.T) {
 			}
 			var finalJSON []string
 			for _, stage := range final.Stages {
-				finalJSON = append(finalJSON, toJSON(t, ToLuaFormat(stage, stage.BufferStart)))
+				finalJSON = append(finalJSON, toJSON(t, stageView(stage)))
 			}
-			assert.True(t, slices.Contains(finalJSON, toJSON(t, ToLuaFormat(shown, shown.BufferStart))), "shown stage is a final stage")
+			assert.True(t, slices.Contains(finalJSON, toJSON(t, stageView(shown))), "shown stage is a final stage")
 		})
 	}
 }

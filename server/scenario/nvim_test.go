@@ -152,7 +152,7 @@ func (s *nvimSession) step(step Step) StepOutcome {
 		if step.Manual {
 			event = "trigger_completion"
 		}
-		s.keys(fmt.Sprintf(`<Cmd>lua require("cursortab.server").send_event(%q)<CR>`, event))
+		s.keys(fmt.Sprintf(`<Cmd>lua require("cursortab.events").send_event(%q)<CR>`, event))
 	case ActionRespond:
 		s.responses.push(step)
 	case ActionAccept:
@@ -265,11 +265,11 @@ ui.ensure_close_all = function()
 	ensure_close_all()
 	T.groups, T.target = nil, 0
 end
-ui.show_completion = function(diff_result)
-	local shown, err = show_completion(diff_result)
+ui.show_completion = function(groups)
+	local shown, err = show_completion(groups)
 	if shown then
 		T.groups = {}
-		for _, g in ipairs(diff_result.groups or {}) do
+		for _, g in ipairs(groups) do
 			table.insert(T.groups, {
 				type = g.type,
 				buffer_line = g.buffer_line,
@@ -281,10 +281,10 @@ ui.show_completion = function(diff_result)
 	end
 	return shown, err
 end
-ui.show_cursor_prediction = function(target)
-	local shown, err = show_cursor_prediction(target)
+ui.show_cursor_prediction = function(line)
+	local shown, err = show_cursor_prediction(line)
 	if shown then
-		T.target = target.line
+		T.target = line
 	end
 	return shown, err
 end

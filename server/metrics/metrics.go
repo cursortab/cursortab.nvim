@@ -31,7 +31,7 @@ type CompletionInfo struct {
 // Used by the community sender to collect anonymous training data.
 type Snapshot struct {
 	FileExt                string   `json:"file_ext"`
-	Language               string   `json:"language"` // Neovim filetype, empty when unset
+	Language               string   `json:"language"` // Language of the document, such as a Neovim filetype; empty when unknown
 	PrefixLength           int      `json:"prefix_length"`
 	TrimmedPrefixLength    int      `json:"trimmed_prefix_length"`
 	LineCount              int      `json:"line_count"`

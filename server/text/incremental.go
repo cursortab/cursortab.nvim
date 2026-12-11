@@ -122,7 +122,6 @@ type IncrementalStageBuilder struct {
 	CursorRow          int
 	CursorCol          int // Current cursor column (0-indexed)
 	FilePath           string
-	AvailableWidth     int
 
 	// State
 	diffBuilder  *IncrementalDiffBuilder
@@ -145,7 +144,6 @@ func NewIncrementalStageBuilder(
 	viewportBottom int,
 	cursorRow, cursorCol int,
 	filePath string,
-	availableWidth int,
 ) *IncrementalStageBuilder {
 	oldCounts := make(map[string]int, len(oldLines))
 	for _, line := range oldLines {
@@ -160,7 +158,6 @@ func NewIncrementalStageBuilder(
 		CursorRow:          cursorRow,
 		CursorCol:          cursorCol,
 		FilePath:           filePath,
-		AvailableWidth:     availableWidth,
 		diffBuilder:        NewIncrementalDiffBuilder(oldLines),
 		oldCounts:          oldCounts,
 	}
@@ -218,7 +215,6 @@ func (b *IncrementalStageBuilder) buildFirstStage(oldEnd, newEnd int) *Stage {
 		BaseLineOffset:     b.BaseLineOffset,
 		ProximityThreshold: b.ProximityThreshold,
 		MaxLines:           b.MaxVisibleLines,
-		AvailableWidth:     b.AvailableWidth,
 		NewLines:           newLines,
 		OldLines:           oldLines,
 		FilePath:           b.FilePath,
@@ -260,7 +256,6 @@ func (b *IncrementalStageBuilder) Finalize() *StagingResult {
 		BaseLineOffset:     b.BaseLineOffset,
 		ProximityThreshold: b.ProximityThreshold,
 		MaxLines:           b.MaxVisibleLines,
-		AvailableWidth:     b.AvailableWidth,
 		NewLines:           newLines,
 		OldLines:           b.OldLines,
 		FilePath:           b.FilePath,

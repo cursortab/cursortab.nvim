@@ -41,7 +41,7 @@ func (e *Engine) recordMetricsShown(info *types.MetricsInfo) {
 		e.currentMetrics.Deletions = info.Deletions
 	} else if comp := e.display.completion; comp != nil {
 		// Estimate additions/deletions from completion line counts
-		bufferLines := e.buffer.Lines()
+		bufferLines := e.doc.lines
 		origCount := 0
 		for i := comp.StartLine; i <= comp.EndLineInc && i-1 < len(bufferLines); i++ {
 			origCount++
@@ -168,7 +168,7 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 	typingSpeed := metricsTypingSpeed(fileContext.UserActions)
 	recentActions := metricsRecentActions(fileContext.UserActions)
 	hasDiagnostics := false
-	if diagnostics := e.buffer.Diagnostics(); diagnostics != nil && len(diagnostics.Items) > 0 {
+	if diagnostics := e.diagnostics(); diagnostics != nil && len(diagnostics.Items) > 0 {
 		hasDiagnostics = true
 	}
 
@@ -188,7 +188,7 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 
 	snapshot := &metrics.Snapshot{
 		FileExt:                fileExt,
-		Language:               e.buffer.Filetype(),
+		Language:               e.doc.language,
 		PrefixLength:           len(prefix),
 		TrimmedPrefixLength:    len(trimmedPrefix),
 		LineCount:              len(lines),
@@ -210,7 +210,7 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 		TypingSpeed:            typingSpeed,
 		RecentActions:          recentActions,
 		HasDiagnostics:         hasDiagnostics,
-		TreesitterScope:        classifyScope(e.buffer.CursorScopes()),
+		TreesitterScope:        classifyScope(e.cursorScopes()),
 		EditCount:              editCount,
 		PredictedEditRatio:     predictedEditRatio,
 		CompletionsSinceAccept: e.completionsSinceAccept,

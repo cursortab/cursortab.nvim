@@ -203,17 +203,47 @@ config_keys.provider.fim_tokens = {
 -- Numeric options and their ranges. Integer options must be whole numbers.
 local numeric_options = {
 	{ path = { "ui", "completions", "fg_opacity" }, min = 0, max = 1, rule = "a number between 0 and 1" },
-	{ path = { "behavior", "idle_completion_delay" }, integer = true, min = -1, max = math.huge, rule = "an integer >= -1 (-1 to disable)" },
-	{ path = { "behavior", "text_change_debounce" }, integer = true, min = -1, max = math.huge, rule = "an integer >= -1 (-1 to disable)" },
-	{ path = { "behavior", "max_visible_lines" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0 (0 to disable)" },
-	{ path = { "behavior", "cursor_prediction", "proximity_threshold" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0 (0 to disable)" },
+	{
+		path = { "behavior", "idle_completion_delay" },
+		integer = true,
+		min = -1,
+		max = math.huge,
+		rule = "an integer >= -1 (-1 to disable)",
+	},
+	{
+		path = { "behavior", "text_change_debounce" },
+		integer = true,
+		min = -1,
+		max = math.huge,
+		rule = "an integer >= -1 (-1 to disable)",
+	},
+	{
+		path = { "behavior", "max_visible_lines" },
+		integer = true,
+		min = 0,
+		max = math.huge,
+		rule = "an integer >= 0 (0 to disable)",
+	},
+	{
+		path = { "behavior", "cursor_prediction", "proximity_threshold" },
+		integer = true,
+		min = 0,
+		max = math.huge,
+		rule = "an integer >= 0 (0 to disable)",
+	},
 	{ path = { "provider", "temperature" }, min = 0, max = math.huge, rule = "a number >= 0" },
 	{ path = { "provider", "context_size" }, integer = true, min = 1, max = math.huge, rule = "an integer > 0" },
 	{ path = { "provider", "max_tokens" }, integer = true, min = 1, max = math.huge, rule = "an integer > 0" },
 	{ path = { "provider", "top_k" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0" },
 	{ path = { "provider", "top_p" }, min = 0, max = 1, rule = "a number between 0 and 1 (0 = provider default)" },
 	{ path = { "provider", "completion_timeout" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0" },
-	{ path = { "provider", "max_diff_history_tokens" }, integer = true, min = 0, max = math.huge, rule = "an integer >= 0 (0 = no limit)" },
+	{
+		path = { "provider", "max_diff_history_tokens" },
+		integer = true,
+		min = 0,
+		max = math.huge,
+		rule = "an integer >= 0 (0 = no limit)",
+	},
 }
 
 -- Error on any key of user_cfg that allowed_keys does not have.
@@ -226,7 +256,12 @@ local function validate_config_keys(user_cfg, allowed_keys, path)
 			error(string.format("[cursortab.nvim] Unknown config option: %s%s", path, key))
 		end
 		-- Recursively validate nested tables (skip lists with numeric keys)
-		if type(value) == "table" and type(allowed_keys[key]) == "table" and next(value) ~= nil and type(next(value)) ~= "number" then
+		if
+			type(value) == "table"
+			and type(allowed_keys[key]) == "table"
+			and next(value) ~= nil
+			and type(next(value)) ~= "number"
+		then
 			validate_config_keys(value, allowed_keys[key], path .. key .. ".")
 		end
 	end
@@ -247,26 +282,32 @@ local function validate_config(cfg)
 
 	if cfg.provider and cfg.provider.type then
 		if not valid_provider_types[cfg.provider.type] then
-			error(string.format(
-				"[cursortab.nvim] Invalid provider.type '%s'. Must be one of: inline, fim, sweep, zeta-2.1, zeta-2, zeta, copilot, windsurf, mercuryapi",
-				cfg.provider.type
-			))
+			error(
+				string.format(
+					"[cursortab.nvim] Invalid provider.type '%s'. Must be one of: inline, fim, sweep, zeta-2.1, zeta-2, zeta, copilot, windsurf, mercuryapi",
+					cfg.provider.type
+				)
+			)
 		end
 	end
 
 	if cfg.log_level and not valid_log_levels[cfg.log_level] then
-		error(string.format(
-			"[cursortab.nvim] Invalid log_level '%s'. Must be one of: trace, debug, info, warn, error",
-			cfg.log_level
-		))
+		error(
+			string.format(
+				"[cursortab.nvim] Invalid log_level '%s'. Must be one of: trace, debug, info, warn, error",
+				cfg.log_level
+			)
+		)
 	end
 
 	if cfg.ui and cfg.ui.completions and cfg.ui.completions.addition_style then
 		if not valid_addition_styles[cfg.ui.completions.addition_style] then
-			error(string.format(
-				"[cursortab.nvim] Invalid ui.completions.addition_style '%s'. Must be one of: dimmed, highlight",
-				cfg.ui.completions.addition_style
-			))
+			error(
+				string.format(
+					"[cursortab.nvim] Invalid ui.completions.addition_style '%s'. Must be one of: dimmed, highlight",
+					cfg.ui.completions.addition_style
+				)
+			)
 		end
 	end
 
@@ -287,16 +328,18 @@ local function validate_config(cfg)
 	if cfg.behavior then
 		if cfg.behavior.enabled_modes ~= nil then
 			if type(cfg.behavior.enabled_modes) ~= "table" then
-				error("[cursortab.nvim] behavior.enabled_modes must be a list (e.g., { \"insert\", \"normal\" })")
+				error('[cursortab.nvim] behavior.enabled_modes must be a list (e.g., { "insert", "normal" })')
 			end
 			local valid_modes = { insert = true, normal = true }
 			for i, mode in ipairs(cfg.behavior.enabled_modes) do
 				if type(mode) ~= "string" or not valid_modes[mode] then
-					error(string.format(
-						"[cursortab.nvim] behavior.enabled_modes[%d] = %q is invalid. Must be \"insert\" or \"normal\"",
-						i,
-						tostring(mode)
-					))
+					error(
+						string.format(
+							'[cursortab.nvim] behavior.enabled_modes[%d] = %q is invalid. Must be "insert" or "normal"',
+							i,
+							tostring(mode)
+						)
+					)
 				end
 			end
 		end
@@ -341,20 +384,19 @@ local function validate_config(cfg)
 			for _, field in ipairs(required_fields) do
 				local value = cfg.provider.fim_tokens[field]
 				if value == nil or type(value) ~= "string" or value == "" then
-					error(string.format(
-						"[cursortab.nvim] provider.fim_tokens.%s is required and must be a non-empty string",
-						field
-					))
+					error(
+						string.format(
+							"[cursortab.nvim] provider.fim_tokens.%s is required and must be a non-empty string",
+							field
+						)
+					)
 				end
 			end
 			local optional_fields = { "repo_name", "file_sep" }
 			for _, field in ipairs(optional_fields) do
 				local value = cfg.provider.fim_tokens[field]
 				if value ~= nil and type(value) ~= "string" then
-					error(string.format(
-						"[cursortab.nvim] provider.fim_tokens.%s must be a string",
-						field
-					))
+					error(string.format("[cursortab.nvim] provider.fim_tokens.%s must be a string", field))
 				end
 			end
 		end

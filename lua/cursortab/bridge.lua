@@ -1,57 +1,47 @@
+-- Answers of Neovim to the Copilot and Windsurf requests of the server
+-- (docs/protocol.md).
+
+local document = require("cursortab.document")
+local rpc = require("cursortab.rpc")
+
 local M = {}
 
----@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
+-- Names the Copilot language server registers under, depending on the plugin
+-- that starts it.
+local copilot_names = { "copilot", "GitHub Copilot" }
+
 ---@return vim.lsp.Client|nil
-function M.find_lsp_client(client_names)
-	for _, client_name in ipairs(client_names) do
-		local clients = vim.lsp.get_clients({ name = client_name })
+local function find_copilot()
+	for _, name in ipairs(copilot_names) do
+		local clients = vim.lsp.get_clients({ name = name })
 		if #clients > 0 then
 			return clients[1]
 		end
 	end
-
 	return nil
 end
 
----@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
----@return vim.lsp.Client|nil
-function M.get_lsp_client(client_names)
-	local client = M.find_lsp_client(client_names)
-
-	if not client then
-		return {}
+-- Ask Copilot for a next edit suggestion at the cursor of the current
+-- document, telling it first that the document has the focus when focus is
+-- set. done gets the edits as Copilot sent them, nil without a Copilot client
+-- or while the current document is not in the current window, or nil and the
+-- error.
+---@param focus boolean
+---@param done fun(edits: table|nil, err: string|nil)
+function M.copilot_nes(focus, done)
+	local client = find_copilot()
+	local bufnr = document.opened()
+	if not client or bufnr ~= vim.api.nvim_get_current_buf() then
+		done(nil)
+		return
 	end
-	local bufnr = vim.api.nvim_get_current_buf()
 	if not vim.lsp.buf_is_attached(bufnr, client.id) then
 		vim.lsp.buf_attach_client(bufnr, client.id)
 	end
-	return { { id = client.id } }
-end
-
-function M.send_lsp_event(client_names, event, params)
-	local client = M.find_lsp_client(client_names)
-
-	if not client then
-		return
-	end
-
-	client:notify(event, params)
-end
-
----@param client_names string[] List of client names (if more than one plugin registers the same name, but same underlying LSP client)
----@param params { chanID: number, reqID: number }
-function M.send_copilot_nes_request(client_names, params)
-	local chanID = params.chanID
-	local reqID = params.reqID
-
-	local client = M.find_lsp_client(client_names)
-	if not client then
-		vim.fn.rpcnotify(chanID, "cursortab_copilot_response", reqID, "[]", "no copilot client")
-		return
-	end
-
-	local bufnr = vim.api.nvim_get_current_buf()
 	local uri = vim.uri_from_bufnr(bufnr)
+	if focus then
+		client:notify("textDocument/didFocus", { textDocument = { uri = uri } })
+	end
 
 	-- Use the LSP protocol version (what Neovim sends in didChange), not b:changedtick.
 	-- These can diverge; using the wrong one causes Copilot to compute edits against
@@ -84,14 +74,11 @@ function M.send_copilot_nes_request(client_names, params)
 	pos_params.textDocument.version = version
 
 	client:request("textDocument/copilotInlineEdit", pos_params, function(err, result)
-		local edits_json = "[]"
-		local err_msg = ""
 		if err then
-			err_msg = vim.json.encode(err)
-		elseif result and result.edits then
-			edits_json = vim.json.encode(result.edits)
+			done(nil, vim.json.encode(err))
+		else
+			done(result and result.edits or {})
 		end
-		vim.fn.rpcnotify(chanID, "cursortab_copilot_response", reqID, edits_json, err_msg)
 	end)
 end
 
@@ -121,5 +108,19 @@ function M.windsurf_get_info()
 		api_key = api_key,
 	}
 end
+
+-- Handlers of the requests of the server.
+M.handlers = {
+	["copilot/nes"] = function(params)
+		local edits, err = rpc.await(function(done)
+			M.copilot_nes(params.focus, done)
+		end)
+		if err then
+			error(err, 0)
+		end
+		return edits
+	end,
+	["windsurf/info"] = M.windsurf_get_info,
+}
 
 return M

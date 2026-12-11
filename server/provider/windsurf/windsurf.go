@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cursortab/buffer"
 	"cursortab/ctx"
 	"cursortab/engine"
 	"cursortab/logger"
@@ -28,11 +27,18 @@ import (
 	"cursortab/types"
 )
 
-// InfoProvider is the minimum interface the Windsurf provider needs from the
-// buffer. *buffer.NvimBuffer satisfies this via duck typing. The eval harness
-// provides a cassette-backed implementation that returns static info.
+// Info is how to reach the Windsurf language server.
+type Info struct {
+	Healthy bool
+	Port    int
+	APIKey  string
+}
+
+// InfoProvider is what the Windsurf provider needs from the frontend, which
+// runs the Windsurf language server. The eval harness provides a
+// cassette-backed implementation that returns static info.
 type InfoProvider interface {
-	GetWindsurfInfo() (*buffer.WindsurfInfo, error)
+	GetWindsurfInfo() (*Info, error)
 }
 
 const windsurfBlockPartType = "COMPLETION_PART_TYPE_BLOCK"
@@ -274,7 +280,7 @@ func (p *Provider) Build(state *provider.RequestState) (*windsurfRequestPayload,
 	return p.build(state, info)
 }
 
-func (p *Provider) windsurfInfo() (*buffer.WindsurfInfo, bool, error) {
+func (p *Provider) windsurfInfo() (*Info, bool, error) {
 	info, err := p.buffer.GetWindsurfInfo()
 	if err != nil {
 		return nil, false, fmt.Errorf("windsurf info: %w", err)
@@ -286,7 +292,7 @@ func (p *Provider) windsurfInfo() (*buffer.WindsurfInfo, bool, error) {
 	return info, true, nil
 }
 
-func (p *Provider) build(state *provider.RequestState, info *buffer.WindsurfInfo) (*windsurfRequestPayload, error) {
+func (p *Provider) build(state *provider.RequestState, info *Info) (*windsurfRequestPayload, error) {
 	current := state.Input.Current
 
 	body, err := RequestBody(info, current, p.nextRequestID())
@@ -348,7 +354,7 @@ func (p *Provider) Parse(state *provider.RequestState, result *windsurfRawResult
 }
 
 // RequestBody returns the body of the completion request for current.
-func RequestBody(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot, reqID int) ([]byte, error) {
+func RequestBody(info *Info, current ctx.CurrentSnapshot, reqID int) ([]byte, error) {
 	body, err := json.Marshal(buildWindsurfRequest(info, current, reqID))
 	if err != nil {
 		return nil, fmt.Errorf("marshal windsurf request: %w", err)
@@ -356,7 +362,7 @@ func RequestBody(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot, reqID i
 	return body, nil
 }
 
-func buildWindsurfRequest(info *buffer.WindsurfInfo, current ctx.CurrentSnapshot, reqID int) windsurfRequest {
+func buildWindsurfRequest(info *Info, current ctx.CurrentSnapshot, reqID int) windsurfRequest {
 	lineEnding := "\n"
 	language := resolveLanguage(current.File.Path)
 

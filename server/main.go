@@ -1,8 +1,8 @@
 // Command cursortab is the completion server of cursortab.nvim.
 //
-// Each Neovim starts its own server as a job and talks msgpack-RPC with it
-// over stdin and stdout. The server runs one session and exits when Neovim
-// closes its stdin.
+// Each editor starts its own server and talks JSON-RPC with it over stdin
+// and stdout (see the protocol package). The server runs one session and
+// exits when the editor closes its stdin.
 package main
 
 import (
@@ -73,10 +73,7 @@ func run(logPath string) error {
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
 	logger.Info("server %s started (PID %d)", Version, os.Getpid())
-	s, err := newSession(os.Stdin, rpcOut, loadOrCreateDeviceID(stateDir), logPath)
-	if err != nil {
-		return err
-	}
+	s := newSession(os.Stdin, rpcOut, loadOrCreateDeviceID(stateDir), logPath)
 	// Neovim stops the job with a termination signal, which would otherwise
 	// kill the server before it delivers pending metrics.
 	stop := make(chan os.Signal, 1)

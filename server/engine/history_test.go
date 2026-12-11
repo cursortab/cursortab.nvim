@@ -11,15 +11,15 @@ import (
 // baseline.
 func newHistoryHarness(t *testing.T, prov *mockProvider, lines ...string) *harness {
 	buf := newMockBuffer(lines...)
-	buf.path = "a.go"
-	buf.switchOnSync = true
+	buf.Path = "a.go"
+	buf.switchDocument = true
 	return newHarness(t, buf, prov)
 }
 
-func TestBufEnterSetsHistoryBaseline(t *testing.T) {
+func TestOpenSetsHistoryBaseline(t *testing.T) {
 	h := newHistoryHarness(t, newMockProvider(), "one", "two")
 
-	h.buf.lines = []string{"one", "changed"}
+	h.buf.Lines = []string{"one", "changed"}
 	h.send("insert_leave")
 
 	diffs := h.history.Diffs("a.go")
@@ -30,11 +30,11 @@ func TestBufEnterSetsHistoryBaseline(t *testing.T) {
 
 func TestPathChangeKeepsHistory(t *testing.T) {
 	h := newHistoryHarness(t, newMockProvider(), "one", "two")
-	h.buf.lines = []string{"one", "changed"}
+	h.buf.Lines = []string{"one", "changed"}
 	h.send("insert_leave")
 
-	h.buf.pathOnSync = "pkg/a.go"
-	h.send("buf_enter")
+	h.buf.Path = "pkg/a.go"
+	h.send("open")
 
 	assert.Equal(t, 1, len(h.history.Diffs("pkg/a.go")), "history follows the new path")
 	assert.Equal(t, 0, len(h.history.Recent("pkg/a.go")), "old path is not a recent file")
@@ -43,7 +43,7 @@ func TestPathChangeKeepsHistory(t *testing.T) {
 func TestFileSyncedMakesFileContentTheBaseline(t *testing.T) {
 	h := newHistoryHarness(t, newMockProvider(), "one")
 
-	h.buf.lines = []string{"changed on disk"} // :edit! or autoread
+	h.buf.Lines = []string{"changed on disk"} // :edit! or autoread
 	h.send("file_synced", "insert_leave")
 
 	assert.Equal(t, 0, len(h.history.Diffs("a.go")), "reloaded content is not a user edit")
@@ -53,12 +53,12 @@ func TestAcceptRecordsPredictedEdit(t *testing.T) {
 	prov := newMockProvider()
 	prov.push(&types.Completion{StartLine: 2, EndLineInc: 2, Lines: []string{"B"}})
 	h := newHistoryHarness(t, prov, "a", "b", "c")
-	h.buf.row = 2
+	h.buf.Row = 2
 
 	h.send("trigger_completion")
 	h.send("accept")
 
-	assert.Equal(t, []string{"a", "B", "c"}, h.buf.lines, "edit applied")
+	assert.Equal(t, []string{"a", "B", "c"}, h.buf.Lines, "edit applied")
 	diffs := h.history.Diffs("a.go")
 	assert.Equal(t, 1, len(diffs), "one recorded edit")
 	assert.Equal(t, "b", diffs[0].Original, "replaced line")
@@ -72,8 +72,8 @@ func TestAcceptRecordsTypingBeforeThePrediction(t *testing.T) {
 	h := newHistoryHarness(t, prov, "hello")
 
 	// Typed in insert mode, no InsertLeave yet.
-	h.buf.lines = []string{"hello!"}
-	h.buf.col = 6
+	h.buf.Lines = []string{"hello!"}
+	h.buf.Col = 6
 	h.send("trigger_completion")
 	h.send("accept")
 
@@ -91,14 +91,14 @@ func TestPartialAcceptRecordsPrediction(t *testing.T) {
 	prov := newMockProvider()
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"function foo()"}})
 	h := newHistoryHarness(t, prov, "func")
-	h.buf.col = 4
+	h.buf.Col = 4
 
 	h.send("trigger_completion")
-	for i := 0; i < 5 && h.buf.shown; i++ {
+	for i := 0; i < 5 && h.buf.isShown(); i++ {
 		h.send("partial_accept")
 	}
 
-	assert.Equal(t, []string{"function foo()"}, h.buf.lines, "completion fully accepted")
+	assert.Equal(t, []string{"function foo()"}, h.buf.Lines, "completion fully accepted")
 	diffs := h.history.Diffs("a.go")
 	assert.Equal(t, 1, len(diffs), "one recorded edit")
 	assert.Equal(t, types.DiffSourcePredicted, diffs[0].Source, "partial accepts are predicted edits")

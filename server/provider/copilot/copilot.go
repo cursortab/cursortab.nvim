@@ -1,8 +1,8 @@
 // Package copilot implements the GitHub Copilot NES (Next-Edit Suggestion) provider.
 //
-// This provider delegates to the Copilot LSP server already running in Neovim.
-// No prompt is built in Go: instead, a textDocument/copilotInlineEdit LSP request
-// is sent via Neovim RPC with a 0-indexed UTF-16 position. The Copilot LSP
+// This provider delegates to the Copilot LSP server the frontend runs. No
+// prompt is built in Go: instead, the frontend sends a
+// textDocument/copilotInlineEdit LSP request at the cursor. The Copilot LSP
 // responds with an array of edits (LSP TextEdit format with UTF-16 character
 // offsets), which are converted to line-based completions.
 package copilot
@@ -14,11 +14,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"cursortab/buffer"
 	"cursortab/ctx"
 	"cursortab/engine"
 	"cursortab/logger"
@@ -53,37 +51,23 @@ type copilotDoc struct {
 	Version int    `json:"version"`
 }
 
-type copilotResult struct {
-	Edits []copilotEdit
-	Error error
-}
-
-// LSPBuffer is the minimum set of buffer methods the Copilot provider needs.
-// NvimBuffer satisfies this interface via duck typing. The eval harness
-// provides a cassette-backed implementation that replays recorded LSP
-// exchanges without requiring a live Neovim session.
-type LSPBuffer interface {
-	GetCopilotClient() (*buffer.CopilotClientInfo, error)
-	// SendCopilotDidFocus and SendCopilotNESRequest name the current buffer
-	// by the URI Neovim gives it, the document of the attached client.
-	SendCopilotDidFocus() error
-	SendCopilotNESRequest(reqID int64) error
-	RegisterCopilotHandler(handler func(reqID int64, editsJSON string, errMsg string)) error
+// LSP is what the Copilot provider needs from the frontend, which runs the
+// Copilot language server for the current document. The eval harness replays
+// recorded exchanges instead.
+type LSP interface {
+	// NextEdits returns the edits Copilot suggests for the current document
+	// and cursor, as Copilot sends them; nil without a Copilot client. With
+	// focus, the frontend first tells Copilot the document has the focus.
+	NextEdits(ctx context.Context, focus bool) (json.RawMessage, error)
 }
 
 type Provider struct {
 	provider.Base
-	buffer LSPBuffer
+	lsp LSP
 
-	mu            sync.Mutex
-	reqIDCounter  int64
-	pendingReqID  int64
-	pendingResult chan *copilotResult
-
-	lastFocusedPath string
-
-	handlerRegistered bool
-	lastClientID      int
+	mu sync.Mutex
+	// focusedPath is the document Copilot last answered for.
+	focusedPath string
 }
 
 var _ engine.Provider = (*Provider)(nil)
@@ -95,11 +79,10 @@ type copilotRequest struct {
 	cursorCol int
 }
 
-func NewProvider(buf LSPBuffer) *Provider {
+func NewProvider(lsp LSP) *Provider {
 	return &Provider{
-		Base:          provider.NewBase(engine.CompletionEdit, nil, provider.SyntheticPrefetchDisabled),
-		buffer:        buf,
-		pendingResult: make(chan *copilotResult, 1),
+		Base: provider.NewBase(engine.CompletionEdit, nil, provider.SyntheticPrefetchDisabled),
+		lsp:  lsp,
 	}
 }
 
@@ -121,111 +104,34 @@ func (p *Provider) Call(reqCtx context.Context, req copilotRequest) ([]copilotEd
 		logger.Debug("copilot: skipping buffer without a name")
 		return nil, nil
 	}
-	clientInfo, err := p.buffer.GetCopilotClient()
+	p.mu.Lock()
+	focus := req.path != p.focusedPath
+	p.mu.Unlock()
+
+	logger.Debug("copilot request:\n  Path: %s\n  Focus: %v\n  CursorRow: %d\n  CursorCol: %d",
+		req.path, focus, req.cursorRow, req.cursorCol)
+	raw, err := p.lsp.NextEdits(reqCtx, focus)
 	if err != nil {
-		return nil, fmt.Errorf("check copilot client: %w", err)
+		return nil, fmt.Errorf("copilot: %w", err)
 	}
-	if clientInfo == nil {
+	if raw == nil {
 		logger.Debug("copilot: no client attached")
 		return nil, nil
 	}
-
-	if err := p.ensureHandlerRegistered(clientInfo.ID); err != nil {
-		return nil, fmt.Errorf("register copilot handler: %w", err)
-	}
-
-	reqID := atomic.AddInt64(&p.reqIDCounter, 1)
-
 	p.mu.Lock()
-	if req.path != p.lastFocusedPath {
-		if err := p.buffer.SendCopilotDidFocus(); err != nil {
-			p.mu.Unlock()
-			return nil, fmt.Errorf("send copilot didFocus: %w", err)
-		}
-		p.lastFocusedPath = req.path
-	}
-
-	p.pendingReqID = reqID
-	select {
-	case <-p.pendingResult:
-	default:
-	}
+	p.focusedPath = req.path
 	p.mu.Unlock()
 
-	logger.Debug("copilot request:\n  ReqID: %d\n  Path: %s\n  CursorRow: %d\n  CursorCol: %d",
-		reqID, req.path, req.cursorRow, req.cursorCol)
-	if err := p.buffer.SendCopilotNESRequest(reqID); err != nil {
-		return nil, fmt.Errorf("send copilot NES request: %w", err)
+	var edits []copilotEdit
+	if err := json.Unmarshal(raw, &edits); err != nil {
+		return nil, fmt.Errorf("copilot: parse edits: %w", err)
 	}
-
-	// Wait for response with context timeout
-	select {
-	case <-reqCtx.Done():
-		logger.Debug("copilot: request cancelled")
-		return nil, reqCtx.Err()
-	case result := <-p.pendingResult:
-		if result.Error != nil {
-			return nil, result.Error
-		}
-
-		p.logResponse(result.Edits)
-		return result.Edits, nil
-	}
+	p.logResponse(edits)
+	return edits, nil
 }
 
 func (p *Provider) Parse(state *provider.RequestState, edits []copilotEdit) (*types.CompletionResponse, error) {
 	return p.convertEdits(edits, state.Input.Current)
-}
-
-// HandleNESResponse is called by the RPC handler when Copilot responds
-func (p *Provider) HandleNESResponse(reqID int64, editsJSON string, errMsg string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if reqID != p.pendingReqID {
-		logger.Debug("copilot: ignoring stale response reqID=%d (pending=%d)", reqID, p.pendingReqID)
-		return
-	}
-
-	result := &copilotResult{}
-
-	if errMsg != "" {
-		result.Error = fmt.Errorf("copilot error: %s", errMsg)
-	} else {
-		var edits []copilotEdit
-		if err := json.Unmarshal([]byte(editsJSON), &edits); err != nil {
-			result.Error = fmt.Errorf("failed to parse edits: %w", err)
-		} else {
-			result.Edits = edits
-		}
-	}
-
-	// Non-blocking send to avoid deadlock if no one is waiting
-	// Safe to send while holding mutex since Complete releases lock before receiving
-	select {
-	case p.pendingResult <- result:
-	default:
-		logger.Debug("copilot: result channel full, dropping response")
-	}
-}
-
-// ensureHandlerRegistered registers the RPC handler for Copilot responses.
-// Re-registers if the client ID changed (indicating a reconnection).
-func (p *Provider) ensureHandlerRegistered(clientID int) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// Re-register if client changed (reconnection) or not yet registered
-	if p.handlerRegistered && p.lastClientID == clientID {
-		return nil
-	}
-
-	if err := p.buffer.RegisterCopilotHandler(p.HandleNESResponse); err != nil {
-		return err
-	}
-	p.handlerRegistered = true
-	p.lastClientID = clientID
-	return nil
 }
 
 func (p *Provider) logResponse(edits []copilotEdit) {

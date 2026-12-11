@@ -4,59 +4,35 @@ import (
 	"context"
 	"time"
 
-	"cursortab/buffer"
 	"cursortab/ctx"
-	"cursortab/history"
+	"cursortab/protocol"
 	"cursortab/text"
 	"cursortab/types"
 )
 
-// Buffer is the editor side of the engine: a cached snapshot of the current
-// buffer and window that Sync refreshes, plus rendering and edit operations.
-// The edits change the editor only; the snapshot shows them after the next
-// Sync.
-type Buffer interface {
-	// Sync refreshes the snapshot and reports whether the current buffer
-	// changed since the previous sync.
-	Sync() (switched bool, err error)
-	ID() int // The buffer of the snapshot, as EditorState.Buf
-	// Tick is the text tick of the snapshot, as EditorState.Tick: equal
-	// ticks of a buffer mean equal text.
-	Tick() int
-	WorkspacePath() string
-	Path() string
-	Filetype() string // Neovim filetype, empty when unset
-	Modified() bool   // Changes since the buffer was last written
-	Lines() []string
-	Row() int // 1-indexed
-	Col() int // 0-indexed byte column
-	ViewportBounds() (top, bottom int)
-	AvailableWidth() int
+// Editor is the frontend the engine shows completions in. Its methods send
+// a message and return at once; they are called on the engine goroutine.
+type Editor interface {
+	// Show replaces what is shown.
+	Show(protocol.Show)
+	// Clear removes what is shown.
+	Clear()
+	Status(protocol.Status)
+	// Resync asks for the document doc again: the engine lost track of its
+	// text.
+	Resync(doc string)
+}
 
-	Diagnostics() *types.Diagnostics
-	TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext
-	CursorScopes() []string // Treesitter node types from cursor to root
-
-	// PrepareCompletion renders a completion as display id and returns the
-	// batch that applies it, and whether the display stands: false when the
-	// editor cannot show it. The editor shows nothing for a buffer that
-	// changed since the snapshot, yet the display stands: the event of that
-	// change follows. The batch fails when the buffer changed since the
-	// snapshot.
-	PrepareCompletion(id, startLine, endLineInc int, lines []string, groups []*text.Group) (buffer.Batch, bool)
-	// ShowCursorTarget shows a cursor target at line as display id, and
-	// reports whether the display stands, as for PrepareCompletion.
-	ShowCursorTarget(id, line int) bool
-	ClearUI()
-	// FinishAccept answers an accept of the editor once the engine handled
-	// it, whether or not it changed anything.
-	FinishAccept()
-
-	// The edits fail when the buffer changed since the snapshot.
-	MoveCursor(line int, center, mark bool) error
-	AppendText(line int, text string) error // Appends to the end of line (1-indexed)
-	// SetLines applies edit and moves the cursor to the end of its last line.
-	SetLines(edit history.Edit) error
+// Context answers the optional context queries of the frontend about the
+// current document. A query blocks until the frontend answers, and returns
+// nothing when it cannot.
+type Context interface {
+	Diagnostics() []*types.Diagnostic
+	// Symbols returns the syntax context around the position (1-indexed
+	// row, 0-indexed byte col).
+	Symbols(row, col, maxSiblings int) *types.TreesitterContext
+	// Scopes returns the syntax node types from the position to the root.
+	Scopes(row, col int) []string
 }
 
 // Provider is the engine boundary for completion providers.
@@ -114,19 +90,20 @@ type CompletionStream interface {
 	Finish() (*types.CompletionResponse, error)
 }
 
-// displayedCompletion is the stage or cursor target rendered in the buffer.
+// displayedCompletion is the stage or cursor target shown in the frontend.
 // It is the source for accept, partial accept, typing-match rerender, and Esc
 // rejection caching.
 type displayedCompletion struct {
-	// id identifies the display, which an accept of the editor names. 0
-	// when nothing is displayed.
-	id              int
-	tick            int // Text tick of the buffer it was rendered against
+	// show is the message that shows it. Its ID, which the frontend names when
+	// it accepts, is 0 when nothing is displayed.
+	show  protocol.Show
+	lines []string // Document lines it was made for
+	// partial is the next part a partial accept takes, nil without one.
+	partial *partialEdit
+
 	completion      *types.Completion
-	batch           buffer.Batch
 	originalLines   []string
-	linesAfter      int // buffer lines after the completion's range
-	groups          []*text.Group
+	linesAfter      int // document lines after the completion's range
 	rejectCandidate *rejectedCompletion
 }
 

@@ -28,8 +28,14 @@ local function expect_error(provider, message)
 end
 
 expect_error({ type = "fim", fim_tokens = { prefix = "p", suffix = "s" } }, "provider.fim_tokens.middle is required")
-expect_error({ type = "fim", fim_tokens = vim.tbl_extend("force", tokens, { typo = "x" }) }, "Unknown config option: provider.fim_tokens.typo")
-expect_error({ type = "fim", fim_tokens = vim.tbl_extend("force", tokens, { repo_name = false }) }, "provider.fim_tokens.repo_name must be a string")
+expect_error(
+	{ type = "fim", fim_tokens = vim.tbl_extend("force", tokens, { typo = "x" }) },
+	"Unknown config option: provider.fim_tokens.typo"
+)
+expect_error(
+	{ type = "fim", fim_tokens = vim.tbl_extend("force", tokens, { repo_name = false }) },
+	"provider.fim_tokens.repo_name must be a string"
+)
 expect_error({ type = "fim", typo = true }, "Unknown config option: provider.typo")
 assert(config.setup({ provider = { type = "fim" } }).provider.fim_tokens == nil)
 
@@ -63,5 +69,7 @@ expect_error({ type = "sweep", context_size = 0 }, "provider.context_size must b
 
 -- The state directory is absolute, so that it does not depend on the
 -- working directory of the editor.
-assert(config.setup({ state_dir = "relative/state/" }).state_dir == vim.fs.normalize(vim.fn.getcwd() .. "/relative/state"))
+assert(
+	config.setup({ state_dir = "relative/state/" }).state_dir == vim.fs.normalize(vim.fn.getcwd() .. "/relative/state")
+)
 print("config tests passed")

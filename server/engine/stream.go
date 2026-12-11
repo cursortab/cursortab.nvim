@@ -12,7 +12,6 @@ import (
 func (e *Engine) startStream(stream CompletionStream) {
 	e.state = stateStreamingCompletion
 
-	_, viewportBottom := e.buffer.ViewportBounds()
 	windowStart, oldLines := stream.Window()
 	e.stream = &activeStream{
 		stream: stream,
@@ -22,11 +21,10 @@ func (e *Engine) startStream(stream CompletionStream) {
 			windowStart+1, // baseLineOffset (1-indexed)
 			e.config.CursorPrediction.ProximityThreshold,
 			e.config.MaxVisibleLines,
-			viewportBottom,
-			e.buffer.Row(),
-			e.buffer.Col(),
-			e.buffer.Path(),
-			e.buffer.AvailableWidth(),
+			e.doc.viewport.Bottom,
+			e.doc.row,
+			e.doc.col,
+			e.doc.path,
 		),
 	}
 }
@@ -64,8 +62,7 @@ func (e *Engine) handleStreamLine(line string) {
 // showStreamedStage displays the first stage of the stream while it goes on,
 // when it is near the cursor.
 func (e *Engine) showStreamedStage(stage *text.Stage) {
-	viewportTop, viewportBottom := e.buffer.ViewportBounds()
-	if len(stage.Groups) == 0 || text.StageNeedsNavigation(stage, e.buffer.Row(), viewportTop, viewportBottom, e.config.CursorPrediction.ProximityThreshold) {
+	if len(stage.Groups) == 0 || text.StageNeedsNavigation(stage, e.doc.row, e.doc.viewport.Top, e.doc.viewport.Bottom, e.config.CursorPrediction.ProximityThreshold) {
 		return
 	}
 	// Suppress before rendering so cached rejections do not flash during
@@ -76,11 +73,10 @@ func (e *Engine) showStreamedStage(stage *text.Stage) {
 	}
 	e.staged = &stagedCompletion{stages: []*text.Stage{stage}}
 	e.cursorTarget = stage.CursorTarget
-	if e.displayStage(stage, stage.Groups) {
-		e.recordMetricsShown(nil)
-		if e.stream.progress.ShownAt == 0 {
-			e.stream.progress.ShownAt = e.stream.progress.Lines
-		}
+	e.displayStage(stage, stage.Groups)
+	e.recordMetricsShown(nil)
+	if e.stream.progress.ShownAt == 0 {
+		e.stream.progress.ShownAt = e.stream.progress.Lines
 	}
 }
 
@@ -135,10 +131,8 @@ func (e *Engine) handleStreamComplete() {
 		e.state = stateHasCompletion
 		return
 	}
-	if e.display.completion != nil {
-		e.buffer.ClearUI()
-		e.display = displayedCompletion{}
-	}
+	// The stage shown next replaces it on screen.
+	e.display = displayedCompletion{}
 	e.showStage()
 }
 
@@ -195,8 +189,8 @@ func (e *Engine) typeDuringStream() {
 }
 
 // continueAsPrefetch hands the stream and its request over to a prefetch,
-// whose answer is for the current buffer and predates applied, the stage
-// about to be accepted.
+// whose answer is for the lines of the display and predates applied, the
+// stage accepted from them.
 func (e *Engine) continueAsPrefetch(applied *text.Stage) {
 	s, req := e.stream, e.request
 	e.stream, e.request = nil, nil
@@ -210,7 +204,7 @@ func (e *Engine) continueAsPrefetch(applied *text.Stage) {
 		cancel:  cancel,
 		manual:  e.origin.manual,
 		applied: applied,
-		before:  slices.Clone(e.buffer.Lines()),
+		before:  e.display.lines,
 	}
 	e.spawnPrefetch(req.ctx, cancel, func() (*types.CompletionResponse, error) {
 		return drainStream(req.ctx, s.stream)

@@ -1,0 +1,156 @@
+package engine
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"cursortab/logger"
+	"cursortab/metrics"
+	"cursortab/protocol"
+)
+
+// document is the engine copy of the current document of the frontend, with
+// the editor state of its last event.
+type document struct {
+	id      string // "" before the first document/open
+	version int
+	// lines is replaced, never changed in place, so displays and requests
+	// keep the lines they were made for.
+	lines     []string
+	path      string // Relative to the workspace when inside it
+	workspace string
+	language  string
+	// stale marks a document whose text the engine lost track of, after it
+	// asked for a resync. Its changes and events are dropped until the
+	// frontend opens it again.
+	stale bool
+
+	row      int // 1-indexed
+	col      int // 0-indexed byte column
+	modified bool
+	viewport protocol.Viewport
+}
+
+// size returns the bytes of the document, one newline per line counted.
+func (d *document) size() int {
+	n := 0
+	for _, line := range d.lines {
+		n += len(line) + 1
+	}
+	return n
+}
+
+// offset returns the byte offset of the cursor, one newline per line counted.
+func (d *document) offset() int {
+	n := d.col
+	for _, line := range d.lines[:min(max(d.row-1, 0), len(d.lines))] {
+		n += len(line) + 1
+	}
+	return n
+}
+
+// open takes the document the frontend sent in full. Another document than
+// the current one drops all completion work, which refers to the lines of the
+// previous one, and opens its history. The current one sent again, after a
+// resync or with a new path, keeps what is shown when its text is unchanged;
+// its history moves along to the new path.
+func (e *Engine) open(d protocol.Document) {
+	lines := d.Lines
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+	path := relativeToWorkspace(d.Path, d.Workspace)
+	if d.Doc != e.doc.id {
+		e.cancelRequest()
+		e.cancelPrefetch()
+		e.toIdle(metrics.EventIgnored)
+		e.lastBufferSize = -1
+		e.doc = document{id: d.Doc, row: 1}
+		e.history.Open(path, lines, e.clock.Now().UnixNano())
+	} else {
+		if !slices.Equal(lines, e.doc.lines) {
+			e.reject(metrics.EventDiscarded)
+		}
+		e.history.Rename(e.doc.path, path)
+		e.history.Observe(path, lines)
+	}
+	e.doc.version, e.doc.lines, e.doc.stale = d.Version, lines, false
+	e.doc.path, e.doc.workspace, e.doc.language = path, d.Workspace, d.Language
+}
+
+// change applies a change of the current document. A change the engine
+// cannot apply, as for text it does not have, drops the completion work and
+// asks for a resync.
+func (e *Engine) change(c protocol.DocumentChange) {
+	if c.Doc != e.doc.id || e.doc.stale {
+		logger.Debug("dropped a change of document %q", c.Doc)
+		return
+	}
+	lines, err := applyChanges(e.doc.lines, c.Changes)
+	if err != nil {
+		e.resync(err)
+		return
+	}
+	e.doc.lines, e.doc.version = lines, c.Version
+	e.history.Observe(e.doc.path, lines)
+}
+
+// applyChanges returns lines with changes applied in order.
+func applyChanges(lines []string, changes []protocol.Change) ([]string, error) {
+	for _, c := range changes {
+		if c.Start < 0 || c.End < c.Start || c.End > len(lines) {
+			return nil, fmt.Errorf("change [%d, %d) out of %d lines", c.Start, c.End, len(lines))
+		}
+		lines = slices.Concat(lines[:c.Start], c.Lines, lines[c.End:])
+	}
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+	return lines, nil
+}
+
+// resync drops the completion work and asks the frontend for the document,
+// which the engine lost track of for err.
+func (e *Engine) resync(err error) {
+	logger.Warn("resync of document %q: %v", e.doc.id, err)
+	e.reject(metrics.EventDiscarded)
+	e.doc.stale = true
+	e.editor.Resync(e.doc.id)
+}
+
+// observe takes the editor state of an event, and reports whether the event
+// is about the current document as the engine has it. The frontend sends the
+// changes of an event before the event, so the versions match.
+func (e *Engine) observe(state protocol.State) bool {
+	if state.Doc != e.doc.id || e.doc.stale {
+		logger.Debug("dropped an event of document %q", state.Doc)
+		return false
+	}
+	if state.Version != e.doc.version {
+		e.resync(fmt.Errorf("event at version %d, document at %d", state.Version, e.doc.version))
+		return false
+	}
+	e.doc.row, e.doc.col = state.Row, state.Col
+	e.doc.modified = state.Modified
+	e.doc.viewport = state.Viewport
+	if state.Mode != "" {
+		e.setMode(state.Mode)
+	}
+	return true
+}
+
+// relativeToWorkspace returns path relative to workspace when it is inside
+// it, and path unchanged otherwise, such as for a file outside the workspace
+// or a document that is not a file.
+func relativeToWorkspace(path, workspace string) string {
+	if !filepath.IsAbs(path) || !filepath.IsAbs(workspace) {
+		return path
+	}
+	rel, err := filepath.Rel(workspace, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return rel
+}

@@ -485,9 +485,8 @@ require("cursortab").partial_accept()             *cursortab.partial_accept()*
       end, { expr = true })
 <
 require("cursortab").is_completing()               *cursortab.is_completing()*
-    True from an accept until the server handled it, and then while the
-    buffer and the cursor stay as the edit left them. nvim-cmp and
-    blink.cmp are patched to stay closed meanwhile.
+    True after an accept while the buffer and the cursor stay as its edit
+    left them. nvim-cmp and blink.cmp are patched to stay closed meanwhile.
 
 require("cursortab").restart()                           *cursortab.restart()*
     Same as |:CursortabRestart|.

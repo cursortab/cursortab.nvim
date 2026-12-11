@@ -434,8 +434,10 @@ func parseCompletion(ctx *provider.RequestState, completionText string, endLineI
 
 	newLines := strings.Split(completionText, "\n")
 
+	// The text rewrites the window up to its last line that is not blank: both
+	// lose their trailing blank lines above.
 	if endLineInc == 0 {
-		endLineInc = min(windowStart+len(newLines), windowEnd)
+		endLineInc = windowStart + strings.Count(oldText, "\n") + 1
 	}
 
 	return provider.BuildCompletion(ctx, windowStart+1, endLineInc, newLines)

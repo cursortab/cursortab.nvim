@@ -1,13 +1,5 @@
 package types
 
-// EngineStatus is the editor-facing state and request activity snapshot.
-// Pending includes foreground requests, prefetch, and streams until completion
-// or cancellation, even when no suggestion is being displayed.
-type EngineStatus struct {
-	State   string `msgpack:"state"`
-	Pending bool   `msgpack:"pending"`
-}
-
 // Completion represents a code completion with line range and content
 type Completion struct {
 	StartLine  int // 1-indexed
@@ -223,6 +215,4 @@ type ProviderConfig struct {
 	FIMTokens         *FIMTokenConfig // nil = prompt+suffix mode; non-nil = tokenized FIM
 	CompletionTimeout int             // Timeout for completion requests in milliseconds
 	Version           string          // Plugin version for metrics/telemetry
-	EditorVersion     string          // Editor version (e.g., "0.10.0")
-	EditorOS          string          // Operating system name (e.g., "Darwin")
 }

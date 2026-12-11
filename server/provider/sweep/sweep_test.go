@@ -119,16 +119,18 @@ func TestBuildPrompt(t *testing.T) {
 }
 
 func TestParse(t *testing.T) {
-	lines := []string{"line 1", "line 2"}
+	lines := []string{"line 1", "line 2", "line 3", "", ""}
 	tests := []struct {
 		name string
 		text string
 		want *types.Completion
 	}{
-		{"identical text proposes nothing", "line 1\nline 2", nil},
-		{"identical text before a stop marker proposes nothing", "line 1\nline 2\n<|file_sep|>", nil},
-		{"replaces the window with the changed text", "line 1\nmodified line 2", &types.Completion{StartLine: 1, EndLineInc: 2, Lines: []string{"line 1", "modified line 2"}}},
-		{"strips trailing stop markers", "line 1\nline 2!<|endoftext|>", &types.Completion{StartLine: 1, EndLineInc: 2, Lines: []string{"line 1", "line 2!"}}},
+		{"replaces the whole window with a shorter text", "line 1\nline 3", &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"line 1", "line 3"}}},
+		{"keeps the trailing blank lines of the window", "line 1\nline 2!\nline 3\n\n", &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"line 1", "line 2!", "line 3"}}},
+		{"identical text proposes nothing", "line 1\nline 2\nline 3", nil},
+		{"identical text before a stop marker proposes nothing", "line 1\nline 2\nline 3\n<|file_sep|>", nil},
+		{"replaces the window with the changed text", "line 1\nmodified line 2\nline 3", &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"line 1", "modified line 2", "line 3"}}},
+		{"strips trailing stop markers", "line 1\nline 2\nline 3!<|endoftext|>", &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"line 1", "line 2", "line 3!"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

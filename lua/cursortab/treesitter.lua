@@ -46,8 +46,8 @@ function M.get_context(bufnr, row, col, max_siblings)
 
 	local cursor_node = vim.treesitter.get_node({ bufnr = bufnr, pos = { row, col } })
 	if not cursor_node then
-		-- nil, not {}: an empty table encodes as a msgpack array, which the Go
-		-- client cannot decode into a map.
+		-- nil, not {}: an empty table encodes as a JSON array, which the
+		-- server cannot decode into its symbols.
 		return nil
 	end
 

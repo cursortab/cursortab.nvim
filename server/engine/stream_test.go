@@ -302,7 +302,7 @@ func TestPartialAcceptDuringStream(t *testing.T) {
 	close(stream.lines)
 	snapshot := h.settle()
 
-	assert.Equal(t, "line 2 ", h.buf.Lines[1], "first word accepted")
+	assert.Equal(t, "line 2 is ", h.buf.Lines[1], "space and first word accepted")
 	assert.Equal(t, "HasCompletion", snapshot.State, "rest shown")
 	h.send("accept")
 	assert.Equal(t, "line 2 is done", h.buf.Lines[1], "rest accepted")

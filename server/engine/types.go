@@ -33,6 +33,9 @@ type Context interface {
 	Symbols(row, col, maxSiblings int) *types.TreesitterContext
 	// Scopes returns the syntax node types from the position to the root.
 	Scopes(row, col int) []string
+	// Related returns the text the frontend relates to the current document,
+	// most relevant first.
+	Related() []*types.RelatedFile
 }
 
 // Provider is the engine boundary for completion providers.

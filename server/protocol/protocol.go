@@ -33,6 +33,7 @@ const (
 	MethodDiagnostics = "context/diagnostics" // request: no params -> []Diagnostic
 	MethodScopes      = "context/scopes"      // request: Position -> []string
 	MethodSymbols     = "context/symbols"     // request: SymbolsParams -> *Symbols
+	MethodRelated     = "context/related"     // request: no params -> []RelatedFile
 
 	// Requests of the copilot and windsurf providers, sent only with their
 	// capability.
@@ -62,6 +63,7 @@ type Client struct {
 type Capabilities struct {
 	Diagnostics bool `json:"diagnostics"` // context/diagnostics
 	Syntax      bool `json:"syntax"`      // context/scopes and context/symbols
+	Related     bool `json:"related"`     // context/related
 	Copilot     bool `json:"copilot"`     // copilot/*
 	Windsurf    bool `json:"windsurf"`    // windsurf/info
 }
@@ -280,6 +282,14 @@ type Symbol struct {
 type LineRange struct {
 	StartLine int `json:"start_line"`
 	EndLine   int `json:"end_line"`
+}
+
+// RelatedFile is text the frontend relates to the current document, such as
+// a file it references or the conversation around a prompt. Path names it for
+// the model; it need not exist.
+type RelatedFile struct {
+	Path  string   `json:"path"`
+	Lines []string `json:"lines"`
 }
 
 // NESParams ask for the next edit suggestion of Copilot at the cursor of the

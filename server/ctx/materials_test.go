@@ -11,6 +11,7 @@ import (
 
 type materialBuffer struct {
 	diagnostics *types.Diagnostics
+	related     []*types.RelatedFile
 	treesitter  *types.TreesitterContext
 	row         int
 	col         int
@@ -19,6 +20,10 @@ type materialBuffer struct {
 
 func (b *materialBuffer) Diagnostics() *types.Diagnostics {
 	return b.diagnostics
+}
+
+func (b *materialBuffer) Related() []*types.RelatedFile {
+	return b.related
 }
 
 func (b *materialBuffer) TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext {
@@ -84,6 +89,33 @@ func TestUserActionsCollectFiltersCurrentFileAppliesLimitAndClones(t *testing.T)
 
 	actions[2].Offset = 99
 	assert.Equal(t, 2, result.Actions[0].Offset, "actions are cloned")
+}
+
+func TestRecentFilesPutRelatedFilesFirstWithinTheLimit(t *testing.T) {
+	now := time.Now().UnixNano()
+	related := []*types.RelatedFile{{Path: "conversation.md", Lines: []string{"Rename user to account"}}}
+	input := ContextSourceInput{
+		Buffer: &materialBuffer{related: related},
+		Snapshot: FileContextSnapshot{
+			RecentFiles: []RecentFileSnapshot{
+				{Path: "new.go", FirstLines: []string{"package new"}},
+				{Path: "empty.go"},
+				{Path: "old.go", FirstLines: []string{"package old"}},
+			},
+			NowNs: now,
+		},
+		Limits: CollectionLimits{MaxRecentSnapshots: 2},
+	}
+
+	material, err := RecentFiles{}.collect(context.Background(), input)
+	assert.NoError(t, err, "recent files collect")
+	files := material.(RecentFiles).Files
+
+	assert.Len(t, 2, files, "files within the limit")
+	assert.Equal(t, "conversation.md", files[0].FilePath, "related file first")
+	assert.Equal(t, []string{"Rename user to account"}, files[0].Lines, "related lines")
+	assert.Equal(t, now/1e6, files[0].TimestampMs, "related file accessed now")
+	assert.Equal(t, "new.go", files[1].FilePath, "most recent file next")
 }
 
 func TestEditHistoryCollectsCrossFileBeforeCurrent(t *testing.T) {

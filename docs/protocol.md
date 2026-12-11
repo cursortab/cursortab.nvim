@@ -42,7 +42,7 @@ The frontend starts with the `initialize` request:
 | -------------- | ----------------------------------------------------------------------------------------- |
 | `protocol`     | The protocol version the frontend speaks: 2                                               |
 | `client`       | `{name, version, os}` of the editor, for logs and telemetry                               |
-| `capabilities` | `{diagnostics, syntax, copilot, windsurf}`: the optional requests it answers              |
+| `capabilities` | `{diagnostics, syntax, related, copilot, windsurf}`: the optional requests it answers     |
 | `config`       | The session options the user set: provider and behavior (`Session` in `server/config`)    |
 
 The server fills in the defaults of the options the frontend leaves out, some of
@@ -215,6 +215,13 @@ on without it.
 | `context/diagnostics` | `diagnostics` | -                          | `[{message, source, severity, range}]`; `range` lines 0-indexed    |
 | `context/scopes`      | `syntax`      | `{row, col}`               | Syntax node types from the position up to the root                 |
 | `context/symbols`     | `syntax`      | `{row, col, max_siblings}` | `{enclosing_signature, siblings, imports, syntax_ranges}`, or null |
+| `context/related`     | `related`     | -                          | `[{path, lines}]`: text related to the current document            |
+
+`context/related` gives what the frontend knows the document relates to, most
+relevant first, such as the files it references or, for a chat prompt, the
+conversation. `path` names each for the model and need not exist. The providers
+that read the recent files get them first, as just accessed, within the same
+limit.
 
 The `copilot` and `windsurf` providers run through the language server of their
 editor plugin, so they need their capability:

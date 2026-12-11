@@ -118,6 +118,9 @@ function M.check()
 		local b = session.behavior
 		vim.health.info("idle_delay: " .. b.idle_completion_delay .. "ms")
 		vim.health.info("debounce: " .. b.text_change_debounce .. "ms")
+		vim.health.info(
+			"edit_commit_delay: " .. (b.edit_commit_delay < 0 and "on insert leave" or b.edit_commit_delay .. "ms")
+		)
 		vim.health.info("max_visible_lines: " .. b.max_visible_lines)
 		vim.health.info("cursor_prediction: " .. (b.cursor_prediction.enabled and "yes" or "no"))
 		vim.health.info("auto_advance: " .. (b.cursor_prediction.auto_advance and "yes" or "no"))

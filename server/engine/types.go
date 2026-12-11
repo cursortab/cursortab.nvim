@@ -231,6 +231,7 @@ type Config struct {
 	CompletionTimeout      time.Duration
 	IdleCompletionDelay    time.Duration
 	TextChangeDebounce     time.Duration
+	EditCommitDelay        time.Duration // No typing before the edits join the history; negative waits for insert leave
 	CursorPrediction       CursorPredictionConfig
 	MaxDiffTokens          int      // Maximum tokens for diff history per file (0 = no limit)
 	MaxVisibleLines        int      // Maximum lines per stage (0 = no limit)

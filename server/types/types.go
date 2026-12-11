@@ -154,6 +154,13 @@ type RecentBufferSnapshot struct {
 	TimestampMs int64    // Unix epoch milliseconds when file was last accessed
 }
 
+// RelatedFile is text the frontend relates to the current document. Path
+// names it for the model; it need not exist.
+type RelatedFile struct {
+	Path  string
+	Lines []string
+}
+
 // UserActionType represents the type of user action
 type UserActionType string
 

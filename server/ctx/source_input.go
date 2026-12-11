@@ -37,6 +37,7 @@ type ContextSourceInput struct {
 
 type bufferContextReader interface {
 	Diagnostics() *types.Diagnostics
+	Related() []*types.RelatedFile
 	TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext
 }
 

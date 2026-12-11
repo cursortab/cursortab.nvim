@@ -117,6 +117,8 @@ func (b *mockBuffer) Symbols(row, col, maxSiblings int) *types.TreesitterContext
 
 func (b *mockBuffer) Scopes(row, col int) []string { return nil }
 
+func (b *mockBuffer) Related() []*types.RelatedFile { return nil }
+
 // sync sends the engine what changed of the document, after switching to
 // another document when asked.
 func (b *mockBuffer) sync() {

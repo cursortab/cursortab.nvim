@@ -105,6 +105,23 @@ func (f *frontend) Symbols(row, col, maxSiblings int) *types.TreesitterContext {
 	return result
 }
 
+func (f *frontend) Related() []*types.RelatedFile {
+	if !f.capabilities.Related {
+		return nil
+	}
+	var related []protocol.RelatedFile
+	if f.call(protocol.MethodRelated, nil, &related) != nil {
+		return nil
+	}
+	files := make([]*types.RelatedFile, 0, len(related))
+	for _, file := range related {
+		if file.Path != "" && len(file.Lines) > 0 {
+			files = append(files, &types.RelatedFile{Path: file.Path, Lines: file.Lines})
+		}
+	}
+	return files
+}
+
 func (f *frontend) Scopes(row, col int) []string {
 	if !f.capabilities.Syntax {
 		return nil

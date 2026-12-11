@@ -1,11 +1,9 @@
 package engine
 
 import (
-	"slices"
 	"strings"
 
 	"cursortab/history"
-	"cursortab/logger"
 	"cursortab/metrics"
 	"cursortab/text"
 	"cursortab/types"
@@ -27,40 +25,32 @@ func (e *Engine) rejectAndRemember(outcome metrics.EventType) {
 	e.reject(outcome)
 }
 
-// acceptCompletion applies the displayed stage.
+// acceptCompletion takes the displayed stage the frontend applied.
 func (e *Engine) acceptCompletion() {
-	batch, completion := e.display.batch, e.display.completion
-	if batch == nil || completion == nil {
+	completion := e.display.completion
+	if completion == nil {
 		return
 	}
 
 	// Typing since the last commit is recorded first, as manual edits, so the
 	// prediction's edit covers only what it changed.
-	path, now := e.buffer.Path(), e.clock.Now().UnixNano()
-	e.history.CommitUserEdits(path, e.buffer.Lines(), now)
-	if err := batch.Execute(); err != nil {
-		logger.Error("acceptCompletion: batch execution failed: %v", err)
-		e.reject(metrics.EventDiscarded)
-		return
-	}
-	if !e.syncBuffer() {
-		return
-	}
+	path, now := e.doc.path, e.clock.Now().UnixNano()
+	e.history.CommitUserEdits(path, e.display.lines, now)
 	e.history.CommitPredicted(path, history.Edit{
 		StartLine:  completion.StartLine,
 		EndLineInc: completion.EndLineInc,
 		Lines:      completion.Lines,
-	}, e.buffer.Lines(), now)
+	}, e.doc.lines, now)
 	e.completeCurrentStage(metrics.EventAccepted)
 }
 
-// completeCurrentStage moves on once the current stage is in the buffer and
-// the snapshot: it shows the next stage, or after the last one the prefetch
-// or the cursor target of the completion. The stage ends with outcome.
+// completeCurrentStage moves on once the current stage is in the document: it
+// shows the next stage, or after the last one the prefetch or the cursor
+// target of the completion. The stage ends with outcome.
 func (e *Engine) completeCurrentStage(outcome metrics.EventType) {
 	e.sendMetric(outcome)
 	// Accept = forward progress; any cached rejections for this file are stale.
-	e.forgetRejectedCompletions(e.buffer.Path())
+	e.forgetRejectedCompletions(e.doc.path)
 	e.clearDisplay()
 
 	sc := e.staged
@@ -86,22 +76,14 @@ func (e *Engine) completeCurrentStage(outcome metrics.EventType) {
 	e.showTargetOrIdle(target)
 }
 
-// acceptCursorTarget jumps to the cursor target and shows what is there: the
-// next stage, the prefetch, or the answer of a new request, which continues
-// the completion in progress.
+// acceptCursorTarget shows what is at the cursor target the frontend jumped
+// to: the next stage, the prefetch, or the answer of a new request, which
+// continues the completion in progress.
 func (e *Engine) acceptCursorTarget() {
 	target, manual := e.cursorTarget, e.origin.manual
-	if err := e.buffer.MoveCursor(int(target.LineNumber), true, true); err != nil {
-		logger.Error("acceptCursorTarget: move cursor failed: %v", err)
-		e.reject(metrics.EventDiscarded)
-		return
-	}
 
 	// Accept = forward progress; any cached rejections for this file are stale.
-	e.forgetRejectedCompletions(e.buffer.Path())
-	if !e.syncBuffer() {
-		return
-	}
+	e.forgetRejectedCompletions(e.doc.path)
 
 	if e.hasMoreStages() {
 		e.showCurrentStage()
@@ -122,42 +104,17 @@ func (e *Engine) hasMoreStages() bool {
 	return e.staged != nil && e.staged.current < len(e.staged.stages)
 }
 
-// partialAcceptCompletion accepts the next word of an appended line, or the
-// next line of the first change in buffer order, then shows the rest of the
-// completion. Accepting the last of it completes the stage.
+// partialAcceptCompletion takes the next word of an appended line, or the
+// next line of the first change in buffer order, that the frontend applied,
+// then shows the rest of the completion. Accepting the last of it completes
+// the stage.
 func (e *Engine) partialAcceptCompletion() {
-	if e.display.completion == nil {
+	if e.display.completion == nil || e.display.partial == nil {
 		return
 	}
-	g := firstChange(e.display.groups)
-	if g == nil {
-		return
-	}
-
-	before := slices.Clone(e.buffer.Lines())
-	edit, ok := partialStep(g, before)
-	if !ok {
-		return
-	}
-
-	var err error
-	if edit.IsCharAppend {
-		err = e.buffer.AppendText(edit.StartLine, edit.Appended)
-	} else {
-		err = e.buffer.SetLines(edit.Edit)
-	}
-	if err != nil {
-		logger.Error("partialAcceptCompletion: applying the step failed: %v", err)
-		e.reject(metrics.EventDiscarded)
-		return
-	}
-	if !e.syncBuffer() {
-		return
-	}
-
-	path, now := e.buffer.Path(), e.clock.Now().UnixNano()
-	e.history.CommitUserEdits(path, before, now)
-	e.history.CommitPredicted(path, edit.Edit, e.buffer.Lines(), now)
+	path, now := e.doc.path, e.clock.Now().UnixNano()
+	e.history.CommitUserEdits(path, e.display.lines, now)
+	e.history.CommitPredicted(path, e.display.partial.Edit, e.doc.lines, now)
 	e.forgetRejectedCompletions(path)
 	e.rerenderActiveCompletion(metrics.EventAccepted)
 }

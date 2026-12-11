@@ -12,6 +12,7 @@ import (
 	"cursortab/eval/cassette"
 	"cursortab/eval/clock"
 	hist "cursortab/history"
+	"cursortab/protocol"
 	"cursortab/provider/sweep"
 	"cursortab/types"
 )
@@ -174,7 +175,7 @@ func runBehavior(sc *Scenario) *TargetOutcome {
 		p.SetHTTPTransport(handlerTransport{handler: &sweepModel{responses: queue}})
 		prov = p
 	}
-	s := newSession(sc, newFakeBuffer(sc.FilePath, sc.Buffer, sc.Buffer.Row, sc.Buffer.Col), prov, behaviorConfig(sc.Provider))
+	s := newSession(sc, newFakeFrontend(sc.FilePath, sc.Buffer, sc.Buffer.Row, sc.Buffer.Col), prov, behaviorConfig(sc.Provider))
 	defer s.close()
 	s.responses = queue
 	s.requests = queue.count
@@ -208,7 +209,7 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 	to := &TargetOutcome{Target: t}
 
 	row, col := sc.StartCursor(t)
-	buf := newFakeBuffer(sc.FilePath, sc.Buffer, row, col)
+	buf := newFakeFrontend(sc.FilePath, sc.Buffer, row, col)
 	run := sc.RunKey(t)
 
 	// HTTP targets replay through a cassette transport; copilot goes through
@@ -233,7 +234,7 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		to.Cassette = cs
 		replayer = cassette.NewReplayer(cs, run)
 		if t.Type == "copilot" {
-			copilotLSP = newCassetteCopilotLSP(replayer, buf)
+			copilotLSP = &cassetteCopilotLSP{Replayer: replayer, buf: buf}
 		} else {
 			transport = replayer
 		}
@@ -336,10 +337,10 @@ func (t *countingTransport) count() int {
 	return t.n
 }
 
-// session is one engine running a scenario on a fake buffer and clock.
+// session is one engine running a scenario with a fake frontend and clock.
 type session struct {
 	eng       *engine.Engine
-	buf       *fakeBuffer
+	buf       *fakeFrontend
 	clock     *clock.FakeClock
 	state     string
 	responses *responses   // Behavior scenarios: answers of respond steps
@@ -347,7 +348,7 @@ type session struct {
 	latencyMs func() int64 // Evaluation scenarios: recorded provider time so far
 }
 
-func newSession(sc *Scenario, buf *fakeBuffer, prov engine.Provider, config engine.Config) *session {
+func newSession(sc *Scenario, buf *fakeFrontend, prov engine.Provider, config engine.Config) *session {
 	fc := clock.New(time.Time{})
 	var history []*types.DiffEntry
 	for _, h := range sc.History {
@@ -364,11 +365,12 @@ func newSession(sc *Scenario, buf *fakeBuffer, prov engine.Provider, config engi
 	s := &session{buf: buf, clock: fc}
 	s.eng = engine.New(engine.Deps{
 		Provider: prov,
-		Buffer:   s.buf,
+		Editor:   s.buf,
 		Clock:    fc,
 		History:  store,
 	}, config)
 	go s.eng.Run()
+	s.buf.open(s.eng)
 	return s
 }
 
@@ -380,7 +382,7 @@ func (s *session) close() {
 // the buffer.
 func (s *session) run(steps []Step, to *TargetOutcome) {
 	s.buf.enterInsert()
-	if _, err := s.events("buf_enter", "insert_enter"); err != nil {
+	if _, err := s.events("insert_enter"); err != nil {
 		to.Error = err
 		return
 	}
@@ -419,9 +421,9 @@ func (s *session) step(step Step) (StepOutcome, error) {
 	case ActionRespond:
 		s.responses.push(step)
 	case ActionAccept:
-		_, err = s.events("accept")
+		_, err = s.accept(protocol.EventAccept)
 	case ActionPartialAccept:
-		_, err = s.events("partial_accept")
+		_, err = s.accept(protocol.EventPartialAccept)
 	case ActionReject:
 		// Escape leaves insert mode, which moves the cursor onto the
 		// previous character.
@@ -474,9 +476,16 @@ func (s *session) send(names ...string) error {
 		if engine.EventTypeFromString(name) == "" {
 			return fmt.Errorf("unknown editor event %q", name)
 		}
-		s.eng.HandleEditorEvent(name, s.buf.editorState())
+		s.buf.send(name)
 	}
 	return nil
+}
+
+// accept presses the key of an accept or partial accept, and waits until the
+// engine settled. The frontend applies the edit of what it shows, if any.
+func (s *session) accept(eventType string) (engine.Snapshot, error) {
+	s.buf.accept(eventType)
+	return s.settle()
 }
 
 // advance moves the clock, which fires the timers due, and waits until the

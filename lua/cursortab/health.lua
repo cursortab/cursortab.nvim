@@ -75,7 +75,9 @@ function M.check()
 		local key = vim.fn.getenv(cfg.provider.api_key_env)
 		if key == vim.NIL or key == "" then
 			vim.health.error(cfg.provider.api_key_env .. " is not set", {
-				"Export " .. cfg.provider.api_key_env .. " in the shell that starts Neovim, or set it with :let $"
+				"Export "
+					.. cfg.provider.api_key_env
+					.. " in the shell that starts Neovim, or set it with :let $"
 					.. cfg.provider.api_key_env
 					.. " = '...'",
 				"Then run :CursortabRestart",
@@ -87,7 +89,7 @@ function M.check()
 
 	if cfg.provider.type == "windsurf" then
 		vim.health.start("Windsurf")
-		local ok, codeium = pcall(require, 'codeium')
+		local ok, codeium = pcall(require, "codeium")
 		if not ok then
 			vim.health.error("codeium plugin not installed", { "Install windsurf.nvim (codeium) plugin" })
 		elseif not codeium.s then

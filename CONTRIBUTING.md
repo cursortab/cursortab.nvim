@@ -13,16 +13,24 @@ Contributions are welcome! Please open an issue or a pull request.
 
 ## Architecture
 
-- **Lua plugin** (`lua/cursortab/`): configuration, keymaps, Neovim events, and
-  rendering. `server.lua` starts the server and talks to it.
-- **Server** (`server/`): a Go binary. Each Neovim starts its own server as a
-  job and talks msgpack-RPC with it over stdin and stdout; the server exits when
-  Neovim closes. It owns the completion engine, the context collection, and the
-  providers (`server/provider/`). The plugin and the server check a protocol
-  version when the session starts (`protocolVersion` in `server/session.go`).
+- **Lua plugin** (`lua/cursortab/`): the Neovim frontend. `server.lua` starts
+  the server and `rpc.lua` talks to it. `document.lua` keeps the current
+  document of the server in sync with its buffer and sends the events about it;
+  `events.lua` turns keys and autocommands into those events, for the buffers
+  `buffer.lua` does not skip. `display.lua` handles what the server shows and
+  applies accepts, `ui.lua` renders it. `context.lua` and `bridge.lua` answer
+  the requests of the server.
+- **Server** (`server/`): a Go binary. Each editor starts its own server and
+  talks JSON-RPC with it over stdin and stdout (`server/jsonrpc`); the server
+  exits when the editor closes. It owns the completion engine, the context
+  collection, and the providers (`server/provider/`). The messages are in
+  `server/protocol` and [docs/protocol.md](docs/protocol.md); the frontend and
+  the server check the protocol version in `initialize` (`protocol.Version`).
 - **Engine** (`server/engine/`): a state machine (Idle, PendingCompletion,
-  StreamingCompletion, HasCompletion, HasCursorTarget). The diagram and the
-  transition table are in `server/engine/events.go`.
+  StreamingCompletion, HasCompletion, HasCursorTarget) over its copy of the
+  current document. It never edits the document: each display carries the edit
+  that accepts it, which the frontend applies. The diagram and the transition
+  table are in `server/engine/events.go`.
 
 ## Build & Test
 
@@ -141,10 +149,11 @@ change debounce fires as if the user paused, and no request is in flight.
 Behavior scenarios check what a user sees. They live in
 `server/scenario/testdata/` and run as part of `just test`, twice:
 
-- `TestScenarios` runs the engine in process, with a fake buffer and clock.
+- `TestScenarios` runs the engine in process, with a fake frontend
+  (`server/protocol/protocoltest`, which the engine tests share) and clock.
 - `TestScenariosInNeovim` runs them in a headless Neovim with the plugin, a
   freshly built server, and a fake model server. After the keys of a step, the
-  test sends `cursortab_sync` to the server, which answers once the engine
+  plugin sends a `settle` request, which the server answers once the engine
   settled. It is skipped when `nvim` is not installed or with `go test -short`.
 
 The `respond` steps give the answers of the provider. By default a fake sweep

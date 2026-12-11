@@ -11,22 +11,22 @@ import (
 func TestDeletionGating(t *testing.T) {
 	prov := newMockProvider()
 	h := newHarness(t, newMockBuffer("abcdef"), prov)
-	h.buf.col = 6
+	h.buf.Col = 6
 	h.send("text_changed")
 
 	var requested []bool
 	for _, line := range []string{"abcde", "abcd", "abc"} {
 		calls := prov.calls()
-		h.buf.lines = []string{line}
-		h.buf.col = len(line)
+		h.buf.Lines = []string{line}
+		h.buf.Col = len(line)
 		h.send("text_changed")
 		requested = append(requested, prov.calls() > calls)
 	}
 	assert.Equal(t, []bool{false, false, true}, requested, "requests after each deletion")
 
 	calls := prov.calls()
-	h.buf.lines = []string{"abcx"}
-	h.buf.col = 4
+	h.buf.Lines = []string{"abcx"}
+	h.buf.Col = 4
 	h.send("text_changed")
 	assert.Equal(t, calls+1, prov.calls(), "typing requests again")
 }
@@ -53,7 +53,7 @@ func TestMidLineGating(t *testing.T) {
 			prov := newMockProvider()
 			prov.kind = tt.kind
 			buf := newMockBuffer(tt.line)
-			buf.col = tt.col
+			buf.Col = tt.col
 			h := newHarness(t, buf, prov)
 
 			h.send("text_changed")

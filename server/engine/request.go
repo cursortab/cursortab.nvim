@@ -107,7 +107,6 @@ func logCompletionSuppression(reason string) {
 func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
 	e.cancelPrefetch()
 	e.lastStream = StreamProgress{}
-	e.syncBuffer()
 
 	if reason := e.suppressCompletionRequest(source, manual); reason != "" {
 		logCompletionSuppression(reason)
@@ -144,11 +143,11 @@ func (e *Engine) getViewportHeightConstraint() int {
 	if e.config.CursorPrediction.Enabled {
 		return 0
 	}
-	_, viewportBottom := e.buffer.ViewportBounds()
-	if viewportBottom > 0 && e.buffer.Row() > 0 {
+	viewportBottom, row := e.doc.viewport.Bottom, e.doc.row
+	if viewportBottom > 0 && row > 0 {
 		// +1 because both cursor and viewport bottom are inclusive (cursor on
 		// last visible line means 1 visible line remaining, not 0).
-		if constraint := viewportBottom - e.buffer.Row() + 1; constraint > 0 {
+		if constraint := viewportBottom - row + 1; constraint > 0 {
 			return constraint
 		}
 	}
@@ -230,7 +229,7 @@ func (e *Engine) handlePrefetchAnswered(response *types.CompletionResponse) {
 	if e.state != stateIdle && (e.state != stateHasCursorTarget || e.hasMoreStages()) {
 		return
 	}
-	if response == nil || !e.syncBuffer() {
+	if response == nil {
 		return
 	}
 	o := origin{manual: p.manual, prefetched: true}
@@ -243,12 +242,12 @@ func (e *Engine) handlePrefetchAnswered(response *types.CompletionResponse) {
 	}
 
 	comp := response.Completion
-	oldLines := text.LineRange(e.buffer.Lines(), comp.StartLine, comp.EndLineInc)
+	oldLines := text.LineRange(e.doc.lines, comp.StartLine, comp.EndLineInc)
 	targetLine := text.FindFirstChangedLine(oldLines, comp.Lines, comp.StartLine-1)
 	if targetLine <= 0 {
 		return
 	}
-	if utils.Abs(targetLine-e.buffer.Row()) <= e.config.CursorPrediction.ProximityThreshold {
+	if utils.Abs(targetLine-e.doc.row) <= e.config.CursorPrediction.ProximityThreshold {
 		e.showPrefetch()
 		return
 	}
@@ -318,7 +317,7 @@ func (e *Engine) showPrefetch() bool {
 }
 
 // prefetchAtNMinusOne prefetches the edit after the last stage while it is
-// the current one, from the buffer with it applied.
+// the current one, from the document with it applied.
 func (e *Engine) prefetchAtNMinusOne() {
 	if !e.canPrefetchWithSyntheticCurrent() || e.staged.current != len(e.staged.stages)-1 {
 		return
@@ -327,7 +326,7 @@ func (e *Engine) prefetchAtNMinusOne() {
 	if stage.CursorTarget == nil || !stage.CursorTarget.ShouldRetrigger {
 		return
 	}
-	e.requestPrefetch(max(1, int(stage.CursorTarget.LineNumber)), stage.Apply(e.buffer.Lines()))
+	e.requestPrefetch(max(1, int(stage.CursorTarget.LineNumber)), stage.Apply(e.doc.lines))
 }
 
 // prefetchAtCursorTarget prefetches the edit at target.

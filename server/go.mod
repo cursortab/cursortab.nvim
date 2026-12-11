@@ -7,6 +7,4 @@ require (
 	github.com/sergi/go-diff v1.4.0
 )
 
-require github.com/andybalholm/brotli v1.2.0
-
 require golang.org/x/tools v0.42.0

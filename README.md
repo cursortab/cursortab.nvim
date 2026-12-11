@@ -174,7 +174,7 @@ Highlight groups (`CursorTabAddition`, `CursorTabDeletion`, ...) are listed in
 local cursortab = require("cursortab")
 cursortab.accept()         -- false when nothing is shown
 cursortab.partial_accept() -- false when no completion is shown
-cursortab.is_completing()  -- true from an accept until its edit is left
+cursortab.is_completing()  -- true after an accept until its edit is left
 cursortab.restart()        -- same as :CursortabRestart
 ```
 

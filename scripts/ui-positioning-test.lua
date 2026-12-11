@@ -35,22 +35,17 @@ vim.api.nvim_win_set_cursor(0, { 1, #old_line })
 vim.cmd("redraw")
 
 ui.show_completion({
-	groups = {
-		{
-			type = "modification",
-			start_line = 1,
-			end_line = 1,
-			buffer_line = 1,
-			lines = { new_line },
-			old_lines = { old_line },
-			render_hint = "append_chars",
-			col_start = #old_line,
-			col_end = #new_line,
-		},
+	{
+		type = "modification",
+		start_line = 1,
+		end_line = 1,
+		buffer_line = 1,
+		lines = { new_line },
+		old_lines = { old_line },
+		render_hint = "append_chars",
+		col_start = #old_line,
+		col_end = #new_line,
 	},
-	startLine = 1,
-	cursor_line = 1,
-	cursor_col = #new_line,
 })
 
 local overlay_config

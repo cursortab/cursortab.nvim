@@ -43,15 +43,17 @@ The frontend starts with the `initialize` request:
 | `protocol`     | The protocol version the frontend speaks: 2                                               |
 | `client`       | `{name, version, os}` of the editor, for logs and telemetry                               |
 | `capabilities` | `{diagnostics, syntax, copilot, windsurf}`: the optional requests it answers              |
-| `config`       | The session configuration: provider and behavior (`SessionConfig` in `server/session.go`) |
+| `config`       | The session options the user set: provider and behavior (`Session` in `server/config`)    |
 
-The result is `{pid, version, log}`: the server process, its version, and the
-path of its log. On an error, such as another protocol version or an invalid
-configuration, the server answers with the error and exits. The server sends
-nothing before this answer.
+The server fills in the defaults of the options the frontend leaves out, some of
+which depend on `provider.type`, so a frontend sends only what its user chose.
+An unknown option is an error.
 
-The server has no configuration defaults: the frontend sets every field. Those
-of the Neovim plugin are in `lua/cursortab/config.lua`.
+The result is `{pid, version, log, config}`: the server process, its version,
+the path of its log, and the session options in effect, defaults included and
+without `provider.api_key`. On an error, such as another protocol version or an
+invalid configuration, the server answers with the error and exits. The server
+sends nothing before this answer.
 
 Messages sent after `initialize` reach the session: the frontend does not wait
 for the answer.

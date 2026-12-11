@@ -272,14 +272,14 @@ func runTarget(sc *Scenario, t Target, cfg Config) *TargetOutcome {
 		return to
 	}
 
-	configs, err := targetConfigs()
+	session, err := t.sessionConfig()
 	if err != nil {
 		to.Error = err
 		return to
 	}
 	s := newSession(sc, buf, evalProvider(prov), engine.Config{
 		ProviderName:        t.Name,
-		MaxDiffTokens:       configs[t.Name].MaxDiffHistoryTokens,
+		MaxDiffTokens:       session.Provider.MaxDiffHistoryTokens,
 		CompletionTimeout:   30 * time.Second,
 		IdleCompletionDelay: -1,
 		TextChangeDebounce:  textChangeDebounce,

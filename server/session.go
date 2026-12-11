@@ -80,6 +80,7 @@ func newSessionEngine(front *frontend, cfg config.Session, deviceID string) (*en
 		CompletionTimeout:   time.Duration(cfg.Provider.CompletionTimeout) * time.Millisecond,
 		IdleCompletionDelay: time.Duration(behavior.IdleCompletionDelay) * time.Millisecond,
 		TextChangeDebounce:  time.Duration(behavior.TextChangeDebounce) * time.Millisecond,
+		EditCommitDelay:     time.Duration(behavior.EditCommitDelay) * time.Millisecond,
 		CursorPrediction: engine.CursorPredictionConfig{
 			Enabled:            behavior.CursorPrediction.Enabled,
 			AutoAdvance:        behavior.CursorPrediction.AutoAdvance,

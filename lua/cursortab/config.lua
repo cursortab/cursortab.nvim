@@ -111,6 +111,7 @@ local session_options = {
 	behavior = {
 		idle_completion_delay = true,
 		text_change_debounce = true,
+		edit_commit_delay = true,
 		max_visible_lines = true,
 		cursor_prediction = true,
 		disabled_in = true,

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"testing"
+	"time"
 
 	"cursortab/assert"
 	"cursortab/types"
@@ -104,4 +105,30 @@ func TestPartialAcceptRecordsPrediction(t *testing.T) {
 	assert.Equal(t, types.DiffSourcePredicted, diffs[0].Source, "partial accepts are predicted edits")
 	assert.Equal(t, "func", diffs[0].Original, "original line")
 	assert.Equal(t, "function foo()", diffs[0].Updated, "accepted line")
+}
+
+func TestTypingPauseCommitsEditsWithEditCommitDelay(t *testing.T) {
+	buf := newMockBuffer("one")
+	buf.Path = "a.go"
+	buf.switchDocument = true
+	h := newHarness(t, buf, newMockProvider(), func(_ *Deps, c *Config) {
+		c.TextChangeDebounce = -1
+		c.EditCommitDelay = time.Second
+	})
+
+	h.buf.Lines = []string{"one two"}
+	h.send("text_changed")
+	h.clock.Advance(600 * time.Millisecond)
+	h.buf.Lines = []string{"one two three"}
+	h.send("text_changed")
+	h.clock.Advance(600 * time.Millisecond)
+	h.settle()
+	assert.Equal(t, 0, len(h.history.Diffs("a.go")), "typing restarts the delay")
+
+	h.clock.Advance(400 * time.Millisecond)
+	h.settle()
+	diffs := h.history.Diffs("a.go")
+	assert.Equal(t, 1, len(diffs), "the pause commits the edits, still in insert mode")
+	assert.Equal(t, "one", diffs[0].Original, "edited line")
+	assert.Equal(t, "one two three", diffs[0].Updated, "edits so far")
 }

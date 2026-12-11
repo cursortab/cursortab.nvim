@@ -86,6 +86,7 @@ type Engine struct {
 
 	idleTimer       engineTimer
 	textChangeTimer engineTimer
+	commitTimer     engineTimer
 	lastTimerID     uint64
 
 	// In-flight work. A request lives only in the PendingCompletion and
@@ -278,6 +279,7 @@ func (e *Engine) shutdown() {
 	e.cancelPrefetch()
 	e.idleTimer.stop()
 	e.textChangeTimer.stop()
+	e.commitTimer.stop()
 	// The editor may be gone, so the UI is left to it; the outcome of a
 	// shown completion still goes out before the queue closes.
 	e.sendMetric(metrics.EventIgnored)
@@ -452,6 +454,17 @@ func (e *Engine) stopIdleTimer() {
 
 func (e *Engine) startTextChangeTimer() {
 	e.startTimer(&e.textChangeTimer, e.config.TextChangeDebounce, EventTextChangeTimeout)
+}
+
+func (e *Engine) startCommitTimer() {
+	e.startTimer(&e.commitTimer, e.config.EditCommitDelay, EventCommitTimeout)
+}
+
+// commitUserEdits adds the edits of the user since the last commit to the
+// history.
+func (e *Engine) commitUserEdits() {
+	e.commitTimer.stop()
+	e.history.CommitUserEdits(e.doc.path, e.doc.lines, e.clock.Now().UnixNano())
 }
 
 // startTimer (re)starts t to send eventType after delay. A negative delay

@@ -29,6 +29,7 @@ const (
 	EventDisplayFailed     EventType = protocol.EventDisplayFailed
 	EventFileSynced        EventType = protocol.EventFileSynced
 	EventIdleTimeout       EventType = "idle_timeout"
+	EventCommitTimeout     EventType = "commit_timeout"
 	EventCompletionReady   EventType = "completion_ready"
 	EventCompletionError   EventType = "completion_error"
 	EventPrefetchReady     EventType = "prefetch_ready"
@@ -195,6 +196,13 @@ func (e *Engine) step(event Event) {
 		if !e.idleTimer.fired(event.timer) {
 			return
 		}
+	case EventCommitTimeout:
+		// Typing paused: the edits so far join the history, as when leaving
+		// insert mode, so that requests while still typing see them.
+		if e.commitTimer.fired(event.timer) {
+			e.commitUserEdits()
+		}
+		return
 	case EventFileSynced:
 		// The document was written or read: its content equals the file, so
 		// earlier edits are no longer pending changes.
@@ -233,13 +241,14 @@ func (e *Engine) step(event Event) {
 		// The editor reports an edit as this event alone, also when it moved
 		// the cursor, so the edit restarts the idle timer like a cursor move.
 		e.startIdleTimer()
+		e.startCommitTimer()
 		e.recordTextChangeAction()
 	case EventCursorMoved:
 		e.recordCursorMovementAction()
 	case EventInsertLeave:
 		// Leaving insert mode always commits the user's edits to history.
 		e.textChangeTimer.stop()
-		e.history.CommitUserEdits(e.doc.path, e.doc.lines, e.clock.Now().UnixNano())
+		e.commitUserEdits()
 	}
 }
 

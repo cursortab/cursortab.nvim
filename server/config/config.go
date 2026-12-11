@@ -24,6 +24,7 @@ type Session struct {
 type Behavior struct {
 	IdleCompletionDelay int              `json:"idle_completion_delay"` // in milliseconds, -1 to disable
 	TextChangeDebounce  int              `json:"text_change_debounce"`  // in milliseconds, -1 to disable
+	EditCommitDelay     int              `json:"edit_commit_delay"`     // in milliseconds of no typing before the edits join the history, -1 to wait for insert leave
 	MaxVisibleLines     int              `json:"max_visible_lines"`     // per completion, 0 to disable
 	CursorPrediction    CursorPrediction `json:"cursor_prediction"`
 	DisabledIn          []string         `json:"disabled_in"` // Syntax scopes without completions, such as "comment"
@@ -59,6 +60,7 @@ func defaults() Session {
 		Behavior: Behavior{
 			IdleCompletionDelay: 50,
 			TextChangeDebounce:  50,
+			EditCommitDelay:     -1,
 			MaxVisibleLines:     12,
 			CursorPrediction:    CursorPrediction{Enabled: true, AutoAdvance: true, ProximityThreshold: 2},
 			DisabledIn:          []string{},
@@ -186,6 +188,7 @@ func (c *Session) Validate() error {
 	}{
 		{c.Behavior.IdleCompletionDelay < -1, "behavior.idle_completion_delay", c.Behavior.IdleCompletionDelay, "must be >= -1"},
 		{c.Behavior.TextChangeDebounce < -1, "behavior.text_change_debounce", c.Behavior.TextChangeDebounce, "must be >= -1"},
+		{c.Behavior.EditCommitDelay < -1, "behavior.edit_commit_delay", c.Behavior.EditCommitDelay, "must be >= -1"},
 		{c.Behavior.MaxVisibleLines < 0, "behavior.max_visible_lines", c.Behavior.MaxVisibleLines, "must be >= 0"},
 		{c.Behavior.CursorPrediction.ProximityThreshold < 0, "behavior.cursor_prediction.proximity_threshold", c.Behavior.CursorPrediction.ProximityThreshold, "must be >= 0"},
 		{c.Provider.Temperature < 0, "provider.temperature", c.Provider.Temperature, "must be >= 0"},

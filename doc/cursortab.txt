@@ -81,6 +81,7 @@ an error. A list option replaces the default list. >lua
     behavior = {
       idle_completion_delay = 50,
       text_change_debounce = 50,
+      edit_commit_delay = -1,
       max_visible_lines = 12,
       cursor_prediction = {
         enabled = true,
@@ -205,6 +206,11 @@ BEHAVIOR OPTIONS                                   *cursortab-config-behavior*
 `behavior.text_change_debounce`
     Milliseconds after the last text change before a completion is
     requested. -1 turns off requests on text change. Default: 50.
+
+`behavior.edit_commit_delay`
+    Milliseconds without typing after which your edits join the edit
+    history that the model sees, as they do when you leave insert mode or
+    accept. -1 waits for those. Default: -1.
 
 `behavior.idle_completion_delay`
     Milliseconds the cursor must rest in normal mode, after moving or

@@ -55,7 +55,7 @@ func newMockBuffer(lines ...string) *mockBuffer {
 			Row:       1,
 			// Modified so that completions are not suppressed.
 			Modified: true,
-			Viewport: protocol.Viewport{Top: 1, Bottom: 50},
+			Viewport: protocoltest.Viewport{Top: 1, Bottom: 50},
 		},
 	}
 }
@@ -143,7 +143,9 @@ func (b *mockBuffer) displayedID() int {
 func (b *mockBuffer) display() (renders int, shown bool, target int) {
 	if show := b.Shown(); show != nil {
 		shown = show.Kind == protocol.KindCompletion
-		target = show.Line
+		if show.Kind == protocol.KindTarget {
+			target = show.Accept.Cursor.Line + 1
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -7,21 +7,29 @@ local ui = require("cursortab.ui")
 ---@class DisplayModule
 local display = {}
 
+---@class CursortabPosition A place in the document: 0-indexed line and byte column
+---@field line integer
+---@field col integer
+
+---@class CursortabEdit Changes applied in order, then the cursor move
+---@field changes {range: {start: CursortabPosition, end: CursortabPosition}, text: string}[]
+---@field cursor CursortabPosition|nil
+
 ---@class CursortabShow A show message of the server
 ---@field doc string
 ---@field version integer
 ---@field id integer Display id
 ---@field kind "completion"|"target"
----@field groups Group[]|nil Changes of a completion, in the order to render them
----@field line integer|nil Line of a target, 1-indexed
----@field accept table[] Edit that accepts it
----@field partial table[]|nil Edit that accepts the next part of a completion
+---@field groups table[]|nil Changes of a completion by line, in the order to render them
+---@field accept CursortabEdit Edit that accepts it
+---@field partial CursortabEdit|nil Edit that accepts the next part of a completion
 
 ---@class ShownDisplay
 ---@field id integer Display id of the server, which an accept names
+---@field kind "completion"|"target"
 ---@field version integer Version of the document the display was made for
----@field accept table[] Edit that accepts it
----@field partial table[]|nil Edit that accepts its next part
+---@field accept CursortabEdit Edit that accepts it
+---@field partial CursortabEdit|nil Edit that accepts its next part
 ---@field line string Text of the cursor line when shown
 ---@field cursor integer[] Cursor when shown
 
@@ -82,9 +90,14 @@ local function on_show(show)
 	end
 	local ok, err
 	if show.kind == "target" then
-		ok, err = ui.show_cursor_prediction(show.line)
+		ok, err = ui.show_cursor_prediction(show.accept.cursor.line + 1)
 	else
-		ok, err = ui.show_completion(show.groups or {})
+		-- The renderer counts lines from 1, as Neovim shows them.
+		local groups = {}
+		for i, group in ipairs(show.groups or {}) do
+			groups[i] = vim.tbl_extend("force", group, { buffer_line = group.line + 1 })
+		end
+		ok, err = ui.show_completion(groups)
 	end
 	if err then
 		vim.notify_once("cursortab: could not show a completion: " .. err, vim.log.levels.ERROR)
@@ -95,6 +108,7 @@ local function on_show(show)
 	end
 	shown = {
 		id = show.id,
+		kind = show.kind,
 		version = show.version,
 		accept = show.accept,
 		partial = show.partial,
@@ -125,34 +139,35 @@ local function dismiss_completion_menus()
 	end
 end
 
--- The operations of an edit, by their op field. Rows of set_lines and
--- set_text are 0-indexed, those of cursor and center 1-indexed; columns are
--- 0-indexed bytes; set_lines replaces [start, end) and set_text the columns
--- [start_col, end_col) of its row, as nvim_buf_set_lines and
--- nvim_buf_set_text do.
----@type table<string, fun(buf: integer, op: table)>
-local edit_ops = {
-	set_lines = function(buf, op)
-		vim.api.nvim_buf_set_lines(buf, op.start, op["end"], false, op.lines)
-	end,
-	set_text = function(buf, op)
-		vim.api.nvim_buf_set_text(buf, op.row, op.start_col, op.row, op.end_col, { op.text })
-	end,
-	-- Sets the ' mark at the cursor. Unlike normal! m', it keeps Insert mode,
-	-- so no ModeChanged event fires.
-	jump_mark = function()
-		vim.fn.setpos("''", vim.fn.getpos("."))
-	end,
-	cursor = function(_, op)
-		vim.api.nvim_win_set_cursor(0, { op.row, op.col })
-	end,
-	-- Scrolls the window to show the row in its middle, as zz does without
-	-- leaving Insert mode.
-	center = function(_, op)
+-- Apply edit to buf: its changes in order, then its cursor move. A move
+-- first sets the ' mark, so that the jump back returns to where the edit
+-- started; unlike normal! m', it keeps Insert mode, so no ModeChanged event
+-- fires. A target also scrolls its line to the middle, as zz does.
+---@param buf integer
+---@param edit CursortabEdit
+---@param kind "completion"|"target"
+local function apply_edit(buf, edit, kind)
+	-- A column past the end of its line stands for the end of the line.
+	local function col(pos)
+		local line = vim.api.nvim_buf_get_lines(buf, pos.line, pos.line + 1, true)[1]
+		return math.min(pos.col, #line)
+	end
+	for _, change in ipairs(edit.changes) do
+		local from, to = change.range.start, change.range["end"]
+		local lines = vim.split(change.text, "\n", { plain = true })
+		vim.api.nvim_buf_set_text(buf, from.line, col(from), to.line, col(to), lines)
+	end
+	local cursor = edit.cursor
+	if not cursor then
+		return
+	end
+	vim.fn.setpos("''", vim.fn.getpos("."))
+	vim.api.nvim_win_set_cursor(0, { cursor.line + 1, cursor.col })
+	if kind == "target" then
 		local height = vim.api.nvim_win_get_height(0)
-		vim.fn.winrestview({ topline = math.max(1, op.row - math.floor((height - 1) / 2)) })
-	end,
-}
+		vim.fn.winrestview({ topline = math.max(1, cursor.line + 1 - math.floor((height - 1) / 2)) })
+	end
+end
 
 -- Apply the edit of an accept of display id, if the user still sees it as
 -- it is, then report the accept. The text and cursor events of the edit are
@@ -173,19 +188,17 @@ function display.apply_accept(event, id)
 		edit = shown.partial
 	end
 	local buf = vim.api.nvim_get_current_buf()
+	local kind = shown.kind
 	display.close()
 	local ok, err = document.edit_as_own(function()
-		for _, op in ipairs(edit) do
-			local apply = edit_ops[op.op] or error("unknown edit operation " .. tostring(op.op), 0)
-			apply(buf, op)
-		end
+		apply_edit(buf, edit, kind)
 	end)
 	local cursor = vim.api.nvim_win_get_cursor(0)
 	vim.w.cursortab_cursor = cursor
 	edit_applied = { buf = buf, tick = vim.b.changedtick, row = cursor[1], col = cursor[2] }
 	if not ok then
-		-- The operations before the failed one stay applied. The server gets
-		-- their changes, and takes the accept as typing.
+		-- The changes before the failed one stay applied. The server gets
+		-- them, and takes the accept as typing.
 		vim.notify("cursortab: " .. tostring(err), vim.log.levels.ERROR)
 	end
 	accept_pending = document.send(event, { shown = id })

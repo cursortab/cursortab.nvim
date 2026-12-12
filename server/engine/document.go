@@ -30,7 +30,12 @@ type document struct {
 	row      int // 1-indexed
 	col      int // 0-indexed byte column
 	modified bool
-	viewport protocol.Viewport
+	viewport viewport
+}
+
+// viewport is the range of visible lines, 1-indexed and inclusive.
+type viewport struct {
+	Top, Bottom int
 }
 
 // size returns the bytes of the document, one newline per line counted.
@@ -88,27 +93,13 @@ func (e *Engine) change(c protocol.DocumentChange) {
 		logger.Debug("dropped a change of document %q", c.Doc)
 		return
 	}
-	lines, err := applyChanges(e.doc.lines, c.Changes)
+	lines, err := protocol.ApplyEdits(e.doc.lines, c.Changes)
 	if err != nil {
 		e.resync(err)
 		return
 	}
 	e.doc.lines, e.doc.version = lines, c.Version
 	e.history.Observe(e.doc.path, lines)
-}
-
-// applyChanges returns lines with changes applied in order.
-func applyChanges(lines []string, changes []protocol.Change) ([]string, error) {
-	for _, c := range changes {
-		if c.Start < 0 || c.End < c.Start || c.End > len(lines) {
-			return nil, fmt.Errorf("change [%d, %d) out of %d lines", c.Start, c.End, len(lines))
-		}
-		lines = slices.Concat(lines[:c.Start], c.Lines, lines[c.End:])
-	}
-	if len(lines) == 0 {
-		lines = []string{""}
-	}
-	return lines, nil
 }
 
 // resync drops the completion work and asks the frontend for the document,
@@ -132,9 +123,9 @@ func (e *Engine) observe(state protocol.State) bool {
 		e.resync(fmt.Errorf("event at version %d, document at %d", state.Version, e.doc.version))
 		return false
 	}
-	e.doc.row, e.doc.col = state.Row, state.Col
+	e.doc.row, e.doc.col = state.Cursor.Line+1, state.Cursor.Col
 	e.doc.modified = state.Modified
-	e.doc.viewport = state.Viewport
+	e.doc.viewport = viewport{Top: state.Viewport.Top + 1, Bottom: state.Viewport.Bottom + 1}
 	if state.Mode != "" {
 		e.setMode(state.Mode)
 	}

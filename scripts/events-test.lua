@@ -55,42 +55,42 @@ function _G.apply_change(doc, change)
 	end
 	local lines = doc.lines
 	for _, c in ipairs(change.changes) do
-		if c.start < 0 or c["end"] < c.start or c["end"] > #lines then
-			return string.format("change [%d, %d) out of %d lines", c.start, c["end"], #lines)
+		local from, to = c.range.start, c.range["end"]
+		if from.line < 0 or to.line >= #lines or to.line < from.line then
+			return string.format("change of lines [%d, %d] out of %d lines", from.line, to.line, #lines)
 		end
+		-- A column past the end of its line stands for the end of the line.
+		local head = lines[from.line + 1]:sub(1, from.col)
+		local tail = lines[to.line + 1]:sub(math.min(to.col, #lines[to.line + 1]) + 1)
 		local new = {}
-		vim.list_extend(new, lines, 1, c.start)
-		vim.list_extend(new, c.lines)
-		vim.list_extend(new, lines, c["end"] + 1, #lines)
+		vim.list_extend(new, lines, 1, from.line)
+		vim.list_extend(new, vim.split(head .. c.text .. tail, "\n", { plain = true }))
+		vim.list_extend(new, lines, to.line + 2, #lines)
 		lines = new
-	end
-	if #lines == 0 then
-		lines = { "" }
 	end
 	return { doc = doc.doc, version = change.version, lines = lines }
 end
 function _G.show_completion(row, id)
 	local buf = vim.api.nvim_get_current_buf()
 	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+	local at = { line = row - 1, col = #line }
 	_G.handlers.show({
 		doc = tostring(buf),
 		version = require("cursortab.document").text_tick(buf),
 		id = id,
 		kind = "completion",
 		groups = { {
-			type = "modification", start_line = 1, end_line = 1, buffer_line = row,
+			type = "modification", line = row - 1,
 			lines = { line .. " + 2" }, old_lines = { line },
 			render_hint = "append_chars", col_start = #line, col_end = #line + 4,
 		} },
 		accept = {
-			{ op = "set_text", row = row - 1, start_col = #line, end_col = #line, text = " + 2" },
-			{ op = "jump_mark" },
-			{ op = "cursor", row = row, col = #line + 4 },
+			changes = { { range = { start = at, ["end"] = at }, text = " + 2" } },
+			cursor = { line = row - 1, col = #line + 4 },
 		},
 		partial = {
-			{ op = "set_text", row = row - 1, start_col = #line, end_col = #line, text = " +" },
-			{ op = "jump_mark" },
-			{ op = "cursor", row = row, col = #line + 2 },
+			changes = { { range = { start = at, ["end"] = at }, text = " +" } },
+			cursor = { line = row - 1, col = #line + 2 },
 		},
 	})
 	return require("cursortab.ui").has_completion()
@@ -305,7 +305,7 @@ test("a show for other text or another buffer is dropped", {}, function(t)
 	t.eq(
 		false,
 		t.lua([[
-		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = 1, id = 8, kind = "target", line = 2, accept = {} })
+		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = 1, id = 8, kind = "target", accept = { changes = {}, cursor = { line = 1, col = 0 } } })
 		return require("cursortab.display").shown() ~= nil
 	]]),
 		"shown after a show for older text"
@@ -313,7 +313,7 @@ test("a show for other text or another buffer is dropped", {}, function(t)
 	t.eq(
 		false,
 		t.lua([[
-		_G.handlers.show({ doc = "999", version = require("cursortab.document").text_tick(), id = 9, kind = "target", line = 2, accept = {} })
+		_G.handlers.show({ doc = "999", version = require("cursortab.document").text_tick(), id = 9, kind = "target", accept = { changes = {}, cursor = { line = 1, col = 0 } } })
 		return require("cursortab.display").shown() ~= nil
 	]]),
 		"shown after a show for another buffer"
@@ -434,8 +434,14 @@ test("a failed edit reports its error, and later changes are the user's", {}, fu
 	t.lua([[
 		local buf = vim.api.nvim_get_current_buf()
 		_G.handlers.show({
-			doc = tostring(buf), version = require("cursortab.document").text_tick(buf), id = 3, kind = "target", line = 2,
-			accept = { { op = "set_lines", start = 0, ["end"] = 1, lines = { "local x = 1 + 2" } }, { op = "cursor", row = 9, col = 0 } },
+			doc = tostring(buf), version = require("cursortab.document").text_tick(buf), id = 3, kind = "target",
+			accept = {
+				changes = {
+					{ range = { start = { line = 0, col = 0 }, ["end"] = { line = 0, col = 99 } }, text = "local x = 1 + 2" },
+					{ range = { start = { line = 99, col = 0 }, ["end"] = { line = 99, col = 0 } }, text = "x" },
+				},
+				cursor = { line = 1, col = 0 },
+			},
 		})
 		vim.notify = function(message) _G.notified = message end
 	]])
@@ -464,7 +470,7 @@ test("a show for older text is not shown, a write does not make it older", {}, f
 		false,
 		t.lua(
 			[[
-		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = ..., id = 2, kind = "completion", groups = {}, accept = {} })
+		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = ..., id = 2, kind = "completion", groups = {}, accept = { changes = {} } })
 		return require("cursortab.ui").has_completion()
 	]],
 			tick

@@ -32,11 +32,11 @@ type Frontend struct {
 	Path      string
 	Workspace string
 	Lines     []string
-	Row       int // 1-indexed
+	Row       int // 1-indexed, as editors count lines for the user
 	Col       int // 0-indexed byte column
 	Mode      protocol.Mode
 	Modified  bool
-	Viewport  protocol.Viewport
+	Viewport  Viewport
 
 	mu sync.Mutex
 	// What the server has of the document: its version, text, id and path.
@@ -49,6 +49,11 @@ type Frontend struct {
 	shown    *protocol.Show
 	statuses []protocol.Status
 	resyncs  int
+}
+
+// Viewport is the range of visible lines, 1-indexed and inclusive.
+type Viewport struct {
+	Top, Bottom int
 }
 
 // Sync sends the server what changed of the document since it last got it:
@@ -74,13 +79,13 @@ func (f *Frontend) Sync() {
 		f.version++
 		change := diff(f.sent, f.Lines)
 		f.sent = slices.Clone(f.Lines)
-		f.Server.Change(protocol.DocumentChange{Doc: f.Doc, Version: f.version, Changes: []protocol.Change{change}})
+		f.Server.Change(protocol.DocumentChange{Doc: f.Doc, Version: f.version, Changes: []protocol.TextEdit{change}})
 	}
 }
 
 // diff returns the change from old to lines: the lines between their common
 // first and last lines.
-func diff(old, lines []string) protocol.Change {
+func diff(old, lines []string) protocol.TextEdit {
 	start := 0
 	for start < len(old) && start < len(lines) && old[start] == lines[start] {
 		start++
@@ -89,7 +94,7 @@ func diff(old, lines []string) protocol.Change {
 	for end < len(old)-start && end < len(lines)-start && old[len(old)-1-end] == lines[len(lines)-1-end] {
 		end++
 	}
-	return protocol.Change{Start: start, End: len(old) - end, Lines: slices.Clone(lines[start : len(lines)-end])}
+	return protocol.ReplaceLines(old, start, len(old)-end, lines[start:len(lines)-end])
 }
 
 // State returns the state the frontend sends with an event, as of the last
@@ -98,7 +103,12 @@ func (f *Frontend) State() protocol.State {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return protocol.State{
-		Doc: f.Doc, Version: f.version, Row: f.Row, Col: f.Col, Mode: f.Mode, Modified: f.Modified, Viewport: f.Viewport,
+		Doc:      f.Doc,
+		Version:  f.version,
+		Cursor:   protocol.Position{Line: f.Row - 1, Col: f.Col},
+		Mode:     f.Mode,
+		Modified: f.Modified,
+		Viewport: protocol.Viewport{Top: f.Viewport.Top - 1, Bottom: f.Viewport.Bottom - 1},
 	}
 }
 
@@ -120,7 +130,7 @@ func (f *Frontend) Accept(eventType string) bool {
 		f.mu.Unlock()
 		return false
 	}
-	edit := show.Accept
+	edit := &show.Accept
 	if eventType == protocol.EventPartialAccept {
 		edit = show.Partial
 	}
@@ -128,14 +138,14 @@ func (f *Frontend) Accept(eventType string) bool {
 		f.mu.Unlock()
 		return false
 	}
-	lines, row, col, err := edit.Apply(f.Lines)
+	lines, err := protocol.ApplyEdits(f.Lines, edit.Changes)
 	if err != nil {
 		panic(fmt.Sprintf("accept edit of display %d: %v", show.ID, err))
 	}
 	f.shown = nil
 	f.Lines = lines
-	if row > 0 {
-		f.Row, f.Col = row, col
+	if c := edit.Cursor; c != nil {
+		f.Row, f.Col = c.Line+1, c.Col
 	}
 	f.mu.Unlock()
 

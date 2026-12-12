@@ -1,120 +1,99 @@
 package protocol
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
-// Edit is a list of operations the frontend applies in order, as one undo
-// step, and takes as its own: they trigger no text_changed or cursor_moved
-// event.
-type Edit []Op
-
-// Op kinds.
-const (
-	OpSetLines = "set_lines" // Replace the lines [Start, End), 0-indexed, with Lines
-	OpSetText  = "set_text"  // Replace the bytes [StartCol, EndCol) of Row, 0-indexed, with Text
-	OpCursor   = "cursor"    // Move the cursor to Row (1-indexed) and Col
-	OpJumpMark = "jump_mark" // Remember the cursor position in the jump list
-	OpCenter   = "center"    // Scroll to show Row (1-indexed) in the middle of the window
-)
-
-// Op is one operation of an edit. Only the fields of its kind are sent.
-type Op struct {
-	Kind     string
-	Start    int
-	End      int
-	Lines    []string
-	Row      int
-	StartCol int
-	EndCol   int
-	Col      int
-	Text     string // Without newline
+// Position is a place in a document: a 0-indexed line and a 0-indexed byte
+// column in it. A column past the end of its line stands for the end of the
+// line, as in LSP.
+type Position struct {
+	Line int `json:"line"`
+	Col  int `json:"col"`
 }
 
-func SetLines(start, end int, lines []string) Op {
-	return Op{Kind: OpSetLines, Start: start, End: end, Lines: slices.Clone(lines)}
+// Range spans from Start to End, End excluded.
+type Range struct {
+	Start Position `json:"start"`
+	End   Position `json:"end"`
 }
 
-func SetText(row, startCol, endCol int, text string) Op {
-	return Op{Kind: OpSetText, Row: row, StartCol: startCol, EndCol: endCol, Text: text}
+// TextEdit replaces the text of Range with Text, which can hold newlines.
+type TextEdit struct {
+	Range Range  `json:"range"`
+	Text  string `json:"text"`
 }
 
-func Cursor(row, col int) Op { return Op{Kind: OpCursor, Row: row, Col: col} }
+// Edit changes a document as one step: Changes apply in order, each to the
+// text the one before left, then the cursor moves to Cursor, when set. The
+// server sends the changes last first, so that each range also holds in the
+// text the edit was made for.
+type Edit struct {
+	Changes []TextEdit `json:"changes"`
+	Cursor  *Position  `json:"cursor,omitempty"`
+}
 
-func JumpMark() Op { return Op{Kind: OpJumpMark} }
-
-func Center(row int) Op { return Op{Kind: OpCenter, Row: row} }
-
-func (o Op) MarshalJSON() ([]byte, error) {
-	switch o.Kind {
-	case OpSetLines:
-		lines := o.Lines
-		if lines == nil {
-			lines = []string{}
+// ApplyEdits returns lines with changes applied in order. lines is left as
+// it is. A change out of the lines, or inside a character, fails.
+func ApplyEdits(lines []string, changes []TextEdit) ([]string, error) {
+	for _, c := range changes {
+		start, err := resolve(lines, c.Range.Start)
+		if err != nil {
+			return nil, err
 		}
-		return json.Marshal(struct {
-			Op    string   `json:"op"`
-			Start int      `json:"start"`
-			End   int      `json:"end"`
-			Lines []string `json:"lines"`
-		}{o.Kind, o.Start, o.End, lines})
-	case OpSetText:
-		return json.Marshal(struct {
-			Op       string `json:"op"`
-			Row      int    `json:"row"`
-			StartCol int    `json:"start_col"`
-			EndCol   int    `json:"end_col"`
-			Text     string `json:"text"`
-		}{o.Kind, o.Row, o.StartCol, o.EndCol, o.Text})
-	case OpCursor:
-		return json.Marshal(struct {
-			Op  string `json:"op"`
-			Row int    `json:"row"`
-			Col int    `json:"col"`
-		}{o.Kind, o.Row, o.Col})
-	case OpCenter:
-		return json.Marshal(struct {
-			Op  string `json:"op"`
-			Row int    `json:"row"`
-		}{o.Kind, o.Row})
-	case OpJumpMark:
-		return json.Marshal(struct {
-			Op string `json:"op"`
-		}{o.Kind})
+		end, err := resolve(lines, c.Range.End)
+		if err != nil {
+			return nil, err
+		}
+		if end.Line < start.Line || end.Line == start.Line && end.Col < start.Col {
+			return nil, fmt.Errorf("range ends at %d:%d before it starts at %d:%d", end.Line, end.Col, start.Line, start.Col)
+		}
+		text := lines[start.Line][:start.Col] + c.Text + lines[end.Line][end.Col:]
+		lines = slices.Concat(lines[:start.Line], strings.Split(text, "\n"), lines[end.Line+1:])
 	}
-	return nil, fmt.Errorf("unknown op %q", o.Kind)
+	return lines, nil
 }
 
-// Apply returns lines with the text operations of e applied, and the cursor
-// it leaves, (0, 0) when it moves none. lines is left as it is. An operation
-// out of the lines fails.
-func (e Edit) Apply(lines []string) (result []string, row, col int, err error) {
-	result = lines
-	for _, op := range e {
-		switch op.Kind {
-		case OpSetLines:
-			if op.Start < 0 || op.End < op.Start || op.End > len(result) {
-				return nil, 0, 0, fmt.Errorf("set_lines [%d, %d) out of %d lines", op.Start, op.End, len(result))
-			}
-			result = slices.Concat(result[:op.Start], op.Lines, result[op.End:])
-			if len(result) == 0 {
-				result = []string{""}
-			}
-		case OpSetText:
-			if op.Row < 0 || op.Row >= len(result) {
-				return nil, 0, 0, fmt.Errorf("set_text row %d out of %d lines", op.Row, len(result))
-			}
-			line := result[op.Row]
-			if op.StartCol < 0 || op.EndCol < op.StartCol || op.EndCol > len(line) {
-				return nil, 0, 0, fmt.Errorf("set_text [%d, %d) out of a line of %d bytes", op.StartCol, op.EndCol, len(line))
-			}
-			result = slices.Clone(result)
-			result[op.Row] = line[:op.StartCol] + op.Text + line[op.EndCol:]
-		case OpCursor:
-			row, col = op.Row, op.Col
-		}
+// resolve returns p in lines, a column past the end of its line moved to
+// the end.
+func resolve(lines []string, p Position) (Position, error) {
+	if p.Line < 0 || p.Line >= len(lines) {
+		return p, fmt.Errorf("line %d out of %d lines", p.Line, len(lines))
 	}
-	return result, row, col, nil
+	line := lines[p.Line]
+	p.Col = min(p.Col, len(line))
+	if p.Col < 0 || p.Col < len(line) && !utf8.RuneStart(line[p.Col]) {
+		return p, fmt.Errorf("column %d inside a character or before a line", p.Col)
+	}
+	return p, nil
+}
+
+// ReplaceLines returns the change of lines that replaces its lines
+// [start, end), 0-indexed, with newLines. start == end inserts newLines
+// before line start, or after the last line when start is past it.
+func ReplaceLines(lines []string, start, end int, newLines []string) TextEdit {
+	text := strings.Join(newLines, "\n")
+	switch {
+	case end < len(lines):
+		// The range ends at the start of the line after it.
+		if len(newLines) > 0 {
+			text += "\n"
+		}
+		return TextEdit{Range{Position{start, 0}, Position{end, 0}}, text}
+	case start > 0:
+		// Through the end of the document: the newline before the range goes
+		// with it.
+		if len(newLines) > 0 {
+			text = "\n" + text
+		}
+		last := len(lines) - 1
+		return TextEdit{Range{Position{start - 1, len(lines[start-1])}, Position{last, len(lines[last])}}, text}
+	default:
+		// The whole document.
+		last := len(lines) - 1
+		return TextEdit{Range{Position{0, 0}, Position{last, len(lines[last])}}, text}
+	}
 }

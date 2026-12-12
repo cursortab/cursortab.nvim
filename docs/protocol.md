@@ -31,8 +31,19 @@ know. Text is UTF-8: the server replaces invalid bytes.
 `doc` is a string. Fields this page calls optional are left out when empty;
 others are always present.
 
-Positions: lines (`row`, `line`) are 1-indexed, columns are 0-indexed byte
-offsets, except where a field says otherwise.
+The protocol takes no editor's model: what an editor does on its own, such as
+how it scrolls or marks positions to jump back to, is up to its frontend.
+
+### Positions and edits
+
+A position `{line, col}` is a place in a document: its line, 0-indexed, and a
+byte offset in the UTF-8 text of the line. A column past the end of its line
+stands for the end of the line, as in LSP. A range `{start, end}` spans from one
+position to another, the end excluded. Lines are 0-indexed everywhere.
+
+A text edit `{range, text}` replaces the text of a range with `text`, which can
+hold newlines. Both sides change documents with lists of text edits that apply
+in order, each to the text the one before left.
 
 ## Session
 
@@ -77,10 +88,8 @@ workspace changes, and when the server asks for it. Opening another document
 drops what the server shows and computes for the previous one.
 
 Each change of the text of the current document follows as a `document/change`
-notification `{doc, version, changes}`: each change `{start, end, lines}`
-replaces the lines `[start, end)`, 0-indexed, with `lines`, in order. `version`
-is the version once they are applied. A document has at least one line: changes
-that leave none leave one empty line, as in an editor.
+notification `{doc, version, changes}`, where `changes` are text edits. `version`
+is the version once they are applied.
 
 The frontend sends the changes of the current document as they happen, its own
 edits included, and before the event that comes with them. How it splits them
@@ -103,9 +112,8 @@ the editor once they did it:
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `doc`      | The current document                                                                                                                           |
 | `version`  | Its version                                                                                                                                    |
-| `row`      | Cursor line                                                                                                                                    |
-| `col`      | Cursor column                                                                                                                                  |
-| `mode`     | `insert` (also typing over text) or `normal`                                                                                                   |
+| `cursor`   | Position of the cursor                                                                                                                         |
+| `mode`     | `insert` (also typing over text) or `normal`; an editor without modes is always in `insert`                                                    |
 | `modified` | Changed since last written                                                                                                                     |
 | `viewport` | `{top, bottom}`: the lines of the first and last rows of the window, inclusive; `bottom` is past the end of a document shorter than the window |
 | `shown`    | The display id the event is about, 0 for other events                                                                                          |
@@ -115,7 +123,7 @@ the editor once they did it:
 | `text_changed`       | The user changed the text                                  |
 | `cursor_moved`       | The user moved the cursor without changing the text        |
 | `insert_enter`       | Insert mode starts                                         |
-| `insert_leave`       | Insert mode ends                                           |
+| `insert_leave`       | Insert mode ends, or the editor stops taking typed text    |
 | `esc`                | The user dismisses what is shown                           |
 | `trigger_completion` | The user asks for a completion                             |
 | `accept`             | The frontend applied the `accept` edit of display `shown`  |
@@ -137,10 +145,15 @@ The server shows one display at a time with the `show` notification:
 | `version` | The version it was made for                                                    |
 | `id`      | Display id. A completion shown again after typing or a partial accept keeps it |
 | `kind`    | `completion`, or `target`: a line the cursor can jump to                       |
-| `groups`  | The changes of a completion, in the order to render them; optional             |
-| `line`    | The line of a target; optional                                                 |
+| `groups`  | The changes of a completion by line, in the order to render them; optional     |
 | `accept`  | The edit that accepts the display                                              |
 | `partial` | The edit that accepts the next part of a completion; optional                  |
+
+An edit `{changes, cursor}` is the text edits that accept a display, then the
+position the cursor moves to, which is optional. The server sends the changes
+last first, so each range also holds in the text the display was made for: a
+frontend can draw them over that text. The edit of a target only moves the
+cursor, to the line the target shows.
 
 A `show` replaces what is shown. `clear` removes it. The server sends either at
 any time, as when a request it made in the background answers. The frontend
@@ -155,15 +168,17 @@ after it. When the completion is that one part, `partial` accepts all of it, as
 
 ### Groups
 
-| Field                    | Meaning                                                                                  |
-| ------------------------ | ---------------------------------------------------------------------------------------- |
-| `type`                   | `modification`, `addition` or `deletion`                                                 |
-| `buffer_line`            | First line of the group in the document                                                  |
-| `start_line`, `end_line` | Lines of the group within the completion, inclusive                                      |
-| `lines`                  | New text                                                                                 |
-| `old_lines`              | Text it replaces (modifications)                                                         |
-| `render_hint`            | `append_chars`, `replace_chars` or `delete_chars` for a change within one line; optional |
-| `col_start`, `col_end`   | Byte columns of that change                                                              |
+Groups are the changes of a completion by line, for a frontend that renders them
+rather than the edit itself.
+
+| Field                  | Meaning                                                                                  |
+| ---------------------- | ---------------------------------------------------------------------------------------- |
+| `type`                 | `modification`, `addition` or `deletion`                                                 |
+| `line`                 | First line of the group in the document                                                  |
+| `lines`                | New text, one per line of the group                                                      |
+| `old_lines`            | Text it replaces (modifications)                                                         |
+| `render_hint`          | `append_chars`, `replace_chars` or `delete_chars` for a change within one line; optional |
+| `col_start`, `col_end` | Byte columns of that change                                                              |
 
 How to lay out a modification, beside the old lines or below them, is up to the
 frontend.
@@ -183,18 +198,9 @@ way, it answers every `accept` and `partial_accept` with a `show` or a `clear`:
 until then, the frontend can take a repeated accept key without effect. More can
 follow, as a cursor target once a background request answers.
 
-An edit is a list of operations, applied in order:
-
-| `op`        | Fields                                | Effect                                                        |
-| ----------- | ------------------------------------- | ------------------------------------------------------------- |
-| `set_lines` | `start`, `end`, `lines`               | Replace lines `[start, end)`, 0-indexed                       |
-| `set_text`  | `row`, `start_col`, `end_col`, `text` | Replace bytes `[start_col, end_col)` of line `row`, 0-indexed |
-| `cursor`    | `row`, `col`                          | Move the cursor; `row` is 1-indexed                           |
-| `jump_mark` | -                                     | Remember the cursor position, for the editor's jump back      |
-| `center`    | `row`                                 | Scroll to show line `row` in the middle; 1-indexed            |
-
-`jump_mark` and `center` only change the view: a frontend without them skips
-them. The text of `set_text` has no newline.
+The frontend applies an edit as one step of its undo history, and does with the
+view what fits its editor: Neovim, for one, marks where the cursor was for the
+jump back, and centers the line of a target.
 
 ## Status
 
@@ -210,12 +216,16 @@ The server asks for optional context with requests, only with the capability the
 frontend declared. Each answer has a 2 s deadline, after which the server goes
 on without it.
 
-| Request               | Capability    | Params                     | Result                                                             |
-| --------------------- | ------------- | -------------------------- | ------------------------------------------------------------------ |
-| `context/diagnostics` | `diagnostics` | -                          | `[{message, source, severity, range}]`; `range` lines 0-indexed    |
-| `context/scopes`      | `syntax`      | `{row, col}`               | Syntax node types from the position up to the root                 |
-| `context/symbols`     | `syntax`      | `{row, col, max_siblings}` | `{enclosing_signature, siblings, imports, syntax_ranges}`, or null |
-| `context/related`     | `related`     | -                          | `[{path, lines}]`: text related to the current document            |
+| Request               | Capability    | Params                      | Result                                                             |
+| --------------------- | ------------- | --------------------------- | ------------------------------------------------------------------ |
+| `context/diagnostics` | `diagnostics` | -                           | `[{message, source, severity, range}]`                             |
+| `context/scopes`      | `syntax`      | `{line, col}`               | Syntax node types from the position up to the root                 |
+| `context/symbols`     | `syntax`      | `{line, col, max_siblings}` | `{enclosing_signature, siblings, imports, syntax_ranges}`, or null |
+| `context/related`     | `related`     | -                           | `[{path, lines}]`: text related to the current document            |
+
+Each sibling of `context/symbols` is `{name, signature, line}`, and each syntax
+range `{start_line, end_line}`, inclusive: the multi-line syntax nodes around
+the position, innermost first.
 
 `context/related` gives what the frontend knows the document relates to, most
 relevant first, such as the files it references or, for a chat prompt, the

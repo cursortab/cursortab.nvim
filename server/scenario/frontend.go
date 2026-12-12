@@ -33,7 +33,7 @@ func newFakeFrontend(path string, state BufferState, row, col int) *fakeFrontend
 		Col:       col,
 		Mode:      protocol.ModeNormal,
 		Modified:  state.Modified,
-		Viewport:  protocol.Viewport{Top: state.ViewportTop, Bottom: state.ViewportBottom},
+		Viewport:  protocoltest.Viewport{Top: state.ViewportTop, Bottom: state.ViewportBottom},
 	}}
 }
 
@@ -149,10 +149,10 @@ func (f *fakeFrontend) observe() Observation {
 		case protocol.KindCompletion:
 			o.Display = []string{}
 			for _, g := range show.Groups {
-				o.Display = append(o.Display, GroupSummary(g.Type, g.BufferLine, g.EndLine-g.StartLine+1, g.RenderHint))
+				o.Display = append(o.Display, GroupSummary(g.Type, g.Line+1, len(g.Lines), g.RenderHint))
 			}
 		case protocol.KindTarget:
-			o.CursorTarget = show.Line
+			o.CursorTarget = show.Accept.Cursor.Line + 1
 		}
 	}
 	return o

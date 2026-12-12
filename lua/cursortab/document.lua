@@ -14,6 +14,11 @@ local document = {}
 local attached = {}
 ---@type table<integer, integer> b:changedtick of the last text change of each buffer
 local text_ticks = {}
+-- The line count of each buffer as of its last text change. on_lines does
+-- not tell it: deleting every line and deleting all but an empty last line
+-- report the same change and leave the same one empty line.
+---@type table<integer, integer>
+local line_counts = {}
 ---@type table<integer, boolean> Buffers with a user text change the text event handler has not taken
 local unhandled = {}
 -- Cursortab edits a buffer: inside document.edit_as_own.
@@ -39,6 +44,35 @@ local function on_text_change(buf, tick)
 	end
 end
 
+-- The change of a document of count lines that replaces its lines
+-- [first, last), 0-indexed, with lines. A column past the end of a line
+-- stands for its end, so the change needs no text of the lines it replaces.
+---@param first integer
+---@param last integer
+---@param count integer
+---@param lines string[]
+---@return table
+local function replace_lines(first, last, count, lines)
+	local text = table.concat(lines, "\n")
+	if last < count then
+		-- The range ends at the start of the line after it.
+		if #lines > 0 then
+			text = text .. "\n"
+		end
+		return { range = { start = { line = first, col = 0 }, ["end"] = { line = last, col = 0 } }, text = text }
+	end
+	local start = { line = 0, col = 0 }
+	if first > 0 then
+		-- Through the end of the document: the newline before the range goes
+		-- with it.
+		start = { line = first - 1, col = vim.v.maxcol }
+		if #lines > 0 then
+			text = "\n" .. text
+		end
+	end
+	return { range = { start = start, ["end"] = { line = count - 1, col = vim.v.maxcol } }, text = text }
+end
+
 -- Send the document buf in full, as the current document of the server.
 ---@param buf integer
 local function open(buf)
@@ -60,31 +94,30 @@ function document.attach(buf)
 		return
 	end
 	text_ticks[buf] = vim.api.nvim_buf_get_changedtick(buf)
+	line_counts[buf] = vim.api.nvim_buf_line_count(buf)
 	attached[buf] = vim.api.nvim_buf_attach(buf, false, {
 		on_lines = function(_, b, tick, first, last, new_last)
 			on_text_change(b, tick)
+			local count = line_counts[b]
+			line_counts[b] = vim.api.nvim_buf_line_count(b)
 			if b == opened then
+				local lines = vim.api.nvim_buf_get_lines(b, first, new_last, false)
 				server.notify("document/change", {
 					doc = doc_id(b),
 					version = tick,
-					changes = {
-						{
-							start = first,
-							["end"] = last,
-							lines = vim.api.nvim_buf_get_lines(b, first, new_last, false),
-						},
-					},
+					changes = { replace_lines(first, last, count, lines) },
 				})
 			end
 		end,
 		on_reload = function(_, b)
 			on_text_change(b, vim.api.nvim_buf_get_changedtick(b))
+			line_counts[b] = vim.api.nvim_buf_line_count(b)
 			if b == opened then
 				open(b)
 			end
 		end,
 		on_detach = function(_, b)
-			attached[b], text_ticks[b], unhandled[b] = nil, nil, nil
+			attached[b], text_ticks[b], line_counts[b], unhandled[b] = nil, nil, nil, nil
 			if b == opened then
 				opened = nil
 			end
@@ -171,13 +204,12 @@ function document.state(opts)
 	opts = opts or {}
 	local buf = vim.api.nvim_get_current_buf()
 	local cursor = vim.api.nvim_win_get_cursor(0)
-	local top = vim.fn.line("w0")
+	local top = vim.fn.line("w0") - 1
 	local mode = vim.api.nvim_get_mode().mode
 	return {
 		doc = doc_id(buf),
 		version = document.text_tick(buf),
-		row = cursor[1],
-		col = cursor[2],
+		cursor = { line = cursor[1] - 1, col = cursor[2] },
 		mode = opts.mode or ((mode:match("^[iR]") or mode:match("^ni")) and "insert" or "normal"),
 		modified = vim.bo[buf].modified,
 		viewport = { top = top, bottom = top + vim.api.nvim_win_get_height(0) - 1 },

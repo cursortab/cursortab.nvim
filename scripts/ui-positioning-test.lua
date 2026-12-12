@@ -37,8 +37,6 @@ vim.cmd("redraw")
 ui.show_completion({
 	{
 		type = "modification",
-		start_line = 1,
-		end_line = 1,
 		buffer_line = 1,
 		lines = { new_line },
 		old_lines = { old_line },

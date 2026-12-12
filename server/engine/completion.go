@@ -148,12 +148,13 @@ func (e *Engine) displayStage(stage *text.Stage, groups []*text.Group) {
 		linesAfter:      len(lines) - stage.BufferEnd,
 		rejectCandidate: e.rejectedCompletionFor(completion),
 	}
-	show := e.newShow(id, protocol.KindCompletion, acceptEdit(lines, stage.BufferStart, stage.BufferEnd, stage.Lines, groups))
+	show := e.newShow(id, protocol.KindCompletion, acceptEdit(lines, stage.BufferStart, stage.BufferEnd, stage.Lines))
 	show.Groups = wireGroups(groups)
 	if g := firstChange(groups); g != nil {
 		if step, ok := partialStep(g, lines); ok {
 			display.partial = &step
-			show.Partial = partialOps(step, lines)
+			partial := partialAcceptEdit(step, lines)
+			show.Partial = &partial
 		}
 	}
 	display.show = show
@@ -170,7 +171,6 @@ func (e *Engine) showCursorTarget(target *types.CursorPredictionTarget, candidat
 	e.cursorTarget = &shown
 	e.state = stateHasCursorTarget
 	show := e.newShow(e.nextDisplayID(), protocol.KindTarget, jumpEdit(e.doc.lines, int(shown.LineNumber)))
-	show.Line = int(shown.LineNumber)
 	e.display = displayedCompletion{show: show, lines: e.doc.lines, rejectCandidate: candidate}
 	e.sendShow()
 }
@@ -192,9 +192,7 @@ func wireGroups(groups []*text.Group) []protocol.Group {
 	for i, g := range groups {
 		wire[i] = protocol.Group{
 			Type:       string(g.Type),
-			BufferLine: g.BufferLine,
-			StartLine:  g.StartLine,
-			EndLine:    g.EndLine,
+			Line:       g.BufferLine - 1,
 			Lines:      g.Lines,
 			OldLines:   g.OldLines,
 			RenderHint: string(g.RenderHint),

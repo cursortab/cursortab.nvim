@@ -133,8 +133,6 @@ local completion_windows = {} -- Array of {win_id, buf_id} for overlay window cl
 
 ---@class Group
 ---@field type string "modification" | "addition" | "deletion"
----@field start_line integer 1-indexed, relative to diff content
----@field end_line integer 1-indexed, inclusive
 ---@field buffer_line integer 1-indexed absolute buffer position for rendering
 ---@field lines string[] New content
 ---@field old_lines string[] Old content (modifications only)
@@ -668,7 +666,7 @@ end
 ---@param syntax_ft string
 ---@param ns_id integer
 local function render_modification(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
-	local line_count = group.end_line - group.start_line + 1
+	local line_count = #group.lines
 	local win_width = vim.api.nvim_win_get_width(current_win)
 	local use_stacked = is_stacked(group, current_win)
 
@@ -742,7 +740,7 @@ end
 ---@param ns_id integer
 local function render_addition(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
 	local buf_line_count = vim.api.nvim_buf_line_count(current_buf)
-	local line_count = group.end_line - group.start_line + 1
+	local line_count = #group.lines
 
 	-- Create empty virtual lines as placeholders
 	local virt_lines_array = {}
@@ -816,7 +814,7 @@ local function show_completion(groups)
 	local extra_virt = 0
 	for _, group in ipairs(groups) do
 		local nvim_line = group.buffer_line - 1
-		local line_count = group.end_line - group.start_line + 1
+		local line_count = #group.lines
 		if is_stacked(group, current_win) then
 			local last_row = (nvim_line + 2 * line_count - 1 + extra_virt) - (topline - 1)
 			if last_row > max_row then
@@ -832,9 +830,9 @@ local function show_completion(groups)
 
 	local found_first_append = false
 
-	-- Process each group in order (groups are already sorted by start_line from Go)
+	-- Process each group in the order the server sends them
 	for _, group in ipairs(groups) do
-		local is_single_line = group.start_line == group.end_line
+		local is_single_line = #group.lines == 1
 
 		-- Use buffer_line directly (1-indexed absolute buffer position computed by Go)
 		local nvim_line = group.buffer_line - 1 -- 0-indexed for nvim API
@@ -861,7 +859,7 @@ local function show_completion(groups)
 			render_addition(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
 		elseif group.type == "deletion" then
 			-- Deletions are always rendered per-line within the group
-			for i = 1, (group.end_line - group.start_line + 1) do
+			for i = 1, #group.lines do
 				highlight_removed_line(nvim_line + i - 1, current_buf, ns_id)
 			end
 		end

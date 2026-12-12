@@ -218,8 +218,7 @@ func (s *nvimSession) observe() Observation {
 		Groups *[]struct {
 			Type       string `msgpack:"type"`
 			BufferLine int    `msgpack:"buffer_line"`
-			StartLine  int    `msgpack:"start_line"`
-			EndLine    int    `msgpack:"end_line"`
+			LineCount  int    `msgpack:"line_count"`
 			RenderHint string `msgpack:"render_hint"`
 		} `msgpack:"groups"`
 	}
@@ -235,7 +234,7 @@ func (s *nvimSession) observe() Observation {
 	if view.Groups != nil {
 		o.Display = []string{}
 		for _, g := range *view.Groups {
-			o.Display = append(o.Display, GroupSummary(g.Type, g.BufferLine, g.EndLine-g.StartLine+1, g.RenderHint))
+			o.Display = append(o.Display, GroupSummary(g.Type, g.BufferLine, g.LineCount, g.RenderHint))
 		}
 	}
 	return o
@@ -273,8 +272,7 @@ ui.show_completion = function(groups)
 			table.insert(T.groups, {
 				type = g.type,
 				buffer_line = g.buffer_line,
-				start_line = g.start_line,
-				end_line = g.end_line,
+				line_count = #g.lines,
 				render_hint = g.render_hint or "",
 			})
 		end

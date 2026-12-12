@@ -3,8 +3,7 @@
 // with Content-Length headers, as LSP does. docs/protocol.md describes the
 // exchange.
 //
-// Lines are 1-indexed and columns are 0-indexed byte offsets, except where a
-// field says otherwise.
+// Lines are 0-indexed, and columns are 0-indexed byte offsets in their line.
 package protocol
 
 import "encoding/json"
@@ -98,16 +97,8 @@ type Document struct {
 type DocumentChange struct {
 	Doc     string `json:"doc"`
 	Version int    `json:"version"` // The version once the changes are applied
-	// Changes are applied in order. Changes that leave no line leave one
-	// empty line.
-	Changes []Change `json:"changes"`
-}
-
-// Change replaces the lines [Start, End), 0-indexed, with Lines.
-type Change struct {
-	Start int      `json:"start"`
-	End   int      `json:"end"`
-	Lines []string `json:"lines"`
+	// Changes apply in order, each to the text the one before left.
+	Changes []TextEdit `json:"changes"`
 }
 
 // Resync asks the frontend to send the document again with document/open:
@@ -137,7 +128,8 @@ type Event struct {
 	State State  `json:"state"`
 }
 
-// Mode is the editing mode. Insert also covers modes that type over text.
+// Mode is the editing mode. Insert also covers modes that type over text; an
+// editor without modes is always in insert mode.
 type Mode string
 
 const (
@@ -149,8 +141,7 @@ const (
 type State struct {
 	Doc      string   `json:"doc"`
 	Version  int      `json:"version"`
-	Row      int      `json:"row"` // 1-indexed
-	Col      int      `json:"col"`
+	Cursor   Position `json:"cursor"`
 	Mode     Mode     `json:"mode"`
 	Modified bool     `json:"modified"` // Changed since last written
 	Viewport Viewport `json:"viewport"`
@@ -159,8 +150,8 @@ type State struct {
 	Shown int `json:"shown"`
 }
 
-// Viewport is the range of visible lines, 1-indexed and inclusive. Bottom
-// counts the lines the window has room for, past the end of the document.
+// Viewport is the range of visible lines, inclusive. Bottom counts the lines
+// the window has room for, past the end of the document.
 type Viewport struct {
 	Top    int `json:"top"`
 	Bottom int `json:"bottom"`
@@ -181,17 +172,17 @@ type Show struct {
 	Version int    `json:"version"`
 	ID      int    `json:"id"`
 	Kind    string `json:"kind"`
-	// Groups are the changes of a completion, in the order to render them.
+	// Groups are the changes of a completion by line, in the order to render
+	// them, for a frontend that does not render Accept itself.
 	Groups []Group `json:"groups,omitempty"`
-	// Line is the target of the cursor.
-	Line int `json:"line,omitempty"`
-	// Accept is the edit that accepts the display.
+	// Accept is the edit that accepts the display. That of a target only
+	// moves the cursor to it.
 	Accept Edit `json:"accept"`
 	// Partial is the edit that accepts the next part of a completion: the
 	// next word of an appended line, a deleted run of lines, or the next line
 	// of the first change, with the cursor after it. It accepts all of a
 	// completion of one part. Nil when there is no part to accept.
-	Partial Edit `json:"partial,omitempty"`
+	Partial *Edit `json:"partial,omitempty"`
 }
 
 // Group types.
@@ -210,12 +201,10 @@ const (
 
 // Group is a run of changed lines of the same type, rendered together.
 type Group struct {
-	Type       string   `json:"type"`
-	BufferLine int      `json:"buffer_line"` // First line of the group in the document
-	StartLine  int      `json:"start_line"`  // First line within the completion
-	EndLine    int      `json:"end_line"`    // Last line within the completion, inclusive
-	Lines      []string `json:"lines"`       // New text
-	OldLines   []string `json:"old_lines"`   // Text it replaces, of a modification
+	Type     string   `json:"type"`
+	Line     int      `json:"line"`      // First line of the group in the document
+	Lines    []string `json:"lines"`     // New text, one per line of the group
+	OldLines []string `json:"old_lines"` // Text it replaces, of a modification
 	// RenderHint marks a change within one line, at the byte columns
 	// [ColStart, ColEnd); empty for others.
 	RenderHint string `json:"render_hint,omitempty"`
@@ -235,32 +224,17 @@ type SettleResult struct {
 	State string `json:"state"`
 }
 
-// Position is a cursor position.
-type Position struct {
-	Row int `json:"row"` // 1-indexed
-	Col int `json:"col"`
-}
-
 // Diagnostic is a diagnostic of the current document.
 type Diagnostic struct {
 	Message  string `json:"message"`
 	Source   string `json:"source"`
 	Severity int    `json:"severity"` // 1 error, 2 warning, 3 information, 4 hint
-	// Range is where it applies, with 0-indexed lines; nil when unknown.
+	// Range is where it applies; nil when unknown.
 	Range *Range `json:"range,omitempty"`
 }
 
-// Range spans from its start to its end, with 0-indexed lines.
-type Range struct {
-	StartLine int `json:"start_line"`
-	StartCol  int `json:"start_col"`
-	EndLine   int `json:"end_line"`
-	EndCol    int `json:"end_col"`
-}
-
 type SymbolsParams struct {
-	Row         int `json:"row"` // 1-indexed
-	Col         int `json:"col"`
+	Position
 	MaxSiblings int `json:"max_siblings"`
 }
 
@@ -275,10 +249,10 @@ type Symbols struct {
 type Symbol struct {
 	Name      string `json:"name"`
 	Signature string `json:"signature"`
-	Line      int    `json:"line"` // 1-indexed
+	Line      int    `json:"line"`
 }
 
-// LineRange spans lines, 1-indexed and inclusive.
+// LineRange spans lines, inclusive.
 type LineRange struct {
 	StartLine int `json:"start_line"`
 	EndLine   int `json:"end_line"`

@@ -266,14 +266,14 @@ func (e *Engine) madeEdit(event Event) bool {
 	if e.display.show.ID == 0 || event.Editor.Shown != e.display.show.ID {
 		return false
 	}
-	edit := e.display.show.Accept
+	edit := &e.display.show.Accept
 	if event.Type == EventPartialAccept {
-		if e.display.show.Partial == nil {
-			return false
-		}
 		edit = e.display.show.Partial
 	}
-	lines, _, _, err := edit.Apply(e.display.lines)
+	if edit == nil {
+		return false
+	}
+	lines, err := protocol.ApplyEdits(e.display.lines, edit.Changes)
 	return err == nil && slices.Equal(lines, e.doc.lines)
 }
 

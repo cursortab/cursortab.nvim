@@ -194,7 +194,7 @@ func TestUnappliableChangeAsksForTheDocument(t *testing.T) {
 	h, prov := showCompletion(t, &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}, nil, 1, 0)
 	h.eng.Change(protocol.DocumentChange{
 		Doc: h.buf.Doc, Version: h.buf.State().Version + 1,
-		Changes: []protocol.Change{{Start: 5, End: 6, Lines: []string{"x"}}},
+		Changes: []protocol.TextEdit{{Range: protocol.Range{Start: protocol.Position{Line: 5}, End: protocol.Position{Line: 6}}, Text: "x"}},
 	})
 	snapshot := h.settle()
 	assert.Equal(t, "Idle", snapshot.State, "state")

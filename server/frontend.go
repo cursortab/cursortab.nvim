@@ -55,6 +55,12 @@ func (f *frontend) Resync(doc string) { f.notify(protocol.MethodResync, protocol
 
 // engine.Context
 
+// position returns the cursor at row, 1-indexed as the engine counts lines,
+// and byte column col, as the protocol sends it.
+func position(row, col int) protocol.Position {
+	return protocol.Position{Line: row - 1, Col: col}
+}
+
 func (f *frontend) Diagnostics() []*types.Diagnostic {
 	if !f.capabilities.Diagnostics {
 		return nil
@@ -72,10 +78,10 @@ func (f *frontend) Diagnostics() []*types.Diagnostic {
 		}
 		if r := d.Range; r != nil {
 			item.Range = &types.CursorRange{
-				StartLine:      r.StartLine,
-				StartCharacter: r.StartCol,
-				EndLine:        r.EndLine,
-				EndCharacter:   r.EndCol,
+				StartLine:      r.Start.Line + 1,
+				StartCharacter: r.Start.Col,
+				EndLine:        r.End.Line + 1,
+				EndCharacter:   r.End.Col,
 			}
 		}
 		items = append(items, item)
@@ -88,16 +94,16 @@ func (f *frontend) Symbols(row, col, maxSiblings int) *types.TreesitterContext {
 		return nil
 	}
 	var symbols *protocol.Symbols
-	params := protocol.SymbolsParams{Row: row, Col: col, MaxSiblings: maxSiblings}
+	params := protocol.SymbolsParams{Position: position(row, col), MaxSiblings: maxSiblings}
 	if f.call(protocol.MethodSymbols, params, &symbols) != nil || symbols == nil {
 		return nil
 	}
 	result := &types.TreesitterContext{EnclosingSignature: symbols.EnclosingSignature, Imports: symbols.Imports}
 	for _, s := range symbols.Siblings {
-		result.Siblings = append(result.Siblings, &types.TreesitterSymbol{Name: s.Name, Signature: s.Signature, Line: s.Line})
+		result.Siblings = append(result.Siblings, &types.TreesitterSymbol{Name: s.Name, Signature: s.Signature, Line: s.Line + 1})
 	}
 	for _, r := range symbols.SyntaxRanges {
-		result.SyntaxRanges = append(result.SyntaxRanges, &types.LineRange{StartLine: r.StartLine, EndLine: r.EndLine})
+		result.SyntaxRanges = append(result.SyntaxRanges, &types.LineRange{StartLine: r.StartLine + 1, EndLine: r.EndLine + 1})
 	}
 	if result.EnclosingSignature == "" && len(result.Siblings) == 0 && len(result.Imports) == 0 && len(result.SyntaxRanges) == 0 {
 		return nil
@@ -127,7 +133,7 @@ func (f *frontend) Scopes(row, col int) []string {
 		return nil
 	}
 	var scopes []string
-	if f.call(protocol.MethodScopes, protocol.Position{Row: row, Col: col}, &scopes) != nil {
+	if f.call(protocol.MethodScopes, position(row, col), &scopes) != nil {
 		return nil
 	}
 	return scopes

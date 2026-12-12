@@ -141,7 +141,7 @@ func TestSessionRunsTheEngine(t *testing.T) {
 	}), "open")
 	assert.NoError(t, e.conn.Notify(protocol.MethodEvent, protocol.Event{
 		Type:  protocol.EventInsertEnter,
-		State: protocol.State{Doc: "1", Version: 1, Row: 1, Mode: protocol.ModeInsert},
+		State: protocol.State{Doc: "1", Version: 1, Mode: protocol.ModeInsert},
 	}), "event")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

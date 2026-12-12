@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"slices"
 	"strings"
 
 	"cursortab/protocol"
@@ -10,36 +9,67 @@ import (
 
 // acceptEdit returns the edit that replaces the lines [startLine, endLineInc]
 // (1-indexed, inclusive; endLineInc is startLine-1 for a pure insertion) of
-// lines with newLines, rendered as groups, and moves the cursor to the end of
-// the change. Single-line character changes edit only their bytes, which
-// keeps the marks and extmarks of the rest of the line.
-func acceptEdit(lines []string, startLine, endLineInc int, newLines []string, groups []*text.Group) protocol.Edit {
-	var edit protocol.Edit
-	if edits, ok := charLevelTextEdits(groups); ok {
-		for _, e := range edits {
-			edit = append(edit, protocol.SetText(e.row, e.startCol, e.endCol, e.replacement))
-		}
-	} else {
-		edit = append(edit, protocol.SetLines(startLine-1, endLineInc, newLines))
-	}
-
+// lines with newLines, and moves the cursor to the end of the change.
+func acceptEdit(lines []string, startLine, endLineInc int, newLines []string) protocol.Edit {
+	edit := protocol.Edit{Changes: lineChanges(lines, startLine-1, endLineInc, newLines)}
 	diff := text.ComputeDiff(text.JoinLines(text.LineRange(lines, startLine, endLineInc)), text.JoinLines(newLines))
 	cursorLine, cursorCol := text.CalculateCursorPosition(diff.ChangesMap(), newLines)
 	if cursorLine >= 0 && cursorCol >= 0 {
-		edit = append(edit, protocol.JumpMark(), protocol.Cursor(startLine+cursorLine-1, cursorCol))
+		edit.Cursor = &protocol.Position{Line: startLine + cursorLine - 2, Col: cursorCol}
 	}
 	return edit
 }
 
-// partialOps returns the edit of a partial accept step in lines: it moves the
-// cursor to the end of the accepted text.
-func partialOps(step partialEdit, lines []string) protocol.Edit {
+// lineChanges returns the changes, last first, that replace the lines
+// [start, end) of lines, 0-indexed, with newLines. Lines kept at either end
+// are left out. When as many lines remain on both sides, each changed line
+// edits only its changed bytes, which keeps the marks of the rest of the line
+// in the editor; otherwise the remaining lines are replaced as a whole.
+func lineChanges(lines []string, start, end int, newLines []string) []protocol.TextEdit {
+	oldLines := lines[start:end]
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+	oldLines = oldLines[prefix : len(oldLines)-suffix]
+	newLines = newLines[prefix : len(newLines)-suffix]
+	start += prefix
+
+	changes := []protocol.TextEdit{}
+	if len(oldLines) != len(newLines) {
+		return append(changes, protocol.ReplaceLines(lines, start, start+len(oldLines), newLines))
+	}
+	for i := len(oldLines) - 1; i >= 0; i-- {
+		if oldLines[i] == newLines[i] {
+			continue
+		}
+		startCol, oldEnd, newEnd := text.ChangedByteSpan(oldLines[i], newLines[i])
+		changes = append(changes, protocol.TextEdit{
+			Range: protocol.Range{
+				Start: protocol.Position{Line: start + i, Col: startCol},
+				End:   protocol.Position{Line: start + i, Col: oldEnd},
+			},
+			Text: newLines[i][startCol:newEnd],
+		})
+	}
+	return changes
+}
+
+// partialAcceptEdit returns the edit of a partial accept step in lines: it moves
+// the cursor to the end of the accepted text.
+func partialAcceptEdit(step partialEdit, lines []string) protocol.Edit {
 	if step.IsCharAppend {
-		col := len(lines[step.StartLine-1])
+		line := step.StartLine - 1
+		col := len(lines[line])
+		at := protocol.Position{Line: line, Col: col}
 		return protocol.Edit{
-			protocol.SetText(step.StartLine-1, col, col, step.Appended),
-			protocol.JumpMark(),
-			protocol.Cursor(step.StartLine, col+len(step.Appended)),
+			Changes: []protocol.TextEdit{{Range: protocol.Range{Start: at, End: at}, Text: step.Appended}},
+			Cursor:  &protocol.Position{Line: line, Col: col + len(step.Appended)},
 		}
 	}
 	line, col := step.StartLine, 0
@@ -47,87 +77,19 @@ func partialOps(step partialEdit, lines []string) protocol.Edit {
 		line, col = step.StartLine+n-1, len(step.Lines[n-1])
 	}
 	return protocol.Edit{
-		protocol.SetLines(step.StartLine-1, step.EndLineInc, step.Lines),
-		protocol.JumpMark(),
-		protocol.Cursor(max(1, min(line, len(step.Apply(lines)))), col),
+		Changes: []protocol.TextEdit{protocol.ReplaceLines(lines, step.StartLine-1, step.EndLineInc, step.Lines)},
+		Cursor:  &protocol.Position{Line: max(1, min(line, len(step.Apply(lines)))) - 1, Col: col},
 	}
 }
 
 // jumpEdit returns the edit that moves the cursor to line (1-indexed) of
 // lines, at its first non-blank character or the last character of a blank
-// line, as ^ does, and centers it.
+// line, as ^ does.
 func jumpEdit(lines []string, line int) protocol.Edit {
 	content := lines[line-1]
 	col := len(content) - len(strings.TrimLeft(content, " \t"))
 	if col == len(content) {
 		col = max(0, col-1)
 	}
-	return protocol.Edit{protocol.JumpMark(), protocol.Cursor(line, col), protocol.Center(line)}
-}
-
-// charEdit replaces the bytes [startCol, endCol) of row, 0-indexed.
-type charEdit struct {
-	row         int
-	startCol    int
-	endCol      int
-	replacement string
-}
-
-func charEditForGroup(group *text.Group) (charEdit, bool) {
-	if group == nil || group.StartLine != group.EndLine || group.BufferLine <= 0 {
-		return charEdit{}, false
-	}
-	switch group.RenderHint {
-	case text.HintAppendChars, text.HintReplaceChars, text.HintDeleteChars:
-	default:
-		return charEdit{}, false
-	}
-	if len(group.Lines) != 1 || len(group.OldLines) != 1 {
-		return charEdit{}, false
-	}
-
-	oldLine := group.OldLines[0]
-	newLine := group.Lines[0]
-	if oldLine == newLine {
-		return charEdit{}, false
-	}
-
-	startCol, oldEnd, newEnd := text.ChangedByteSpan(oldLine, newLine)
-	if oldEnd < startCol || newEnd < startCol {
-		return charEdit{}, false
-	}
-
-	return charEdit{
-		row:         group.BufferLine - 1,
-		startCol:    startCol,
-		endCol:      oldEnd,
-		replacement: newLine[startCol:newEnd],
-	}, true
-}
-
-// charLevelTextEdits returns the byte edits of groups, bottom-up so that
-// each leaves the positions of the next intact, when every group is a
-// single-line character change.
-func charLevelTextEdits(groups []*text.Group) ([]charEdit, bool) {
-	if len(groups) == 0 {
-		return nil, false
-	}
-
-	edits := make([]charEdit, 0, len(groups))
-	for _, group := range groups {
-		edit, ok := charEditForGroup(group)
-		if !ok {
-			return nil, false
-		}
-		edits = append(edits, edit)
-	}
-
-	slices.SortFunc(edits, func(a, b charEdit) int {
-		if a.row != b.row {
-			return b.row - a.row
-		}
-		return b.startCol - a.startCol
-	})
-
-	return edits, true
+	return protocol.Edit{Changes: []protocol.TextEdit{}, Cursor: &protocol.Position{Line: line - 1, Col: col}}
 }

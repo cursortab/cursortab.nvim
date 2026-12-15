@@ -19,7 +19,7 @@ func (e *Engine) buildContextSourceInput(opts completionInputOptions, requiremen
 	return ctx.ContextSourceInput{
 		Current:  current,
 		Snapshot: snapshot,
-		Buffer:   contextReader{e},
+		Buffer:   e.context,
 		Limits: ctx.CollectionLimits{
 			MaxSiblings:        defaultMaxSiblings,
 			MaxDiffBytes:       defaultMaxDiffBytes,

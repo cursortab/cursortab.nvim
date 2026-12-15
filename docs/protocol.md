@@ -216,8 +216,10 @@ every message before it and nothing is in flight. Tests use it.
 ## Context
 
 The server asks for optional context with requests, only with the capability the
-frontend declared. Each answer has a 2 s deadline, after which the server goes
-on without it.
+frontend declared. Optional context queries share a 200 ms budget within the
+completion request. The server continues without missing context when that
+budget expires. Superseding a request cancels its lookups; the frontend may
+still answer, but the server ignores the late reply.
 
 | Request               | Capability    | Params                      | Result                                                             |
 | --------------------- | ------------- | --------------------------- | ------------------------------------------------------------------ |

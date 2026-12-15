@@ -28,33 +28,17 @@ func completionInputCompatible(kind CompletionKind, current ctx.CurrentSnapshot)
 	return inertSuffixPattern.MatchString(line[current.Cursor.Col:])
 }
 
-func (e *Engine) collectCompletionInput(parent context.Context, sourceInput ctx.ContextSourceInput, requirements ctx.Materials) (ctx.CompletionInput, error) {
-	input := ctx.CompletionInput{Current: sourceInput.Current}
-	collected, err := ctx.Collect(parent, sourceInput, requirements)
+func (e *Engine) startProviderCompletion(reqCtx context.Context, source ctx.ContextSourceInput, requirements ctx.Materials, o *origin) (*types.CompletionResponse, CompletionStream, error) {
+	input, err := e.collectCompletionInput(reqCtx, source, requirements, o)
 	if err != nil {
-		return input, err
+		return nil, nil, err
 	}
-	input.Materials = collected
-	return input, nil
-}
-
-func (e *Engine) prepareCompletionInput(parent context.Context, opts completionInputOptions) (ctx.CompletionInput, bool, error) {
-	requirements := e.provider.RequiredMaterials()
-	sourceInput := e.buildContextSourceInput(opts, requirements)
-	input := ctx.CompletionInput{Current: sourceInput.Current}
-	if !completionInputCompatible(e.provider.CompletionKind(), sourceInput.Current) {
-		return input, false, nil
+	if input == nil {
+		logCompletionSuppression("disabled-scope")
+		return nil, nil, nil
 	}
-	collected, err := e.collectCompletionInput(parent, sourceInput, requirements)
-	if err != nil {
-		return input, false, err
-	}
-	return collected, true, nil
-}
-
-func (e *Engine) startProviderCompletion(reqCtx context.Context, input ctx.CompletionInput) (*types.CompletionResponse, CompletionStream, error) {
 	if streamingProvider, ok := e.provider.(StreamingProvider); ok {
-		stream, err := streamingProvider.StreamCompletion(reqCtx, input)
+		stream, err := streamingProvider.StreamCompletion(reqCtx, *input)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -63,7 +47,7 @@ func (e *Engine) startProviderCompletion(reqCtx context.Context, input ctx.Compl
 		}
 	}
 
-	result, err := e.provider.Complete(reqCtx, input)
+	result, err := e.provider.Complete(reqCtx, *input)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -76,9 +60,6 @@ func (e *Engine) suppressCompletionRequest(source types.CompletionSource, manual
 	}
 	if e.suppressForNoEdits() {
 		return "no-edits"
-	}
-	if e.suppressForDisabledScope() != "" {
-		return "disabled-scope"
 	}
 	if e.suppressForMidLine() {
 		return "mid-line"
@@ -114,12 +95,9 @@ func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
 	}
 
 	e.lastCompletionSource = source
-	input, compatible, err := e.prepareCompletionInput(e.ctx, completionInputOptions{})
-	if err != nil {
-		logger.Error("completion input: %v", err)
-		return
-	}
-	if !compatible {
+	requirements := e.provider.RequiredMaterials()
+	input := e.buildContextSourceInput(completionInputOptions{}, requirements)
+	if !completionInputCompatible(e.provider.CompletionKind(), input.Current) {
 		logger.Debug("suppressed: input incompatible with the provider")
 		return
 	}
@@ -128,13 +106,14 @@ func (e *Engine) requestCompletion(source types.CompletionSource, manual bool) {
 	reqCtx, cancel := context.WithTimeout(e.ctx, e.config.CompletionTimeout)
 	e.request = &request{id: id, ctx: reqCtx, cancel: cancel}
 	e.state = statePendingCompletion
-	e.origin = origin{manual: manual}
+	o := origin{manual: manual}
+	e.origin = o
 	e.spawn("completion request", Event{Type: EventCompletionError, RequestID: id}, func() Event {
-		result, stream, err := e.startProviderCompletion(reqCtx, input)
+		result, stream, err := e.startProviderCompletion(reqCtx, input, requirements, &o)
 		if err != nil {
 			return Event{Type: EventCompletionError, RequestID: id, Err: err}
 		}
-		return Event{Type: EventCompletionReady, RequestID: id, Response: result, Stream: stream}
+		return Event{Type: EventCompletionReady, RequestID: id, Response: result, Stream: stream, origin: o}
 	})
 }
 
@@ -164,19 +143,16 @@ func (e *Engine) requestPrefetch(row int, lines []string) {
 	}
 	e.cancelPrefetch()
 
-	input, compatible, err := e.prepareCompletionInput(e.ctx, completionInputOptions{lines: lines, cursorRow: row})
-	if err != nil {
-		logger.Error("prefetch input: %v", err)
-		return
-	}
-	if !compatible {
+	requirements := e.provider.RequiredMaterials()
+	input := e.buildContextSourceInput(completionInputOptions{lines: lines, cursorRow: row}, requirements)
+	if !completionInputCompatible(e.provider.CompletionKind(), input.Current) {
 		return
 	}
 
 	reqCtx, cancel := context.WithTimeout(e.ctx, e.config.CompletionTimeout)
-	e.prefetch = &prefetch{id: e.nextRequestID(), cancel: cancel, manual: e.origin.manual}
-	e.spawnPrefetch(reqCtx, cancel, func() (*types.CompletionResponse, error) {
-		result, stream, err := e.startProviderCompletion(reqCtx, input)
+	e.prefetch = &prefetch{id: e.nextRequestID(), cancel: cancel, origin: origin{manual: e.origin.manual}}
+	e.spawnPrefetch(reqCtx, cancel, func(o *origin) (*types.CompletionResponse, error) {
+		result, stream, err := e.startProviderCompletion(reqCtx, input, requirements, o)
 		if err != nil || stream == nil {
 			return result, err
 		}
@@ -189,18 +165,19 @@ func (e *Engine) requestPrefetch(row int, lines []string) {
 }
 
 // spawnPrefetch runs complete for the prefetch and sends its answer.
-func (e *Engine) spawnPrefetch(reqCtx context.Context, cancel context.CancelFunc, complete func() (*types.CompletionResponse, error)) {
-	id := e.prefetch.id
+func (e *Engine) spawnPrefetch(reqCtx context.Context, cancel context.CancelFunc, complete func(*origin) (*types.CompletionResponse, error)) {
+	id, o := e.prefetch.id, e.prefetch.origin
+	o.prefetched = true
 	e.spawn("prefetch", Event{Type: EventPrefetchError, RequestID: id}, func() Event {
 		defer cancel()
-		result, err := complete()
+		result, err := complete(&o)
 		if err == nil {
 			err = reqCtx.Err()
 		}
 		if err != nil {
 			return Event{Type: EventPrefetchError, RequestID: id, Err: err}
 		}
-		return Event{Type: EventPrefetchReady, RequestID: id, Response: result}
+		return Event{Type: EventPrefetchReady, RequestID: id, Response: result, origin: o}
 	})
 }
 
@@ -232,7 +209,7 @@ func (e *Engine) handlePrefetchAnswered(response *types.CompletionResponse) {
 	if response == nil {
 		return
 	}
-	o := origin{manual: p.manual, prefetched: true}
+	o := p.origin
 	if response.Completion == nil {
 		if response.CursorTarget != nil {
 			e.origin = o
@@ -311,7 +288,7 @@ func (e *Engine) showPrefetch() bool {
 	if response == nil || response.Completion == nil {
 		return false
 	}
-	o := origin{manual: e.prefetch.manual, prefetched: true}
+	o := e.prefetch.origin
 	e.prefetch = nil
 	return e.processCompletion(response, o) == completionShown
 }

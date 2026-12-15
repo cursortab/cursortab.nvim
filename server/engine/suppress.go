@@ -102,31 +102,6 @@ func (e *Engine) suppressForNoEdits() bool {
 	return !history.SkipHistory(e.doc.path) && !e.doc.modified
 }
 
-// suppressForDisabledScope returns the matched scope name if the cursor is
-// inside a treesitter scope listed in DisabledIn, or "" if not suppressed.
-func (e *Engine) suppressForDisabledScope() string {
-	if len(e.config.DisabledIn) == 0 {
-		return ""
-	}
-
-	scopes := e.cursorScopes()
-	if len(scopes) == 0 {
-		return ""
-	}
-
-	disabled := make(map[string]bool, len(e.config.DisabledIn))
-	for _, s := range e.config.DisabledIn {
-		disabled[s] = true
-	}
-
-	for _, scope := range scopes {
-		if disabled[scope] {
-			return scope
-		}
-	}
-	return ""
-}
-
 // suppressRejectedCompletionForStage returns true when the staged completion
 // is similar to one the user recently rejected in this file. Suppression is
 // always done at stage granularity because that's also how cache entries are

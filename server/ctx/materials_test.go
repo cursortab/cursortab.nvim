@@ -10,7 +10,7 @@ import (
 )
 
 type materialBuffer struct {
-	diagnostics *types.Diagnostics
+	diagnostics []*types.Diagnostic
 	related     []*types.RelatedFile
 	treesitter  *types.TreesitterContext
 	row         int
@@ -18,15 +18,15 @@ type materialBuffer struct {
 	maxSiblings int
 }
 
-func (b *materialBuffer) Diagnostics() *types.Diagnostics {
+func (b *materialBuffer) Diagnostics(context.Context) []*types.Diagnostic {
 	return b.diagnostics
 }
 
-func (b *materialBuffer) Related() []*types.RelatedFile {
+func (b *materialBuffer) Related(context.Context) []*types.RelatedFile {
 	return b.related
 }
 
-func (b *materialBuffer) TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext {
+func (b *materialBuffer) Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext {
 	b.row = row
 	b.col = col
 	b.maxSiblings = maxSiblings
@@ -43,11 +43,12 @@ func TestFileContextNeedsReportsMaterialInputs(t *testing.T) {
 }
 
 func TestDiagnosticsAndTreesitterCollectFromBuffer(t *testing.T) {
-	diagnostics := &types.Diagnostics{FilePath: "main.go"}
+	diagnostics := &types.Diagnostics{FilePath: "main.go", Items: []*types.Diagnostic{{Message: "unused variable"}}}
 	treesitter := &types.TreesitterContext{EnclosingSignature: "func main()"}
-	buffer := &materialBuffer{diagnostics: diagnostics, treesitter: treesitter}
+	buffer := &materialBuffer{diagnostics: diagnostics.Items, treesitter: treesitter}
 	input := ContextSourceInput{
 		Current: CurrentSnapshot{
+			File:   FileSnapshot{Path: "main.go"},
 			Cursor: CursorPosition{Row: 7, Col: 11},
 		},
 		Buffer: buffer,

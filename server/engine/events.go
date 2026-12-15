@@ -50,6 +50,7 @@ type Event struct {
 	Err       error
 	Editor    protocol.State // Editor events: the editor when it sent them
 
+	origin   origin                   // Context of the completed request or prefetch
 	timer    uint64                   // Timeouts: id of the timer that fired
 	settled  chan<- Snapshot          // eventSettle: receives the snapshot once settled
 	document *protocol.Document       // eventOpen
@@ -288,6 +289,7 @@ func (e *Engine) handleBackgroundEvent(event Event) bool {
 			}
 			return true
 		}
+		e.origin = event.origin
 		if event.Stream != nil {
 			e.startStream(event.Stream)
 			return true
@@ -319,6 +321,7 @@ func (e *Engine) handleBackgroundEvent(event Event) bool {
 			e.prefetch = nil
 			return true
 		}
+		p.origin = event.origin
 		e.handlePrefetchAnswered(event.Response)
 		return true
 	}

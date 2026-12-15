@@ -24,18 +24,18 @@ type Editor interface {
 }
 
 // Context answers the optional context queries of the frontend about the
-// current document. A query blocks until the frontend answers, and returns
-// nothing when it cannot.
+// current document. Request workers may query concurrently. Queries return
+// no data on cancellation or when the frontend cannot answer.
 type Context interface {
-	Diagnostics() []*types.Diagnostic
+	Diagnostics(context.Context) []*types.Diagnostic
 	// Symbols returns the syntax context around the position (1-indexed
 	// row, 0-indexed byte col).
-	Symbols(row, col, maxSiblings int) *types.TreesitterContext
+	Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext
 	// Scopes returns the syntax node types from the position to the root.
-	Scopes(row, col int) []string
+	Scopes(ctx context.Context, row, col int) []string
 	// Related returns the text the frontend relates to the current document,
 	// most relevant first.
-	Related() []*types.RelatedFile
+	Related(context.Context) []*types.RelatedFile
 }
 
 // Provider is the engine boundary for completion providers.
@@ -118,6 +118,9 @@ type origin struct {
 	// prefetched marks a completion a prefetch predicted before the user got
 	// there.
 	prefetched bool
+	// Editor context for metrics, collected once at request time.
+	scope          string
+	hasDiagnostics bool
 }
 
 // stagedCompletion is the completion being shown, split into stages that are
@@ -154,8 +157,7 @@ type activeStream struct {
 type prefetch struct {
 	id     uint64
 	cancel context.CancelFunc
-	// manual marks a prefetch that continues a completion the user asked for.
-	manual bool
+	origin
 	// applied is a stage the user accepted after the request was made, which
 	// its answer does not know about, and before the buffer lines it was
 	// applied to, which the answer is for.

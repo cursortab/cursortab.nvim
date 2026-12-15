@@ -29,7 +29,7 @@ var actionAbbrev = map[types.UserActionType]string{
 // completion shown again, after typing, a partial accept or the end of its
 // stream, keeps the metrics of its first show.
 func (e *Engine) recordMetricsShown(info *types.MetricsInfo) {
-	if !e.currentMetrics.ShownAt.IsZero() {
+	if e.metricSender == nil || !e.currentMetrics.ShownAt.IsZero() {
 		return
 	}
 	now := e.clock.Now()
@@ -167,10 +167,6 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 	editCount, predictedEditRatio, timeSinceLastEditMs := metricsDiffStatsFromSnapshot(fileContext, e.config.MaxDiffTokens)
 	typingSpeed := metricsTypingSpeed(fileContext.UserActions)
 	recentActions := metricsRecentActions(fileContext.UserActions)
-	hasDiagnostics := false
-	if diagnostics := e.diagnostics(); diagnostics != nil && len(diagnostics.Items) > 0 {
-		hasDiagnostics = true
-	}
 
 	stageIndex := 0
 	if e.staged != nil {
@@ -209,8 +205,8 @@ func (e *Engine) captureSnapshot() *metrics.Snapshot {
 		TimeSinceLastEditMs:    timeSinceLastEditMs,
 		TypingSpeed:            typingSpeed,
 		RecentActions:          recentActions,
-		HasDiagnostics:         hasDiagnostics,
-		TreesitterScope:        classifyScope(e.cursorScopes()),
+		HasDiagnostics:         e.origin.hasDiagnostics,
+		TreesitterScope:        e.origin.scope,
 		EditCount:              editCount,
 		PredictedEditRatio:     predictedEditRatio,
 		CompletionsSinceAccept: e.completionsSinceAccept,

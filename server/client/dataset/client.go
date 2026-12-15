@@ -18,7 +18,7 @@ const DefaultURL = "https://api.cursortab.com"
 // EventRequest is the payload sent to POST /events.
 type EventRequest struct {
 	DeviceID          string `json:"device_id"`
-	Editor            string `json:"editor"` // Name of the frontend, such as "neovim"
+	Frontend          string `json:"frontend"` // Name of the frontend, such as "neovim"
 	Outcome           string `json:"outcome"`
 	DisplayDurationMs int64  `json:"display_duration_ms"`
 	metrics.Snapshot

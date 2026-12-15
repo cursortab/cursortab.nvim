@@ -202,11 +202,11 @@ func (e *Engine) continueAsPrefetch(applied *text.Stage) {
 	e.prefetch = &prefetch{
 		id:      e.nextRequestID(),
 		cancel:  cancel,
-		manual:  e.origin.manual,
+		origin:  e.origin,
 		applied: applied,
 		before:  e.display.lines,
 	}
-	e.spawnPrefetch(req.ctx, cancel, func() (*types.CompletionResponse, error) {
+	e.spawnPrefetch(req.ctx, cancel, func(*origin) (*types.CompletionResponse, error) {
 		return drainStream(req.ctx, s.stream)
 	})
 }

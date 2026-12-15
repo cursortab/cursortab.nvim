@@ -216,6 +216,7 @@ type ProviderConfig struct {
 	Temperature       float64         // Sampling temperature
 	ContextSize       int             // Max tokens of the current file around the cursor
 	MaxTokens         int             // Max tokens to generate
+	MaxPromptBytes    int             // Sweep: entire serialized prompt; 0 for no limit
 	TopK              int             // Top-k sampling (used by some providers)
 	TopP              float64         // Top-p sampling (0 leaves the provider default)
 	CompletionPath    string          // API endpoint path (e.g., "/v1/completions")

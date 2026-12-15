@@ -1,9 +1,55 @@
 package engine
 
 import (
-	"cursortab/assert"
 	"testing"
+	"time"
+
+	"cursortab/assert"
 )
+
+func TestFirstEditInNewDocumentTriggersCompletion(t *testing.T) {
+	prov := newMockProvider()
+	h := newHarness(t, newMockBuffer(""), prov)
+	h.buf.Lines = []string{"word"}
+	h.send("text_changed")
+	h.buf.Lines = []string{"wor"}
+	h.send("text_changed")
+	assert.Equal(t, 1, prov.calls(), "single deletion suppressed")
+
+	h.buf.switchDocument = true
+	h.buf.Lines = []string{"next"}
+	h.send("text_changed")
+	assert.Equal(t, 2, prov.calls(), "new document starts a new typing sequence")
+}
+
+func TestDocumentTimersEndOnSwitch(t *testing.T) {
+	prov := newMockProvider()
+	h := newHarness(t, newMockBuffer("one"), prov, func(_ *Deps, c *Config) {
+		c.IdleCompletionDelay = time.Second
+		c.EditCommitDelay = time.Second
+	})
+	h.buf.Lines = []string{"two"}
+	h.post("text_changed")
+	h.buf.switchDocument = true
+	h.buf.Lines = []string{"three"}
+	h.send("open")
+	h.buf.Lines = []string{"four"}
+	h.send("open")
+	h.clock.Advance(time.Second)
+	h.settle()
+	assert.Equal(t, 0, prov.calls(), "no completion from previous timers")
+	assert.Len(t, 0, h.history.Diffs("test.go"), "no edit committed by previous timer")
+}
+
+func TestNewDocumentAtSamePathStartsFreshHistory(t *testing.T) {
+	h := newHarness(t, newMockBuffer("one"), newMockProvider())
+	h.buf.Lines = []string{"two"}
+	h.send("insert_leave")
+	assert.Len(t, 1, h.history.Diffs("test.go"), "recorded edit")
+	h.buf.switchDocument = true
+	h.send("open")
+	assert.Len(t, 0, h.history.Diffs("test.go"), "same text in another document")
+}
 
 func TestRelativeToWorkspace(t *testing.T) {
 	tests := []struct {

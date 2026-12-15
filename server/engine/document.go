@@ -68,10 +68,18 @@ func (e *Engine) open(d protocol.Document) {
 	}
 	path := relativeToWorkspace(d.Path, d.Workspace)
 	if d.Doc != e.doc.id {
-		e.cancelRequest()
-		e.cancelPrefetch()
+		e.cancelDocumentWork()
 		e.toIdle(metrics.EventIgnored)
+		e.lastStream = StreamProgress{}
+		e.userActions = nil
 		e.lastBufferSize = -1
+		e.lastCursorOffset = -1
+		// A frontend may reuse a name for successive documents, even
+		// when their initial text is identical.
+		if e.doc.id != "" && path == e.doc.path {
+			e.history.Synced(path, lines)
+			e.forgetRejectedCompletions(path)
+		}
 		e.doc = document{id: d.Doc, row: 1}
 		e.history.Open(path, lines, e.clock.Now().UnixNano())
 	} else {

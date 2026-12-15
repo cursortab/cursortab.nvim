@@ -273,13 +273,17 @@ func (e *Engine) spawn(what string, failed Event, work func() Event) {
 	}()
 }
 
-func (e *Engine) shutdown() {
-	logger.Info("stopping engine...")
+func (e *Engine) cancelDocumentWork() {
 	e.cancelRequest()
 	e.cancelPrefetch()
 	e.idleTimer.stop()
 	e.textChangeTimer.stop()
 	e.commitTimer.stop()
+}
+
+func (e *Engine) shutdown() {
+	logger.Info("stopping engine...")
+	e.cancelDocumentWork()
 	// The editor may be gone, so the UI is left to it; the outcome of a
 	// shown completion still goes out before the queue closes.
 	e.sendMetric(metrics.EventIgnored)

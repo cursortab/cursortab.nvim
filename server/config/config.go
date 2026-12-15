@@ -44,8 +44,9 @@ type Provider struct {
 	APIKey               string                `json:"api_key,omitempty"` // Read by the frontend from the environment
 	Model                string                `json:"model"`
 	Temperature          float64               `json:"temperature"`
-	ContextSize          int                   `json:"context_size"` // Max tokens of the current file around the cursor; 0 for the types that ignore it
-	MaxTokens            int                   `json:"max_tokens"`   // Max tokens to generate
+	ContextSize          int                   `json:"context_size"`     // Max tokens of the current file around the cursor; 0 for the types that ignore it
+	MaxTokens            int                   `json:"max_tokens"`       // Max tokens to generate
+	MaxPromptBytes       int                   `json:"max_prompt_bytes"` // Sweep: entire serialized prompt; 0 for no limit
 	TopK                 int                   `json:"top_k"`
 	TopP                 float64               `json:"top_p"`              // 0 leaves the provider default
 	CompletionTimeout    int                   `json:"completion_timeout"` // in milliseconds
@@ -194,6 +195,8 @@ func (c *Session) Validate() error {
 		{c.Provider.Temperature < 0, "provider.temperature", c.Provider.Temperature, "must be >= 0"},
 		{windowedProviders[types.ProviderType(c.Provider.Type)] && c.Provider.ContextSize <= 0, "provider.context_size", c.Provider.ContextSize, "must be > 0"},
 		{c.Provider.MaxTokens < 1, "provider.max_tokens", c.Provider.MaxTokens, "must be > 0"},
+		{c.Provider.MaxPromptBytes < 0, "provider.max_prompt_bytes", c.Provider.MaxPromptBytes, "must be >= 0"},
+		{c.Provider.MaxPromptBytes > 0 && c.Provider.Type != string(types.ProviderTypeSweep), "provider.max_prompt_bytes", c.Provider.MaxPromptBytes, "only applies to sweep"},
 		{c.Provider.TopK < 0, "provider.top_k", c.Provider.TopK, "must be >= 0"},
 		{c.Provider.TopP < 0 || c.Provider.TopP > 1, "provider.top_p", c.Provider.TopP, "must be between 0 and 1"},
 		{c.Provider.CompletionTimeout < 0, "provider.completion_timeout", c.Provider.CompletionTimeout, "must be >= 0"},
@@ -227,6 +230,7 @@ func (p Provider) ProviderConfig(version string) *types.ProviderConfig {
 		Temperature:       p.Temperature,
 		ContextSize:       p.ContextSize,
 		MaxTokens:         p.MaxTokens,
+		MaxPromptBytes:    p.MaxPromptBytes,
 		TopK:              p.TopK,
 		TopP:              p.TopP,
 		CompletionPath:    p.CompletionPath,

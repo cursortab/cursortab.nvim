@@ -81,6 +81,13 @@ func TestRejectedCompletionIsSuppressed(t *testing.T) {
 			shown:      true,
 		},
 		{
+			name:  "another document with the same path and text",
+			lines: []string{"hello"}, row: 1, col: 5,
+			completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},
+			between:    func(h *harness) { h.buf.switchDocument = true },
+			shown:      true,
+		},
+		{
 			name:  "after the rejection expired",
 			lines: []string{"hello"}, row: 1, col: 5,
 			completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},

@@ -85,7 +85,10 @@ it in full with the `document/open` notification:
 
 It sends it when the user enters a document, when its path, language or
 workspace changes, and when the server asks for it. Opening another document
-drops what the server shows and computes for the previous one.
+drops what the server shows and computes for the previous one, including its
+pending timers and typing sequence. Switching directly to another document ID
+at the same path starts fresh edit and rejection history, even with identical
+text.
 
 Each change of the text of the current document follows as a `document/change`
 notification `{doc, version, changes}`, where `changes` are text edits. `version`

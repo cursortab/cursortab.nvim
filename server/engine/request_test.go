@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -12,6 +13,76 @@ import (
 	"cursortab/protocol"
 	"cursortab/types"
 )
+
+type slowContext struct {
+	noContext
+	started  chan struct{}
+	canceled chan error
+}
+
+func (s *slowContext) Related(ctx context.Context) []*types.RelatedFile {
+	close(s.started)
+	<-ctx.Done()
+	s.canceled <- ctx.Err()
+	return nil
+}
+
+func TestSwitchCancelsContextCollection(t *testing.T) {
+	reader := &slowContext{started: make(chan struct{}), canceled: make(chan error, 1)}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.RecentFiles{}}
+	h := newHarness(t, newMockBuffer(), prov, func(d *Deps, _ *Config) { d.Context = reader })
+	h.post("trigger_completion")
+	select {
+	case <-reader.started:
+	case <-time.After(time.Second):
+		t.Fatal("context request did not start")
+	}
+	h.buf.switchDocument = true
+	h.send("open")
+	select {
+	case err := <-reader.canceled:
+		assert.Equal(t, context.Canceled, err, "switch cancels the lookup before its deadline")
+	case <-time.After(time.Second):
+		t.Fatal("context request still pending")
+	}
+	assert.Equal(t, 0, prov.calls(), "superseded request never reaches provider")
+}
+
+func TestSlowContextDoesNotPreventCompletion(t *testing.T) {
+	reader := &slowContext{started: make(chan struct{}), canceled: make(chan error, 1)}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.RecentFiles{}}
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}})
+	h := newHarness(t, newMockBuffer("hello"), prov, func(d *Deps, _ *Config) { d.Context = reader })
+
+	snapshot := h.send("trigger_completion")
+	assert.Equal(t, "HasCompletion", snapshot.State, "provider can answer without related files")
+	assert.Equal(t, context.DeadlineExceeded, <-reader.canceled, "lookup has its own deadline")
+}
+
+func TestScopeGateAndMetricsUseRequestContext(t *testing.T) {
+	buf := newMockBuffer("hello")
+	buf.scopes = []string{"comment"}
+	buf.diagnostics = []*types.Diagnostic{{Message: "unused variable"}}
+	sender := &recordingSender{}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.Diagnostics{}}
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}})
+	h := newHarness(t, buf, prov, func(d *Deps, c *Config) {
+		d.Metrics = sender
+		c.DisabledIn = []string{"comment"}
+	})
+	h.send("text_changed")
+	assert.Equal(t, 0, prov.calls(), "automatic requests respect the disabled scope")
+	h.send("trigger_completion")
+	assert.True(t, buf.isShown(), "manual completion bypasses scope gate")
+	assert.Equal(t, 1, buf.diagnosticsCalls, "display reuses the request diagnostics")
+	waitFor(t, func() bool { return sender.find(metrics.EventShown) != nil }, "shown metric")
+	snapshot := sender.find(metrics.EventShown).Snapshot
+	assert.True(t, snapshot.HasDiagnostics, "request diagnostics")
+	assert.Equal(t, "comment", snapshot.TreesitterScope, "request scope")
+}
 
 func TestRequestErrorReturnsToIdle(t *testing.T) {
 	prov := newMockProvider()

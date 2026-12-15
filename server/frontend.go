@@ -33,11 +33,14 @@ func (f *frontend) notify(method string, params any) {
 }
 
 // call sends a request and waits for its answer at most contextTimeout.
-func (f *frontend) call(method string, params, result any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), contextTimeout)
+func (f *frontend) call(parent context.Context, method string, params, result any) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, contextTimeout)
 	defer cancel()
 	err := f.conn.Call(ctx, method, params, result)
-	if err != nil && !errors.Is(err, jsonrpc.ErrClosed) {
+	if err != nil && parent.Err() == nil && !errors.Is(err, jsonrpc.ErrClosed) {
 		logger.Error("%s: %v", method, err)
 	}
 	return err
@@ -61,12 +64,12 @@ func position(row, col int) protocol.Position {
 	return protocol.Position{Line: row - 1, Col: col}
 }
 
-func (f *frontend) Diagnostics() []*types.Diagnostic {
+func (f *frontend) Diagnostics(ctx context.Context) []*types.Diagnostic {
 	if !f.capabilities.Diagnostics {
 		return nil
 	}
 	var diagnostics []protocol.Diagnostic
-	if f.call(protocol.MethodDiagnostics, nil, &diagnostics) != nil {
+	if f.call(ctx, protocol.MethodDiagnostics, nil, &diagnostics) != nil {
 		return nil
 	}
 	items := make([]*types.Diagnostic, 0, len(diagnostics))
@@ -89,13 +92,13 @@ func (f *frontend) Diagnostics() []*types.Diagnostic {
 	return items
 }
 
-func (f *frontend) Symbols(row, col, maxSiblings int) *types.TreesitterContext {
+func (f *frontend) Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext {
 	if !f.capabilities.Syntax {
 		return nil
 	}
 	var symbols *protocol.Symbols
 	params := protocol.SymbolsParams{Position: position(row, col), MaxSiblings: maxSiblings}
-	if f.call(protocol.MethodSymbols, params, &symbols) != nil || symbols == nil {
+	if f.call(ctx, protocol.MethodSymbols, params, &symbols) != nil || symbols == nil {
 		return nil
 	}
 	result := &types.TreesitterContext{EnclosingSignature: symbols.EnclosingSignature, Imports: symbols.Imports}
@@ -111,12 +114,12 @@ func (f *frontend) Symbols(row, col, maxSiblings int) *types.TreesitterContext {
 	return result
 }
 
-func (f *frontend) Related() []*types.RelatedFile {
+func (f *frontend) Related(ctx context.Context) []*types.RelatedFile {
 	if !f.capabilities.Related {
 		return nil
 	}
 	var related []protocol.RelatedFile
-	if f.call(protocol.MethodRelated, nil, &related) != nil {
+	if f.call(ctx, protocol.MethodRelated, nil, &related) != nil {
 		return nil
 	}
 	files := make([]*types.RelatedFile, 0, len(related))
@@ -128,12 +131,12 @@ func (f *frontend) Related() []*types.RelatedFile {
 	return files
 }
 
-func (f *frontend) Scopes(row, col int) []string {
+func (f *frontend) Scopes(ctx context.Context, row, col int) []string {
 	if !f.capabilities.Syntax {
 		return nil
 	}
 	var scopes []string
-	if f.call(protocol.MethodScopes, position(row, col), &scopes) != nil {
+	if f.call(ctx, protocol.MethodScopes, position(row, col), &scopes) != nil {
 		return nil
 	}
 	return scopes
@@ -154,7 +157,7 @@ func (f *frontend) NextEdits(ctx context.Context, focus bool) (json.RawMessage, 
 
 func (f *frontend) GetWindsurfInfo() (*windsurf.Info, error) {
 	var info protocol.WindsurfInfo
-	if err := f.call(protocol.MethodWindsurfInfo, nil, &info); err != nil {
+	if err := f.call(context.Background(), protocol.MethodWindsurfInfo, nil, &info); err != nil {
 		return nil, err
 	}
 	if !info.Healthy {

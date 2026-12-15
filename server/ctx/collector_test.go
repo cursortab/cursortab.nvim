@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"cursortab/assert"
 )
@@ -71,19 +70,18 @@ func TestCollectWrapsMaterialError(t *testing.T) {
 	assert.True(t, errors.Is(err, sourceErr), "wrapped source error")
 }
 
-func TestCollectPassesSharedTimeoutToCooperativeMaterial(t *testing.T) {
-	start := time.Now()
-	_, err := Collect(context.Background(), ContextSourceInput{}, Materials{
+func TestCollectPassesCancellationToCooperativeMaterial(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := Collect(parent, ContextSourceInput{}, Materials{
 		testMaterial{
 			name: "slow",
 			collectFn: func(ctx context.Context, _ ContextSourceInput) (material, error) {
-				<-ctx.Done()
+				cancel()
 				return nil, ctx.Err()
 			},
 		},
 	})
 
-	assert.Error(t, err, "timeout")
-	assert.Contains(t, err.Error(), context.DeadlineExceeded.Error(), "deadline error")
-	assert.Less(t, int(time.Since(start)), int(time.Second), "timeout bounded")
+	assert.True(t, errors.Is(err, context.Canceled), "collector received cancellation")
 }

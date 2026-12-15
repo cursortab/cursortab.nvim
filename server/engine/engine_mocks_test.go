@@ -24,6 +24,7 @@ type mockBuffer struct {
 	protocoltest.Frontend
 	diagnostics []*types.Diagnostic
 	treesitter  *types.TreesitterContext
+	scopes      []string
 	// switchDocument makes the next post open another document.
 	switchDocument bool
 	// hidden makes the frontend fail to show what the engine shows, as when
@@ -101,23 +102,23 @@ func (b *mockBuffer) displayCount() int {
 	return b.displays
 }
 
-func (b *mockBuffer) Diagnostics() []*types.Diagnostic {
+func (b *mockBuffer) Diagnostics(context.Context) []*types.Diagnostic {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.diagnosticsCalls++
 	return b.diagnostics
 }
 
-func (b *mockBuffer) Symbols(row, col, maxSiblings int) *types.TreesitterContext {
+func (b *mockBuffer) Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.treesitterCalls++
 	return b.treesitter
 }
 
-func (b *mockBuffer) Scopes(row, col int) []string { return nil }
+func (b *mockBuffer) Scopes(context.Context, int, int) []string { return b.scopes }
 
-func (b *mockBuffer) Related() []*types.RelatedFile { return nil }
+func (b *mockBuffer) Related(context.Context) []*types.RelatedFile { return nil }
 
 // sync sends the engine what changed of the document, after switching to
 // another document when asked.

@@ -9,14 +9,13 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"time"
 
-	"cursortab/buffer"
 	"cursortab/history"
 	"cursortab/logger"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
 
@@ -47,26 +46,25 @@ func (systemClock) Now() time.Time {
 // Deps are the collaborators of an engine.
 type Deps struct {
 	Provider Provider
-	Buffer   Buffer
-	Clock    Clock
+	Editor   Editor
+	// Context is optional; without it the engine has no editor context.
+	Context Context
+	Clock   Clock
 	// History is optional; a new store is used when nil.
 	History *history.Store
 	// Metrics is an optional extra sender, combined with the provider when
 	// the provider also sends metrics.
 	Metrics metrics.Sender
-	// StateNotifier is optional. It receives engine status changes on the
-	// engine goroutine and must not block.
-	StateNotifier func(types.EngineStatus)
 }
 
 type Engine struct {
-	provider      Provider
-	buffer        Buffer
-	history       *history.Store
-	clock         Clock
-	config        Config
-	stateNotifier func(types.EngineStatus)
-	lastNotified  types.EngineStatus
+	provider     Provider
+	editor       Editor
+	context      Context
+	history      *history.Store
+	clock        Clock
+	config       Config
+	lastNotified protocol.Status // The zero Status before the first one
 
 	// ctx is the engine lifetime. Requests derive from it; Close cancels it.
 	ctx    context.Context
@@ -82,12 +80,13 @@ type Engine struct {
 	done      chan struct{}
 
 	state state
-	// mode is the editor mode the last editor event reported, as
-	// nvim_get_mode() does.
-	mode string
+	// mode is the editor mode the last editor event reported.
+	mode protocol.Mode
+	doc  document
 
 	idleTimer       engineTimer
 	textChangeTimer engineTimer
+	commitTimer     engineTimer
 	lastTimerID     uint64
 
 	// In-flight work. A request lives only in the PendingCompletion and
@@ -108,14 +107,17 @@ type Engine struct {
 	origin        origin
 	display       displayedCompletion
 	lastDisplayID int
-	cursorTarget  *types.CursorPredictionTarget
-	staged        *stagedCompletion
+	// displaySent records a show or clear sent since it was reset, for
+	// answerAccept.
+	displaySent  bool
+	cursorTarget *types.CursorPredictionTarget
+	staged       *stagedCompletion
 
 	rejectedCompletions map[string][]*rejectedCompletion
 
 	// User action tracking for RecentUserActions
 	userActions      []*types.UserAction // Last defaultMaxUserActions actions
-	lastBufferSize   int                 // Bytes at the last text change, -1 before the first
+	lastBufferSize   int                 // Bytes at the last text change, -1 before the first of the document
 	lastCursorOffset int                 // For cursor movement detection
 
 	// Metrics tracking (engine owns state, provider implements Sender)
@@ -134,11 +136,11 @@ func New(deps Deps, config Config) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
 		provider:            deps.Provider,
-		buffer:              deps.Buffer,
+		editor:              deps.Editor,
+		context:             deps.Context,
 		history:             deps.History,
 		clock:               deps.Clock,
 		config:              config,
-		stateNotifier:       deps.StateNotifier,
 		ctx:                 ctx,
 		cancel:              cancel,
 		events:              make(chan Event, 100),
@@ -149,6 +151,9 @@ func New(deps Deps, config Config) *Engine {
 	}
 	if e.history == nil {
 		e.history = history.NewStore(defaultMaxRecentSnapshots)
+	}
+	if e.context == nil {
+		e.context = noContext{}
 	}
 
 	var providerSender metrics.Sender
@@ -186,7 +191,6 @@ func (e *Engine) Run() {
 		go e.metricsWorker()
 	}
 	logger.Info("engine started")
-	e.notifyStateChange(true)
 
 	for {
 		var lines <-chan string
@@ -251,7 +255,7 @@ func (e *Engine) safely(what string, f func()) {
 	defer recoverPanic(what, func() {
 		defer recoverPanic("recovery", nil)
 		e.reject(metrics.EventDiscarded)
-		e.notifyStateChange(false)
+		e.notifyStateChange()
 		e.releaseSettled()
 	})
 	f()
@@ -269,29 +273,45 @@ func (e *Engine) spawn(what string, failed Event, work func() Event) {
 	}()
 }
 
-func (e *Engine) shutdown() {
-	logger.Info("stopping engine...")
+func (e *Engine) cancelDocumentWork() {
 	e.cancelRequest()
 	e.cancelPrefetch()
 	e.idleTimer.stop()
 	e.textChangeTimer.stop()
+	e.commitTimer.stop()
+}
+
+func (e *Engine) shutdown() {
+	logger.Info("stopping engine...")
+	e.cancelDocumentWork()
 	// The editor may be gone, so the UI is left to it; the outcome of a
 	// shown completion still goes out before the queue closes.
 	e.sendMetric(metrics.EventIgnored)
 	e.resetCompletion()
-	e.notifyStateChange(false)
+	e.notifyStateChange()
 	if e.metricsCh != nil {
 		close(e.metricsCh)
 	}
 	logger.Info("engine stopped")
 }
 
-// HandleEditorEvent queues a known editor event with the state of the editor
-// when it sent it. Safe to call from any goroutine; events after Close are
-// dropped.
-func (e *Engine) HandleEditorEvent(event string, editor buffer.EditorState) {
-	if eventType := EventTypeFromString(event); eventType != "" {
-		e.send(Event{Type: eventType, Editor: editor})
+// The messages of the frontend are queued in the order they come. Safe to
+// call from any goroutine; messages after Close are dropped.
+
+// Open queues the current document, sent in full.
+func (e *Engine) Open(d protocol.Document) {
+	e.send(Event{Type: eventOpen, document: &d})
+}
+
+// Change queues a change of the current document.
+func (e *Engine) Change(c protocol.DocumentChange) {
+	e.send(Event{Type: eventChange, change: &c})
+}
+
+// HandleEvent queues an event of the frontend. Unknown events are dropped.
+func (e *Engine) HandleEvent(event protocol.Event) {
+	if eventType := EventTypeFromString(event.Type); eventType != "" {
+		e.send(Event{Type: eventType, Editor: event.State})
 	}
 }
 
@@ -305,18 +325,16 @@ func (e *Engine) send(event Event) {
 
 // notifyStateChange publishes a coherent status snapshot after an event,
 // rather than intermediate states during cancellation, replacement, or
-// acceptance. force publishes even an unchanged status.
-func (e *Engine) notifyStateChange(force bool) {
-	if e.stateNotifier == nil {
-		return
-	}
-	status := types.EngineStatus{
+// acceptance. The first one is published after the first message the engine
+// handles, so that nothing reaches the frontend before it sent a message.
+func (e *Engine) notifyStateChange() {
+	status := protocol.Status{
 		State:   e.state.String(),
 		Pending: e.request != nil || e.prefetchInFlight(),
 	}
-	if force || status != e.lastNotified {
+	if status != e.lastNotified {
 		e.lastNotified = status
-		e.stateNotifier(status)
+		e.editor.Status(status)
 	}
 }
 
@@ -325,10 +343,35 @@ func (e *Engine) notifyStateChange(force bool) {
 // outcome. In-flight work is left to the caller.
 func (e *Engine) toIdle(outcome metrics.EventType) {
 	if e.state != stateIdle {
-		e.buffer.ClearUI()
+		e.sendClear()
 	}
 	e.sendMetric(outcome)
 	e.resetCompletion()
+}
+
+// sendShow shows the display.
+func (e *Engine) sendShow() {
+	e.displaySent = true
+	e.editor.Show(e.display.show)
+}
+
+func (e *Engine) sendClear() {
+	e.displaySent = true
+	e.editor.Clear()
+}
+
+// answerAccept makes sure the frontend hears back from an accept or partial
+// accept event, which it waits for to take its next accept: what the engine
+// displays, or a clear, when handling it sent neither.
+func (e *Engine) answerAccept() {
+	if e.displaySent {
+		return
+	}
+	if e.display.show.ID != 0 {
+		e.sendShow()
+		return
+	}
+	e.sendClear()
 }
 
 // resetCompletion drops the completion state, without touching the editor.
@@ -368,7 +411,7 @@ func (e *Engine) cancelRequest() {
 // setMode records the editor mode. Entering a mode with completions off
 // stops the timers and drops what started on its own: a request, stream,
 // completion or prefetch. What the user asked for stays.
-func (e *Engine) setMode(mode string) {
+func (e *Engine) setMode(mode protocol.Mode) {
 	wasEnabled := e.modeEnabled()
 	e.mode = mode
 	if !wasEnabled || e.modeEnabled() {
@@ -417,6 +460,17 @@ func (e *Engine) startTextChangeTimer() {
 	e.startTimer(&e.textChangeTimer, e.config.TextChangeDebounce, EventTextChangeTimeout)
 }
 
+func (e *Engine) startCommitTimer() {
+	e.startTimer(&e.commitTimer, e.config.EditCommitDelay, EventCommitTimeout)
+}
+
+// commitUserEdits adds the edits of the user since the last commit to the
+// history.
+func (e *Engine) commitUserEdits() {
+	e.commitTimer.stop()
+	e.history.CommitUserEdits(e.doc.path, e.doc.lines, e.clock.Now().UnixNano())
+}
+
 // startTimer (re)starts t to send eventType after delay. A negative delay
 // disables the timer, as do modes with completions turned off.
 func (e *Engine) startTimer(t *engineTimer, delay time.Duration, eventType EventType) {
@@ -432,16 +486,10 @@ func (e *Engine) startTimer(t *engineTimer, delay time.Duration, eventType Event
 
 // modeEnabled reports whether completions are on in the current mode.
 func (e *Engine) modeEnabled() bool {
-	if insertMode(e.mode) {
+	if e.mode == protocol.ModeInsert {
 		return e.config.CompleteInInsert
 	}
 	return e.config.CompleteInNormal
-}
-
-// insertMode reports whether mode, as nvim_get_mode() reports it, is Insert
-// or Replace mode, also while it runs a Normal mode command (CTRL-O).
-func insertMode(mode string) bool {
-	return strings.HasPrefix(mode, "i") || strings.HasPrefix(mode, "R") || strings.HasPrefix(mode, "ni")
 }
 
 // recordUserAction adds an action to the ring buffer, evicting oldest if full
@@ -452,41 +500,41 @@ func (e *Engine) recordUserAction(action *types.UserAction) {
 	e.userActions = append(e.userActions, action)
 }
 
-// recordTextChangeAction classifies and records a text change from the
-// buffer size the editor sent with it, since the synced lines may be older
-// than the change.
-func (e *Engine) recordTextChangeAction(pos buffer.EditorState) {
-	lastSize := e.lastBufferSize
-	e.lastBufferSize = pos.Size
+// recordTextChangeAction classifies and records a text change by the size of
+// the document before and after it.
+func (e *Engine) recordTextChangeAction() {
+	lastSize, size := e.lastBufferSize, e.doc.size()
+	e.lastBufferSize = size
 	if lastSize < 0 {
 		return
 	}
-	actionType := classifySizeChange(lastSize, pos.Size)
+	actionType := classifySizeChange(lastSize, size)
 	if actionType == "" {
 		return
 	}
 	e.recordUserAction(&types.UserAction{
 		ActionType:  actionType,
-		FilePath:    e.buffer.Path(),
-		LineNumber:  pos.Row,
-		Offset:      pos.Offset,
+		FilePath:    e.doc.path,
+		LineNumber:  e.doc.row,
+		Offset:      e.doc.offset(),
 		TimestampMs: e.clock.Now().UnixMilli(),
 	})
 }
 
 // recordCursorMovementAction records a cursor movement if position changed
-func (e *Engine) recordCursorMovementAction(pos buffer.EditorState) {
-	if pos.Offset == e.lastCursorOffset {
+func (e *Engine) recordCursorMovementAction() {
+	offset := e.doc.offset()
+	if offset == e.lastCursorOffset {
 		return
 	}
 	e.recordUserAction(&types.UserAction{
 		ActionType:  types.ActionCursorMovement,
-		FilePath:    e.buffer.Path(),
-		LineNumber:  pos.Row,
-		Offset:      pos.Offset,
+		FilePath:    e.doc.path,
+		LineNumber:  e.doc.row,
+		Offset:      offset,
 		TimestampMs: e.clock.Now().UnixMilli(),
 	})
-	e.lastCursorOffset = pos.Offset
+	e.lastCursorOffset = offset
 }
 
 // classifySizeChange determines the action type of an edit from the buffer

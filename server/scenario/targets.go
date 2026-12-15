@@ -1,13 +1,12 @@
 package scenario
 
 import (
-	_ "embed"
 	"encoding/json"
+	"fmt"
 	"os"
-	"sync"
 
 	mercuryclient "cursortab/client/mercuryapi"
-	"cursortab/types"
+	"cursortab/config"
 )
 
 // DefaultTargets returns the built-in target definitions. Targets that need
@@ -34,7 +33,7 @@ func DefaultTargets() map[string]Target {
 var qwenFIMTokens = map[string]string{"prefix": "<|fim_prefix|>", "suffix": "<|fim_suffix|>", "middle": "<|fim_middle|>"}
 
 // userConfig is the provider config that the user of t writes in the
-// plugin setup. The fim targets run Qwen models.
+// setup of the plugin. The fim targets run Qwen models.
 func (t Target) userConfig() map[string]any {
 	cfg := map[string]any{"type": t.Type, "model": t.Model}
 	if t.Type == "fim" {
@@ -43,33 +42,16 @@ func (t Target) userConfig() map[string]any {
 	return cfg
 }
 
-// pluginProvider is the provider config that the plugin derives from the
-// user config of a target, the provider table of
-// require("cursortab.config").setup(). context_size is absent for the
-// providers that ignore it.
-type pluginProvider struct {
-	URL               string                `json:"url"`
-	Temperature       float64               `json:"temperature"`
-	ContextSize       int                   `json:"context_size,omitempty"`
-	MaxTokens         int                   `json:"max_tokens"`
-	TopK              int                   `json:"top_k"`
-	TopP              float64               `json:"top_p"`
-	CompletionTimeout int                   `json:"completion_timeout"`
-	CompletionPath    string                `json:"completion_path"`
-	FIMTokens         *types.FIMTokenConfig `json:"fim_tokens,omitempty"`
-	// MaxDiffHistoryTokens bounds the edit history, which the engine collects.
-	MaxDiffHistoryTokens int `json:"max_diff_history_tokens"`
+// sessionConfig is the session config that the user of t runs, so that the
+// eval scores a configuration users run.
+func (t Target) sessionConfig() (config.Session, error) {
+	raw, err := json.Marshal(map[string]any{"provider": t.userConfig()})
+	if err != nil {
+		return config.Session{}, err
+	}
+	session, err := config.Parse(raw)
+	if err != nil {
+		return session, fmt.Errorf("scenario: target %q: %w", t.Name, err)
+	}
+	return session, nil
 }
-
-// targetConfigsJSON holds the pluginProvider of every target by name.
-// TestTargetConfigsMatchThePlugin checks it against the plugin, and with
-// -update writes it.
-//
-//go:embed target_configs.json
-var targetConfigsJSON []byte
-
-var targetConfigs = sync.OnceValues(func() (map[string]pluginProvider, error) {
-	var configs map[string]pluginProvider
-	err := json.Unmarshal(targetConfigsJSON, &configs)
-	return configs, err
-})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,16 @@ func TestZeta21Parse(t *testing.T) {
 	abc := stateForLines([]string{"a", "b", "c"}, 2)
 	empty := &types.CompletionResponse{}
 
+	// The first block ends with a blank line, before the second block.
+	point := []string{
+		"package main", "", "import \"fmt\"", "", "type Point struct {", "\tX, Y int Z,", "}", "",
+		"func (p Point) Add(q Point) Point {", "", "}", "",
+		"func (p Point) Sub(q Point) Point {", "\treturn Point{X: p.X - q.X, Y: p.Y - q.Y}", "}", "",
+		"func main() {", "\tfmt.Println(Point{1, 2}.Add(Point{3, 4}))", "}",
+	}
+	pointEdited := slices.Clone(point[:8])
+	pointEdited[5] = "\tX, Y, Z int"
+
 	tests := []struct {
 		name   string
 		state  *provider.RequestState
@@ -102,6 +113,27 @@ func TestZeta21Parse(t *testing.T) {
 			want: &types.CompletionResponse{
 				Completion:   &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"first", "new", "last"}},
 				CursorTarget: &types.CursorPredictionTarget{LineNumber: 2, ShouldRetrigger: true},
+			},
+		},
+		{
+			name:   "keeps a blank line that ends the span",
+			state:  stateForLines(point, 6),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(pointEdited, "\n") + "\n<|marker_2|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 8, Lines: pointEdited}},
+		},
+		{
+			name:   "keeps a span of one blank line",
+			state:  stateForLines(point, 6),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n\n<|marker_2|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 8, Lines: []string{""}}},
+		},
+		{
+			name:   "maps a cursor marker after the span to its last line",
+			state:  stateForLines(point, 6),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(pointEdited, "\n") + "\n" + cursorMarker + "\n<|marker_2|>"},
+			want: &types.CompletionResponse{
+				Completion:   &types.Completion{StartLine: 1, EndLineInc: 8, Lines: pointEdited},
+				CursorTarget: &types.CursorPredictionTarget{LineNumber: 8, ShouldRetrigger: true},
 			},
 		},
 		{"a repeated marker is NO_EDITS", abc, openai.CompletionResult{Text: "<|marker_1|><|marker_1|>"}, empty},

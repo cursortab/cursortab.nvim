@@ -14,16 +14,20 @@ type Diagnostics struct {
 	Data *types.Diagnostics
 }
 
-func (Diagnostics) collect(_ context.Context, input ContextSourceInput) (material, error) {
-	return Diagnostics{Data: input.Buffer.Diagnostics()}, nil
+func (Diagnostics) collect(ctx context.Context, input ContextSourceInput) (material, error) {
+	items := input.Buffer.Diagnostics(ctx)
+	if len(items) == 0 {
+		return Diagnostics{}, nil
+	}
+	return Diagnostics{Data: &types.Diagnostics{FilePath: input.Current.File.Path, Items: items}}, nil
 }
 
 type Treesitter struct {
 	Data *types.TreesitterContext
 }
 
-func (Treesitter) collect(_ context.Context, input ContextSourceInput) (material, error) {
-	return Treesitter{Data: input.Buffer.TreesitterSymbols(input.Current.Cursor.Row, input.Current.Cursor.Col, input.Limits.MaxSiblings)}, nil
+func (Treesitter) collect(ctx context.Context, input ContextSourceInput) (material, error) {
+	return Treesitter{Data: input.Buffer.Symbols(ctx, input.Current.Cursor.Row, input.Current.Cursor.Col, input.Limits.MaxSiblings)}, nil
 }
 
 type GitDiff struct {
@@ -65,8 +69,20 @@ type RecentFiles struct {
 	Files []*types.RecentBufferSnapshot
 }
 
-func (RecentFiles) collect(_ context.Context, input ContextSourceInput) (material, error) {
+// The related files of the frontend come first, as just accessed, then the
+// recent files of the editor, most recent first, up to the limit in all.
+func (RecentFiles) collect(ctx context.Context, input ContextSourceInput) (material, error) {
 	result := RecentFiles{}
+	for _, file := range input.Buffer.Related(ctx) {
+		if input.Limits.MaxRecentSnapshots > 0 && len(result.Files) >= input.Limits.MaxRecentSnapshots {
+			break
+		}
+		result.Files = append(result.Files, &types.RecentBufferSnapshot{
+			FilePath:    file.Path,
+			Lines:       slices.Clone(file.Lines),
+			TimestampMs: input.Snapshot.NowNs / 1e6,
+		})
+	}
 	for _, file := range input.Snapshot.RecentFiles {
 		if input.Limits.MaxRecentSnapshots > 0 && len(result.Files) >= input.Limits.MaxRecentSnapshots {
 			break

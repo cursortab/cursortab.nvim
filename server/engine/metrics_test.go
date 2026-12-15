@@ -21,11 +21,11 @@ func TestCompletionOutcome(t *testing.T) {
 		{"tab", func(h *harness) { h.send("accept") }, metrics.EventAccepted},
 		{"esc", func(h *harness) { h.send("esc") }, metrics.EventRejected},
 		{"typing that differs", func(h *harness) {
-			h.buf.lines, h.buf.col = []string{line + ")"}, len(line)+1
+			h.buf.Lines, h.buf.Col = []string{line + ")"}, len(line)+1
 			h.send("text_changed")
 		}, metrics.EventTypedOver},
 		{"typing the whole completion", func(h *harness) {
-			h.buf.lines, h.buf.col = []string{full}, len(full)
+			h.buf.Lines, h.buf.Col = []string{full}, len(full)
 			h.send("text_changed")
 		}, metrics.EventTypedThrough},
 		{"cursor moved", func(h *harness) { h.send("cursor_moved") }, metrics.EventIgnored},
@@ -37,7 +37,7 @@ func TestCompletionOutcome(t *testing.T) {
 			prov := newMockProvider()
 			prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{full}})
 			buf := newMockBuffer(line)
-			buf.col = len(line)
+			buf.Col = len(line)
 			h := newHarness(t, buf, prov, func(d *Deps, _ *Config) { d.Metrics = sender })
 			h.send("trigger_completion")
 

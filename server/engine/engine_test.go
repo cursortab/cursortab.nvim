@@ -7,6 +7,7 @@ import (
 
 	"cursortab/assert"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
 
@@ -14,20 +15,16 @@ func TestStateNotifier(t *testing.T) {
 	prov := newMockProvider()
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}})
 	h := newHarness(t, newMockBuffer(), prov)
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "initial status")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "initial status")
 
 	h.send("trigger_completion")
-	assert.True(t, h.published(types.EngineStatus{State: "PendingCompletion", Pending: true}), "request start is published")
-	assert.Equal(t, types.EngineStatus{State: "HasCompletion"}, h.status(), "nothing pending once the completion is shown")
+	assert.True(t, h.published(protocol.Status{State: "PendingCompletion", Pending: true}), "request start is published")
+	assert.Equal(t, protocol.Status{State: "HasCompletion"}, h.status(), "nothing pending once the completion is shown")
 
-	h.mu.Lock()
-	count := len(h.statuses)
-	h.mu.Unlock()
+	count := len(h.buf.Statuses())
 	h.send("insert_enter", "esc")
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "completion rejected")
-	h.mu.Lock()
-	assert.Equal(t, count+1, len(h.statuses), "unchanged status is not repeated")
-	h.mu.Unlock()
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "completion rejected")
+	assert.Equal(t, count+1, len(h.buf.Statuses()), "unchanged status is not repeated")
 }
 
 // A result of a request that was replaced cannot finish the current request.
@@ -67,11 +64,11 @@ func TestStateNotifierPrefetch(t *testing.T) {
 
 	prov.hold(t)
 	h.post("accept")
-	waitFor(t, func() bool { return h.published(types.EngineStatus{State: "Idle", Pending: true}) }, "prefetch keeps the engine pending")
+	waitFor(t, func() bool { return h.published(protocol.Status{State: "Idle", Pending: true}) }, "prefetch keeps the engine pending")
 	prov.release()
 	h.settle()
 
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "prefetch finished")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "prefetch finished")
 }
 
 func TestStateNotifierCancellation(t *testing.T) {
@@ -88,15 +85,13 @@ func TestStateNotifierCancellation(t *testing.T) {
 			case "reject":
 				h.send("esc")
 			case "file-switch":
-				buf.mu.Lock()
-				buf.switchOnSync = true
-				buf.mu.Unlock()
-				h.send("buf_enter")
+				buf.switchDocument = true
+				h.send("open")
 			case "stop":
 				h.eng.Close()
 			}
 
-			assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "cancellation clears all activity")
+			assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "cancellation clears all activity")
 			prov.mu.Lock()
 			assert.NotNil(t, prov.ctxs[0].Err(), "request cancelled")
 			prov.mu.Unlock()

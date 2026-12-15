@@ -1,12 +1,16 @@
 -- Run from the repository root: nvim --headless -u NONE -l scripts/events-test.lua
 --
 -- Drives a child Neovim over RPC, so that autocommands and key handling run as
--- when a user types. The server is replaced by a stub that records events.
+-- when a user types. The server is replaced by a stub that records what is
+-- sent to it, and the tests send the messages of the server to the handlers.
 
 local root = vim.fn.getcwd()
 
 -- Set up in the child: the plugin with a stub server. The test file opens
--- before setup unless lazy is false.
+-- before setup unless lazy is false. _G.sent records the events, and
+-- _G.messages every message: the method, or event:<type> for an event.
+-- _G.show_completion(row, id) shows the completion id that appends " + 2" to
+-- row for the current text, as the server does, and returns whether it shows.
 local child_setup = [[
 local root, file, lazy, user_config, before = ...
 vim.opt.rtp:prepend(root)
@@ -16,15 +20,81 @@ if before ~= "" then
 end
 local server = require("cursortab.server")
 _G.sent = {}
+_G.messages = {}
 server.start = function() end
-server.send_event = function(name)
-	if require("cursortab.buffer").should_skip() then
-		return false
-	end
-	table.insert(_G.sent, name)
+server.running = function()
 	return true
 end
-server.send_reject = function() end
+server.notify = function(method, params)
+	if method == "document/open" then
+		_G.server_doc = { doc = params.doc, version = params.version, lines = params.lines }
+	elseif method == "document/change" then
+		_G.server_doc = _G.apply_change(_G.server_doc, params)
+	end
+	if method == "event" then
+		table.insert(_G.sent, params.type)
+		table.insert(_G.messages, "event:" .. params.type)
+	else
+		table.insert(_G.messages, method)
+	end
+	return true
+end
+local set_handlers = server.set_handlers
+server.set_handlers = function(handlers)
+	_G.handlers = handlers
+	set_handlers(handlers)
+end
+-- The document as the server has it once it applies change, or a string
+-- that tells why it cannot.
+function _G.apply_change(doc, change)
+	if type(doc) ~= "table" then
+		return doc
+	end
+	if change.doc ~= doc.doc then
+		return "change of document " .. change.doc .. " while the server has " .. doc.doc
+	end
+	local lines = doc.lines
+	for _, c in ipairs(change.changes) do
+		local from, to = c.range.start, c.range["end"]
+		if from.line < 0 or to.line >= #lines or to.line < from.line then
+			return string.format("change of lines [%d, %d] out of %d lines", from.line, to.line, #lines)
+		end
+		-- A column past the end of its line stands for the end of the line.
+		local head = lines[from.line + 1]:sub(1, from.col)
+		local tail = lines[to.line + 1]:sub(math.min(to.col, #lines[to.line + 1]) + 1)
+		local new = {}
+		vim.list_extend(new, lines, 1, from.line)
+		vim.list_extend(new, vim.split(head .. c.text .. tail, "\n", { plain = true }))
+		vim.list_extend(new, lines, to.line + 2, #lines)
+		lines = new
+	end
+	return { doc = doc.doc, version = change.version, lines = lines }
+end
+function _G.show_completion(row, id)
+	local buf = vim.api.nvim_get_current_buf()
+	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+	local at = { line = row - 1, col = #line }
+	_G.handlers.show({
+		doc = tostring(buf),
+		version = require("cursortab.document").text_tick(buf),
+		id = id,
+		kind = "completion",
+		groups = { {
+			type = "modification", line = row - 1,
+			lines = { line .. " + 2" }, old_lines = { line },
+			render_hint = "append_chars", col_start = #line, col_end = #line + 4,
+		} },
+		accept = {
+			changes = { { range = { start = at, ["end"] = at }, text = " + 2" } },
+			cursor = { line = row - 1, col = #line + 4 },
+		},
+		partial = {
+			changes = { { range = { start = at, ["end"] = at }, text = " +" } },
+			cursor = { line = row - 1, col = #line + 2 },
+		},
+	})
+	return require("cursortab.ui").has_completion()
+end
 if lazy then
 	vim.cmd.edit(file)
 end
@@ -55,55 +125,21 @@ local function test(name, opts, body)
 		t.lua("vim.wait(20)")
 	end
 	function t.sent()
-		local sent = t.lua("local sent = _G.sent; _G.sent = {}; return sent")
+		local sent = t.lua("local sent = _G.sent; _G.sent = {}; _G.messages = {}; return sent")
 		return table.concat(sent, " ")
+	end
+	function t.messages()
+		local messages = t.lua("local messages = _G.messages; _G.messages = {}; _G.sent = {}; return messages")
+		return table.concat(messages, " ")
 	end
 	function t.eq(expected, actual, label)
 		if not vim.deep_equal(expected, actual) then
 			error(string.format("%s: expected %s, got %s", label, vim.inspect(expected), vim.inspect(actual)), 2)
 		end
 	end
-	-- Shows an end-of-line completion of line 1, as the server does, and
-	-- returns the render result.
-	function t.show_completion()
-		return t.lua([[
-			return require("cursortab").on_completion_ready({
-				bufnr = vim.api.nvim_get_current_buf(),
-				tick = require("cursortab.buffer").text_tick(),
-				id = 7,
-				startLine = 1,
-				cursor_line = 1,
-				cursor_col = 14,
-				groups = {{
-					type = "modification", start_line = 1, end_line = 1, buffer_line = 1,
-					lines = { "local x = 1 + 2" }, old_lines = { "local x = 1" },
-					render_hint = "append_chars", col_start = 11, col_end = 15,
-				}},
-			})
-		]])
-	end
-
-	-- Applies an edit of the current text that replaces line 1 and moves the
-	-- cursor to its end, as the server does, then runs after in the same
-	-- call. Returns the result of the edit.
-	function t.edit(line, after)
-		return t.lua([[
-			local line, after = ...
-			local result = require("cursortab.events").apply_edit(
-				vim.api.nvim_get_current_buf(),
-				require("cursortab.buffer").text_tick(),
-				{
-					{ op = "set_lines", start = 0, ["end"] = 1, lines = { line } },
-					{ op = "cursor", row = 1, col = #line },
-				}
-			)
-			assert(loadstring(after))()
-			return result
-		]], line, after or "")
-	end
-	-- Applies an edit of line 1 as the server does, and answers the accept.
-	function t.apply(line)
-		t.edit(line, "require('cursortab').on_accept_handled()")
+	-- Shows a completion, as the server does: see _G.show_completion.
+	function t.show_completion(row, id)
+		return t.lua("return _G.show_completion(...)", row or 1, id or 7)
 	end
 	function t.completing()
 		return t.lua("return require('cursortab').is_completing()")
@@ -113,6 +149,8 @@ local function test(name, opts, body)
 	end
 
 	t.lua(child_setup, root, file, opts.lazy, opts.config or vim.empty_dict(), opts.before or "")
+	-- The callbacks setup scheduled run, as the buffer opens in the server.
+	t.lua("vim.wait(20)")
 	t.sent()
 	local ok, err = pcall(body, t)
 	if ok then
@@ -132,58 +170,83 @@ end)
 
 test("entering a buffer opens it in the server once", { lazy = false }, function(t)
 	t.lua("vim.cmd.split(); vim.cmd.enew(); vim.bo.filetype = 'lua'")
-	local _, count = t.sent():gsub("buf_enter", "")
-	t.eq(1, count, "buf_enter events after entering a new buffer")
+	local _, count = t.messages():gsub("document/open", "")
+	t.eq(1, count, "document/open messages after entering a new buffer")
+end)
+
+test("a text change reaches the server before its event", {}, function(t)
+	t.keys("A")
+	t.sent()
+	t.keys("z")
+	t.eq("document/change event:text_changed", t.messages(), "messages after typing")
 end)
 
 test("entering another window of the buffer is a cursor move", {}, function(t)
 	t.keys("j")
 	t.sent()
-	t.eq({ shown = true }, t.show_completion(), "render")
+	t.eq(true, t.show_completion(), "shown")
 	t.keys("<C-w>s")
 	t.eq("cursor_moved", t.sent(), "events after entering a window of the same buffer")
 	t.eq(false, t.lua("return require('cursortab.ui').has_completion()"), "completion shown")
 end)
 
-test("partial accept without a completion reports false", { config = { keymaps = { partial_accept = false } } }, function(t)
-	t.eq(false, t.lua("return require('cursortab').partial_accept()"), "partial accept")
-	t.eq(false, t.lua("return require('cursortab').accept()"), "accept")
-end)
+test(
+	"partial accept without a completion reports false",
+	{ config = { keymaps = { partial_accept = false } } },
+	function(t)
+		t.eq(false, t.lua("return require('cursortab').partial_accept()"), "partial accept")
+		t.eq(false, t.lua("return require('cursortab').accept()"), "accept")
+	end
+)
 
 test("the accept key passes through when nothing is shown", { config = { keymaps = { accept = "<C-l>" } } }, function(t)
 	t.keys("A<C-l>")
-	t.eq("local x = 1\12", t.lua("return vim.api.nvim_get_current_line()"), "line after the accept key")
+	t.eq("local x = 1\12", t.line(), "line after the accept key")
 end)
 
-test("completing lasts from an accept until the server answers, then while nothing changes", {}, function(t)
+test("an accept applies the shown edit, then completing lasts while nothing changes", {}, function(t)
+	t.keys("A")
+	t.show_completion()
+	t.sent()
+	t.keys("<Tab>")
+	t.eq("local x = 1 + 2", t.line(), "line after Tab")
+	t.eq({ 1, 15 }, t.lua("return vim.api.nvim_win_get_cursor(0)"), "cursor after Tab")
+	t.eq("document/change event:accept", t.messages(), "messages after Tab")
+	t.eq(false, t.lua("return require('cursortab.ui').has_completion()"), "completion shown")
+	t.eq(true, t.completing(), "completing after the accept")
+	t.keys("z")
+	t.eq("text_changed", t.sent(), "events after typing")
+	t.eq(false, t.completing(), "completing after typing")
+end)
+
+test("a partial accept applies the next part", {}, function(t)
+	t.keys("A")
+	t.show_completion()
+	t.sent()
+	t.keys("<S-Tab>")
+	t.eq("local x = 1 +", t.line(), "line after S-Tab")
+	t.eq("partial_accept", t.sent(), "events after S-Tab")
+end)
+
+test("an accept key typed ahead of the edit applies it first", {}, function(t)
 	t.keys("A")
 	t.show_completion()
 	t.sent()
 	t.keys("<Tab>z")
+	t.eq("local x = 1 + 2z", t.line(), "line after Tab and a key typed ahead")
 	t.eq("accept text_changed", t.sent(), "events after Tab and a key typed ahead")
-	t.eq(true, t.completing(), "completing while the accept is pending")
-	t.lua("require('cursortab').on_accept_handled()")
-	t.eq(false, t.completing(), "completing once the server answered without an edit")
 end)
 
-test("completing lasts while the buffer and cursor stay as the edit left them", {}, function(t)
-	t.keys("A")
-	t.show_completion()
-	t.lua("require('cursortab').accept()")
-	t.apply("local x = 1 + 2")
-	t.keys("")
-	t.eq(true, t.completing(), "completing after the edit, with no key typed")
-	t.keys("z")
-	t.eq(false, t.completing(), "completing after typing")
-end)
-
-test("an accept while one is pending takes the key without effect", {}, function(t)
+test("an accept key pressed again before the server answers is taken without effect", {}, function(t)
 	t.keys("A")
 	t.show_completion()
 	t.sent()
 	t.keys("<Tab><Tab>")
 	t.eq("accept", t.sent(), "events after two Tabs")
-	t.eq("local x = 1", t.line(), "line after the second Tab")
+	t.eq("local x = 1 + 2", t.line(), "line after the second Tab")
+	t.lua("_G.handlers.clear()")
+	t.keys("<Tab>")
+	t.eq("local x = 1 + 2\t", t.line(), "line after Tab once the server cleared")
 end)
 
 test("an accept after a change or a cursor move not yet handled takes the key without effect", {}, function(t)
@@ -199,22 +262,72 @@ test("an accept after a change or a cursor move not yet handled takes the key wi
 	t.eq("cursor_moved", t.sent(), "events after moving and Tab")
 end)
 
+test("an accept of a completion shown for older text changes nothing", {}, function(t)
+	t.keys("A")
+	t.show_completion()
+	t.sent()
+	t.lua([[
+		vim.api.nvim_buf_set_lines(0, 1, 2, false, { "changed" })
+		require("cursortab.display").apply_accept("accept", 7)
+	]])
+	t.keys("")
+	t.eq({ "local x = 1", "changed", "" }, t.lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"), "lines")
+	t.eq("text_changed", t.sent(), "events")
+end)
+
 test("the accept key passes through once what was shown is cleared", {}, function(t)
 	t.keys("A")
 	t.show_completion()
-	t.lua("require('cursortab').on_reject()")
+	t.lua("_G.handlers.clear()")
 	t.keys("<Tab>")
 	t.eq("local x = 1\t", t.line(), "line after Tab")
 end)
 
-test("typing through a completion keeps it acceptable", {}, function(t)
+test("typing through a completion keeps it shown, and accepts it once the server shows it again", {}, function(t)
 	t.keys("A")
 	t.show_completion()
 	t.keys(" ")
 	t.keys("+")
+	t.eq(true, t.lua("return require('cursortab.ui').has_completion()"), "completion shown after typing through")
 	t.sent()
 	t.keys("<Tab>")
+	t.eq("local x = 1 +", t.line(), "line after Tab before the server showed it again")
+	t.eq("", t.sent(), "events after Tab before the server showed it again")
+	t.show_completion()
+	t.keys("<Tab>")
+	t.eq("local x = 1 + + 2", t.line(), "line after Tab")
 	t.eq("accept", t.sent(), "events after Tab")
+end)
+
+test("a show for other text or another buffer is dropped", {}, function(t)
+	t.keys("A")
+	t.show_completion()
+	t.eq(
+		false,
+		t.lua([[
+		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = 1, id = 8, kind = "target", accept = { changes = {}, cursor = { line = 1, col = 0 } } })
+		return require("cursortab.display").shown() ~= nil
+	]]),
+		"shown after a show for older text"
+	)
+	t.eq(
+		false,
+		t.lua([[
+		_G.handlers.show({ doc = "999", version = require("cursortab.document").text_tick(), id = 9, kind = "target", accept = { changes = {}, cursor = { line = 1, col = 0 } } })
+		return require("cursortab.display").shown() ~= nil
+	]]),
+		"shown after a show for another buffer"
+	)
+end)
+
+test("a show that cannot be shown is reported", { lazy = false }, function(t)
+	t.lua([[
+		local buf = vim.api.nvim_get_current_buf()
+		vim.api.nvim_open_win(buf, true, { relative = "editor", row = 1, col = 1, width = 20, height = 3 })
+	]])
+	t.sent()
+	t.eq(false, t.show_completion(), "shown in a floating window")
+	t.eq("display_failed", t.sent(), "events")
 end)
 
 test("the accept key replaces a global mapping made before setup", {
@@ -236,7 +349,7 @@ test("a global mapping made after setup runs, and can accept first", {}, functio
 	t.sent()
 	t.keys("<Tab>")
 	t.eq("accept", t.sent(), "events after Tab with a completion shown")
-	t.eq("local x = 1FB", t.line(), "line after Tab with a completion shown")
+	t.eq("local x = 1FB + 2", t.line(), "line after Tab with a completion shown")
 end)
 
 test("a buffer-local mapping runs, made before or after setup", {
@@ -264,29 +377,18 @@ test("setup with another key leaves the user's mapping of the old key", {}, func
 	t.eq("local x = 1FB", t.line(), "line after Tab")
 end)
 
-test("an accept closes the native popup menu", {}, function(t)
+test("an accept with the native popup menu open applies and closes the menu", {}, function(t)
 	t.lua("vim.o.completeopt = 'menuone,noinsert'")
 	t.keys("Go")
 	t.keys("l")
 	t.keys("<C-n>")
 	t.eq(1, t.lua("return vim.fn.pumvisible()"), "popup menu visible")
-	t.lua([[
-		require("cursortab").on_completion_ready({
-			bufnr = vim.api.nvim_get_current_buf(),
-			tick = require("cursortab.buffer").text_tick(),
-			id = 1, startLine = 4, cursor_line = 1, cursor_col = 5,
-			groups = {{
-				type = "modification", start_line = 1, end_line = 1, buffer_line = 4,
-				lines = { "local" }, old_lines = { "l" },
-				render_hint = "append_chars", col_start = 1, col_end = 5,
-			}},
-		})
-	]])
+	t.show_completion(4)
 	t.sent()
 	t.keys("<Tab>")
-	t.eq("accept", t.sent():match("^%S+"), "first event after Tab")
+	t.eq("accept", t.sent(), "events after Tab")
 	t.eq(0, t.lua("return vim.fn.pumvisible()"), "popup menu visible")
-	t.eq("l", t.line(), "line after Tab")
+	t.eq("l + 2", t.line(), "line after Tab")
 end)
 
 test("blink.cmp stays closed while completing, without b:completion", {
@@ -296,64 +398,58 @@ test("blink.cmp stays closed while completing, without b:completion", {
 	t.show_completion()
 	t.keys("<Tab>")
 	t.eq(false, t.lua("return require('blink.cmp').is_enabled()"), "blink enabled while completing")
-	t.lua("require('cursortab').on_accept_handled()")
-	t.eq(true, t.lua("return require('blink.cmp').is_enabled()"), "blink enabled after")
-	t.eq(vim.NIL, t.lua("return vim.b.completion"), "b:completion")
-end)
-
-test("the events of an applied edit are not sent", {}, function(t)
-	t.keys("A")
-	t.show_completion()
-	t.sent()
-	t.keys("<Tab>")
-	t.apply("local x = 1 + 2")
-	t.keys("")
-	t.eq("accept", t.sent(), "events after the edit")
 	t.keys("z")
-	t.eq("text_changed", t.sent(), "events after typing")
+	t.eq(true, t.lua("return require('blink.cmp').is_enabled()"), "blink enabled after typing")
+	t.eq(vim.NIL, t.lua("return vim.b.completion"), "b:completion")
 end)
 
 test("a user change not yet sent when cursortab edits is sent", {}, function(t)
 	t.keys("A")
 	t.sent()
-	t.lua([[vim.api.nvim_buf_set_lines(0, 1, 2, false, { "local y = 3" })]])
-	t.eq({ applied = true }, t.edit("local x = 1 + 2"), "edit")
+	t.lua([[
+		vim.api.nvim_buf_set_lines(0, 1, 2, false, { "local y = 3" })
+		_G.show_completion(1, 7)
+		require("cursortab.display").apply_accept("accept", 7)
+	]])
 	t.keys("")
-	t.eq("text_changed", t.sent(), "events")
+	t.eq("local x = 1 + 2", t.line(), "line")
+	t.eq("accept text_changed", t.sent(), "events")
 end)
 
 test("a key typed right after an edit is a user change", {}, function(t)
 	t.keys("A")
+	t.show_completion()
 	t.sent()
-	t.edit("local x = 1 + 2", "vim.api.nvim_input('z')")
+	t.lua([[
+		require("cursortab.display").apply_accept("accept", 7)
+		vim.api.nvim_input("z")
+	]])
 	t.keys("")
 	t.eq("local x = 1 + 2z", t.line(), "line")
-	t.eq("text_changed", t.sent(), "events after the edit and the key")
-end)
-
-test("an edit computed for older text is refused and changes nothing", {}, function(t)
-	local result = t.lua([[
-		local tick = require("cursortab.buffer").text_tick()
-		vim.api.nvim_buf_set_lines(0, 0, 1, false, { "changed" })
-		return require("cursortab.events").apply_edit(vim.api.nvim_get_current_buf(), tick, {
-			{ op = "set_lines", start = 1, ["end"] = 2, lines = { "edited" } },
-		})
-	]])
-	t.eq({ refused = true }, result, "edit")
-	t.eq({ "changed", "local y = 2", "" }, t.lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"), "lines")
+	t.eq("accept text_changed", t.sent(), "events after the edit and the key")
 end)
 
 test("a failed edit reports its error, and later changes are the user's", {}, function(t)
 	t.keys("A")
-	t.sent()
-	local result = t.lua([[
-		return require("cursortab.events").apply_edit(vim.api.nvim_get_current_buf(), require("cursortab.buffer").text_tick(), {
-			{ op = "set_lines", start = 0, ["end"] = 1, lines = { "local x = 1 + 2" } },
-			{ op = "cursor", row = 9, col = 0 },
+	t.lua([[
+		local buf = vim.api.nvim_get_current_buf()
+		_G.handlers.show({
+			doc = tostring(buf), version = require("cursortab.document").text_tick(buf), id = 3, kind = "target",
+			accept = {
+				changes = {
+					{ range = { start = { line = 0, col = 0 }, ["end"] = { line = 0, col = 99 } }, text = "local x = 1 + 2" },
+					{ range = { start = { line = 99, col = 0 }, ["end"] = { line = 99, col = 0 } }, text = "x" },
+				},
+				cursor = { line = 1, col = 0 },
+			},
 		})
+		vim.notify = function(message) _G.notified = message end
 	]])
-	t.eq("string", type(result.error), "error of the edit")
-	t.eq(nil, result.applied, "applied")
+	t.sent()
+	t.keys("<Tab>")
+	t.eq("string", type(t.lua("return _G.notified")), "error of the edit")
+	t.eq("local x = 1 + 2", t.line(), "line")
+	t.eq("accept", t.sent(), "events after Tab")
 	t.keys("z")
 	t.eq("text_changed", t.sent(), "events after typing")
 end)
@@ -365,17 +461,22 @@ test("cursor moves are sent after a write", {}, function(t)
 	t.eq("cursor_moved", t.sent(), "events after a move")
 end)
 
-test("a render for older text is not shown, a write does not make it older", {}, function(t)
-	local tick = t.lua("return require('cursortab.buffer').text_tick()")
+test("a show for older text is not shown, a write does not make it older", {}, function(t)
+	local tick = t.lua("return require('cursortab.document').text_tick()")
 	t.keys(":w<CR>")
-	t.eq({ shown = true }, t.show_completion(), "render after a write")
+	t.eq(true, t.show_completion(), "shown after a write")
 	t.keys("Ax<Esc>")
-	t.eq(false, t.lua([[
-		return require("cursortab").on_completion_ready({
-			bufnr = vim.api.nvim_get_current_buf(), tick = ..., id = 2, startLine = 1, groups = {},
-		}).shown
-	]], tick), "render for older text")
-	t.eq(false, t.lua("return require('cursortab.ui').has_completion()"), "completion shown")
+	t.eq(
+		false,
+		t.lua(
+			[[
+		_G.handlers.show({ doc = tostring(vim.api.nvim_get_current_buf()), version = ..., id = 2, kind = "completion", groups = {}, accept = { changes = {} } })
+		return require("cursortab.ui").has_completion()
+	]],
+			tick
+		),
+		"shown for older text"
+	)
 end)
 
 test("typing with the popup menu open is sent", {}, function(t)
@@ -389,6 +490,53 @@ test("typing with the popup menu open is sent", {}, function(t)
 	t.eq("text_changed", t.sent(), "events after typing with the popup menu open")
 	t.keys("<Left>")
 	t.eq("cursor_moved", t.sent(), "events after moving the cursor")
+end)
+
+test("the server has the text of the buffer after every kind of edit", { lazy = false }, function(t)
+	local function check(edit)
+		local diff = t.lua([[
+			local buf = vim.api.nvim_get_current_buf()
+			local doc = _G.server_doc
+			if type(doc) ~= "table" then
+				return doc or "no document"
+			end
+			local want = {
+				doc = tostring(buf),
+				version = require("cursortab.document").text_tick(buf),
+				lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false),
+			}
+			if not vim.deep_equal(want, doc) then
+				return vim.inspect({ server = doc, buffer = want })
+			end
+		]])
+		t.eq(vim.NIL, diff, "server copy after " .. edit)
+	end
+	local edits = {
+		{ "typing", "ihello<CR>world<Esc>" },
+		{ "multibyte typing", "ouni ✓ é 日本<Esc>" },
+		{ "a join", "ggJ" },
+		{ "a paste", "yyjpP" },
+		{ "an undo", "u" },
+		{ "a redo", "<C-r>" },
+		{ "an indent", ">>" },
+		{ "a block insert", "gg<C-v>jjIab<Esc>" },
+		{ "a substitution", ":%s/l/L/g<CR>" },
+		{ "a global delete", ":g/^$/d<CR>" },
+		{ "a sort", ":sort<CR>" },
+		{ "deleting every line", "ggdG" },
+		{ "undoing it", "u" },
+		{ "a reload from disk", ":e!<CR>" },
+		{ "a line split", "ggf=i<CR><Esc>" },
+		{ "a change at the end", "Go<Esc>" },
+	}
+	for _, edit in ipairs(edits) do
+		t.keys(edit[2])
+		check(edit[1])
+	end
+	t.lua([[vim.api.nvim_buf_set_text(0, 0, 2, 2, 1, { "x", "y", "z" })]])
+	check("nvim_buf_set_text")
+	t.lua([[vim.api.nvim_buf_set_lines(0, -1, -1, false, { "tail" })]])
+	check("nvim_buf_set_lines")
 end)
 
 if failures > 0 then

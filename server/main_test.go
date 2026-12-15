@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,8 +13,8 @@ import (
 	"time"
 
 	"cursortab/assert"
-
-	"github.com/neovim/go-client/msgpack/rpc"
+	"cursortab/jsonrpc"
+	"cursortab/protocol"
 )
 
 // The tests run the server from the test binary, which runs main for them.
@@ -25,27 +26,20 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// editor plays Neovim for one server process: it records the Lua callbacks
-// that the server runs.
+// editor plays the frontend for one server process.
 type editor struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	peer   *rpc.Endpoint
-	calls  chan luaCall
+	conn   *jsonrpc.Conn
 	exited chan error
 	stderr strings.Builder
-}
-
-type luaCall struct {
-	code string
-	args []any
 }
 
 func startServer(t *testing.T, logPath string) *editor {
 	t.Helper()
 	exe, err := os.Executable()
 	assert.NoError(t, err, "test binary")
-	e := &editor{calls: make(chan luaCall, 16), exited: make(chan error, 1)}
+	e := &editor{exited: make(chan error, 1)}
 	e.cmd = exec.Command(exe, "-log", logPath)
 	e.cmd.Env = append(os.Environ(), "CURSORTAB_TEST_SERVER=1")
 	e.cmd.Stderr = &e.stderr
@@ -56,34 +50,20 @@ func startServer(t *testing.T, logPath string) *editor {
 	assert.NoError(t, e.cmd.Start(), "start server")
 	t.Cleanup(func() { e.cmd.Process.Kill() })
 
-	e.peer, err = rpc.NewEndpoint(stdout, e.stdin, e.stdin, rpc.WithLogf(func(string, ...any) {}))
-	assert.NoError(t, err, "endpoint")
-	assert.NoError(t, e.peer.Register("nvim_exec_lua", func(code string, args []any) (any, error) {
-		e.calls <- luaCall{code, args}
-		return nil, nil
-	}), "register exec_lua")
-	go e.peer.Serve()
+	e.conn = jsonrpc.New(stdout, e.stdin, func(string, json.RawMessage) (any, error) { return nil, nil })
+	go e.conn.Serve()
 	go func() { e.exited <- e.cmd.Wait() }()
 	return e
 }
 
-func (e *editor) init(t *testing.T, config SessionConfig) {
+// initialize starts the session and returns the answer of the server.
+func (e *editor) initialize(t *testing.T, params protocol.InitializeParams) (protocol.InitializeResult, error) {
 	t.Helper()
-	raw, err := json.Marshal(config)
-	assert.NoError(t, err, "session config")
-	assert.NoError(t, e.peer.Notify("cursortab_init", string(raw)), "init")
-}
-
-// call waits for the server to run a Lua callback.
-func (e *editor) call(t *testing.T) luaCall {
-	t.Helper()
-	select {
-	case c := <-e.calls:
-		return c
-	case <-time.After(10 * time.Second):
-		t.Fatalf("no callback, stderr:\n%s", e.stderr.String())
-		return luaCall{}
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var result protocol.InitializeResult
+	err := e.conn.Call(ctx, protocol.MethodInitialize, params, &result)
+	return result, err
 }
 
 // wait waits for the server to exit and returns its exit code.
@@ -98,56 +78,48 @@ func (e *editor) wait(t *testing.T) int {
 	}
 }
 
-func validConfig() SessionConfig {
-	return SessionConfig{
-		Protocol: protocolVersion,
-		LogLevel: "debug",
-		Provider: ProviderConfig{Type: "inline", URL: "http://127.0.0.1:1", ContextSize: 1024, MaxTokens: 64, CompletionPath: "/v1/completions"},
-	}
+// options is the session config a frontend sends: only the options its
+// user set.
+type options map[string]any
+
+func validConfig() options {
+	return options{"log_level": "debug", "provider": options{"type": "inline", "url": "http://127.0.0.1:1"}}
 }
 
-// Providers that send a window around the cursor need a positive
-// context_size; the others ignore it.
-func TestValidateRequiresContextSizeForWindowedProviders(t *testing.T) {
-	tests := []struct {
-		providerType string
-		contextSize  int
-		valid        bool
-	}{
-		{"inline", 1024, true},
-		{"sweep", 0, false},
-		{"zeta-2", -1, false},
-		{"copilot", 0, true},
-		{"mercuryapi", 0, true},
+// withProvider is validConfig with the provider options set over its own.
+func withProvider(set options) options {
+	config := validConfig()
+	provider := config["provider"].(options)
+	for key, value := range set {
+		provider[key] = value
 	}
-	for _, tt := range tests {
-		config := validConfig()
-		config.Provider.Type = tt.providerType
-		config.Provider.ContextSize = tt.contextSize
+	return config
+}
 
-		err := config.Validate()
-
-		name := fmt.Sprintf("%s with context_size %d", tt.providerType, tt.contextSize)
-		if tt.valid {
-			assert.NoError(t, err, name)
-		} else {
-			assert.Error(t, err, name)
-		}
+func initializeParams(t *testing.T, config options) protocol.InitializeParams {
+	t.Helper()
+	raw, err := json.Marshal(config)
+	assert.NoError(t, err, "session config")
+	return protocol.InitializeParams{
+		Protocol: protocol.Version,
+		Client:   protocol.Client{Name: "test", Version: "1", OS: "Linux"},
+		Config:   raw,
 	}
 }
 
 func TestSessionStartsAndEndsWhenTheEditorClosesStdin(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "cursortab-1.log")
 	e := startServer(t, logPath)
-	e.init(t, validConfig())
 
-	started := e.call(t)
-	assert.Contains(t, started.code, "on_session_started", "callback")
-	info, ok := started.args[0].(map[string]any)
-	assert.True(t, ok, "session info")
-	assert.Equal(t, logPath, info["log"], "log path")
-	assert.Equal(t, Version, info["version"], "version")
-	assert.Equal(t, int64(e.cmd.Process.Pid), info["pid"], "pid")
+	info, err := e.initialize(t, initializeParams(t, withProvider(options{"api_key": "secret"})))
+	assert.NoError(t, err, "initialize")
+	assert.Equal(t, logPath, info.Log, "log path")
+	reported, err := json.Marshal(info.Config)
+	assert.NoError(t, err, "config")
+	assert.Contains(t, string(reported), `"max_tokens":64`, "config in effect")
+	assert.False(t, strings.Contains(string(reported), "secret"), "config without the API key")
+	assert.Equal(t, Version, info.Version, "version")
+	assert.Equal(t, e.cmd.Process.Pid, info.PID, "pid")
 
 	e.stdin.Close()
 	assert.Equal(t, 0, e.wait(t), "exit code")
@@ -157,26 +129,53 @@ func TestSessionStartsAndEndsWhenTheEditorClosesStdin(t *testing.T) {
 	assert.Contains(t, string(log), "server stopped", "log")
 }
 
-func TestSessionInitErrorIsShownAndEndsTheServer(t *testing.T) {
+// A session runs the engine for the document the frontend sends: an event
+// on it reaches the engine, which settles.
+func TestSessionRunsTheEngine(t *testing.T) {
+	e := startServer(t, filepath.Join(t.TempDir(), "cursortab-1.log"))
+	_, err := e.initialize(t, initializeParams(t, validConfig()))
+	assert.NoError(t, err, "initialize")
+
+	assert.NoError(t, e.conn.Notify(protocol.MethodOpen, protocol.Document{
+		Doc: "1", Version: 1, Path: "/project/a.go", Workspace: "/project", Lines: []string{"package a"},
+	}), "open")
+	assert.NoError(t, e.conn.Notify(protocol.MethodEvent, protocol.Event{
+		Type:  protocol.EventInsertEnter,
+		State: protocol.State{Doc: "1", Version: 1, Mode: protocol.ModeInsert},
+	}), "event")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var settled protocol.SettleResult
+	assert.NoError(t, e.conn.Call(ctx, protocol.MethodSettle, nil, &settled), "settle")
+	assert.Equal(t, "Idle", settled.State, "state")
+}
+
+func TestSessionInitErrorIsAnsweredAndEndsTheServer(t *testing.T) {
 	tests := []struct {
 		name    string
-		config  func(*SessionConfig)
+		params  func(*protocol.InitializeParams)
 		message string
 	}{
-		{"invalid option", func(c *SessionConfig) { c.Provider.TopP = 2 }, "invalid provider.top_p 2"},
-		{"unknown provider", func(c *SessionConfig) { c.Provider.Type = "nope" }, "unsupported provider type: nope"},
-		{"other protocol", func(c *SessionConfig) { c.Protocol = protocolVersion + 1 }, "restart Neovim"},
+		{"invalid option", func(p *protocol.InitializeParams) {
+			p.Config, _ = json.Marshal(withProvider(options{"top_p": 2}))
+		}, "invalid provider.top_p 2"},
+		{"unknown option", func(p *protocol.InitializeParams) {
+			p.Config, _ = json.Marshal(withProvider(options{"typo": 1}))
+		}, "unknown option provider.typo"},
+		{"provider without its capability", func(p *protocol.InitializeParams) {
+			p.Config, _ = json.Marshal(withProvider(options{"type": "copilot"}))
+		}, "copilot capability"},
+		{"other protocol", func(p *protocol.InitializeParams) { p.Protocol = protocol.Version + 1 }, "restart the editor"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := startServer(t, filepath.Join(t.TempDir(), "cursortab-1.log"))
-			config := validConfig()
-			tt.config(&config)
-			e.init(t, config)
+			params := initializeParams(t, validConfig())
+			tt.params(&params)
 
-			shown := e.call(t)
-			assert.Contains(t, shown.code, "on_session_error", "callback")
-			assert.Contains(t, shown.args[0].(string), tt.message, "message")
+			_, err := e.initialize(t, params)
+			assert.Error(t, err, "initialize")
+			assert.Contains(t, err.Error(), tt.message, "message")
 			assert.Equal(t, 1, e.wait(t), "exit code")
 		})
 	}
@@ -199,8 +198,8 @@ func TestEachServerLogsToItsOwnFileAndPrunesLogsOfExitedNeovims(t *testing.T) {
 	first, second := filepath.Join(dir, "cursortab-1.log"), filepath.Join(dir, "cursortab-2.log")
 	for _, path := range []string{first, second} {
 		e := startServer(t, path)
-		e.init(t, validConfig())
-		e.call(t)
+		_, err := e.initialize(t, initializeParams(t, validConfig()))
+		assert.NoError(t, err, "initialize")
 		e.stdin.Close()
 		e.wait(t)
 	}

@@ -7,6 +7,7 @@ import (
 
 	"cursortab/assert"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
 
@@ -61,15 +62,15 @@ func TestAcceptDuringStream(t *testing.T) {
 	streamFirstStage(t, h, stream)
 
 	h.post("accept")
-	waitFor(t, func() bool { return h.status() == types.EngineStatus{State: "Idle", Pending: true} }, "stream continues after the accept")
-	assert.Equal(t, "line two", h.buf.Lines()[1], "first stage applied")
+	waitFor(t, func() bool { return h.status() == protocol.Status{State: "Idle", Pending: true} }, "stream continues after the accept")
+	assert.Equal(t, "line two", h.buf.Lines[1], "first stage applied")
 
 	close(stream.lines)
 	snapshot := h.settle()
 
 	assert.Equal(t, "HasCursorTarget", snapshot.State, "cursor target of the result")
-	assert.Equal(t, 10, h.buf.target, "cursor target line")
-	assert.Equal(t, types.EngineStatus{State: "HasCursorTarget"}, h.status(), "stream finished")
+	assert.Equal(t, 10, h.buf.targetLine(), "cursor target line")
+	assert.Equal(t, protocol.Status{State: "HasCursorTarget"}, h.status(), "stream finished")
 }
 
 // A new request after an accept during streaming drops the rest of the
@@ -83,11 +84,9 @@ func TestRequestAfterAcceptDuringStreamDropsTheStream(t *testing.T) {
 	h, prov := newStreamHarness(t, stream, next)
 	streamFirstStage(t, h, stream)
 	h.post("accept")
-	waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
+	h.handled()
 
-	h.buf.mu.Lock()
-	h.buf.lines[1], h.buf.row, h.buf.col = "line twox", 2, 9
-	h.buf.mu.Unlock()
+	h.buf.Lines[1], h.buf.Row, h.buf.Col = "line twox", 2, 9
 	h.post("text_changed")
 	h.handled()
 	close(stream.lines)
@@ -95,8 +94,8 @@ func TestRequestAfterAcceptDuringStreamDropsTheStream(t *testing.T) {
 
 	assert.Equal(t, 2, prov.calls(), "new request")
 	assert.Equal(t, "Idle", snapshot.State, "stream dropped")
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
-	assert.Equal(t, 0, h.buf.target, "no cursor target")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "nothing pending")
+	assert.Equal(t, 0, h.buf.targetLine(), "no cursor target")
 }
 
 // A streamed stage like one the user rejected is not displayed.
@@ -137,7 +136,7 @@ func TestStreamingPrefetch(t *testing.T) {
 
 		assert.Equal(t, 2, prov.calls(), "prefetch requested")
 		assert.Equal(t, "HasCursorTarget", snapshot.State, "prefetch predicts the next edit")
-		assert.Equal(t, 10, h.buf.target, "cursor target line")
+		assert.Equal(t, 10, h.buf.targetLine(), "cursor target line")
 	})
 	t.Run("interrupted", func(t *testing.T) {
 		shown := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}})
@@ -148,14 +147,12 @@ func TestStreamingPrefetch(t *testing.T) {
 		h.post("accept")
 		waitFor(t, func() bool { return prov.calls() == 2 }, "prefetch requested")
 
-		h.buf.mu.Lock()
-		h.buf.switchOnSync = true
-		h.buf.mu.Unlock()
-		h.post("buf_enter")
+		h.buf.switchDocument = true
+		h.post("open")
 		close(prefetch.lines)
 		h.settle()
 
-		assert.Equal(t, 0, h.buf.target, "interrupted prefetch not used")
+		assert.Equal(t, 0, h.buf.targetLine(), "interrupted prefetch not used")
 	})
 }
 
@@ -182,14 +179,12 @@ func TestUserActionDropsStreamAfterAccept(t *testing.T) {
 			h, _ := newStreamHarness(t, stream)
 			streamFirstStage(t, h, stream)
 			h.post("accept")
-			waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
+			h.handled()
 
 			switch action {
 			case "type":
-				h.buf.mu.Lock()
-				h.buf.lines = slices.Clone(h.buf.lines)
-				h.buf.lines[3], h.buf.row, h.buf.col = "line 4x", 4, 7
-				h.buf.mu.Unlock()
+				h.buf.Lines = slices.Clone(h.buf.Lines)
+				h.buf.Lines[3], h.buf.Row, h.buf.Col = "line 4x", 4, 7
 				h.post("text_changed")
 			case "esc":
 				h.post("esc")
@@ -206,7 +201,7 @@ func TestUserActionDropsStreamAfterAccept(t *testing.T) {
 			assert.Equal(t, 0, target, "no cursor target")
 			assert.Nil(t, snapshot.StagedLines, "nothing staged")
 			if action == "type" {
-				assert.Equal(t, "line 4x", h.buf.Lines()[3], "typing kept")
+				assert.Equal(t, "line 4x", h.buf.Lines[3], "typing kept")
 			}
 		})
 	}
@@ -226,7 +221,7 @@ func TestAcceptDuringStreamWithLineCountChange(t *testing.T) {
 	streamLines(t, h, stream, final[:6]...)
 
 	h.post("accept")
-	waitFor(t, func() bool { return len(h.buf.Lines()) == 7 }, "first stage applied")
+	h.handled()
 	stream.lines <- final[6]
 	close(stream.lines)
 	h.settle()
@@ -234,7 +229,7 @@ func TestAcceptDuringStreamWithLineCountChange(t *testing.T) {
 		h.send("accept")
 	}
 
-	assert.Equal(t, final, h.buf.Lines(), "buffer after accepting the whole stream")
+	assert.Equal(t, final, h.buf.Lines, "buffer after accepting the whole stream")
 }
 
 // Typing that follows a streamed stage keeps it shown, as for any completion,
@@ -253,10 +248,8 @@ func TestTypingThroughManualStreamedStage(t *testing.T) {
 
 	h.post("trigger_completion")
 	streamLines(t, h, manual, streamed...)
-	h.buf.mu.Lock()
-	h.buf.lines = slices.Clone(h.buf.lines)
-	h.buf.lines[1], h.buf.row, h.buf.col = "line 2 ", 2, 7
-	h.buf.mu.Unlock()
+	h.buf.Lines = slices.Clone(h.buf.Lines)
+	h.buf.Lines[1], h.buf.Row, h.buf.Col = "line 2 ", 2, 7
 	h.post("text_changed")
 	h.handled()
 	close(manual.lines)
@@ -266,7 +259,7 @@ func TestTypingThroughManualStreamedStage(t *testing.T) {
 	assert.Equal(t, "HasCompletion", snapshot.State, "stage still shown")
 	assert.True(t, shown, "stage displayed")
 	h.send("accept")
-	assert.Equal(t, "line 2 done", h.buf.Lines()[1], "accepted stage")
+	assert.Equal(t, "line 2 done", h.buf.Lines[1], "accepted stage")
 }
 
 // Typing all of a streamed stage completes it: it ends as typed through, and
@@ -283,10 +276,8 @@ func TestTypingThroughStreamedStageCompletesIt(t *testing.T) {
 	}, "debounced request streams")
 	streamLines(t, h, stream, "line 1", "line 2 done", "line 3", "line 4", "line 5", "line 6")
 
-	h.buf.mu.Lock()
-	h.buf.lines = slices.Clone(h.buf.lines)
-	h.buf.lines[1], h.buf.row, h.buf.col = "line 2 done", 2, 11
-	h.buf.mu.Unlock()
+	h.buf.Lines = slices.Clone(h.buf.Lines)
+	h.buf.Lines[1], h.buf.Row, h.buf.Col = "line 2 done", 2, 11
 	h.post("text_changed")
 	h.handled()
 	close(stream.lines)
@@ -311,10 +302,10 @@ func TestPartialAcceptDuringStream(t *testing.T) {
 	close(stream.lines)
 	snapshot := h.settle()
 
-	assert.Equal(t, "line 2 ", h.buf.Lines()[1], "first word accepted")
+	assert.Equal(t, "line 2 is ", h.buf.Lines[1], "space and first word accepted")
 	assert.Equal(t, "HasCompletion", snapshot.State, "rest shown")
 	h.send("accept")
-	assert.Equal(t, "line 2 is done", h.buf.Lines()[1], "rest accepted")
+	assert.Equal(t, "line 2 is done", h.buf.Lines[1], "rest accepted")
 }
 
 // Accept before the stream rendered anything does nothing: the stream goes on
@@ -331,7 +322,7 @@ func TestAcceptBeforeStreamedStage(t *testing.T) {
 	snapshot := h.settle()
 
 	assert.Equal(t, "Idle", snapshot.State, "stream ended without a completion")
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "nothing pending")
 }
 
 // Once the engine settled, no provider request is left running: each request
@@ -346,7 +337,6 @@ func TestSettledEngineHoldsNoRequest(t *testing.T) {
 	h, prov := newStreamHarness(t, stream, prefetch)
 	streamFirstStage(t, h, stream)
 	h.post("accept")
-	waitFor(t, func() bool { return h.buf.Lines()[1] == "line two" }, "first stage applied")
 	h.handled()
 
 	close(stream.lines)

@@ -20,13 +20,13 @@ func acceptStreamedStageThenFinish(t *testing.T, old, streamed []string, complet
 	streamLines(t, h, stream, streamed...)
 
 	h.post("accept")
-	waitFor(t, func() bool { return len(h.buf.Lines()) == len(old)+1 }, "streamed stage applied")
+	h.handled()
 	close(stream.lines)
 	h.settle()
 	for i := 0; i < 3 && h.status().State != "Idle"; i++ {
 		h.send("accept")
 	}
-	return h.buf.Lines()
+	return h.buf.Lines
 }
 
 // The answer of a stream continued after its streamed stage was accepted

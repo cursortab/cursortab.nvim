@@ -11,12 +11,12 @@ import (
 
 // showCompletion shows c, requested by hand, on a buffer of lines with the
 // cursor at row:col.
-func showCompletion(t *testing.T, c *types.Completion, lines []string, row, col int) (*harness, *mockProvider) {
+func showCompletion(t *testing.T, c *types.Completion, lines []string, row, col int, opts ...harnessOption) (*harness, *mockProvider) {
 	t.Helper()
 	prov := newMockProvider()
 	buf := newMockBuffer(lines...)
-	buf.row, buf.col = row, col
-	h := newHarness(t, buf, prov)
+	buf.Row, buf.Col = row, col
+	h := newHarness(t, buf, prov, opts...)
 	prov.push(c)
 	h.send("trigger_completion")
 	_, shown, target := buf.display()
@@ -81,6 +81,13 @@ func TestRejectedCompletionIsSuppressed(t *testing.T) {
 			shown:      true,
 		},
 		{
+			name:  "another document with the same path and text",
+			lines: []string{"hello"}, row: 1, col: 5,
+			completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},
+			between:    func(h *harness) { h.buf.switchDocument = true },
+			shown:      true,
+		},
+		{
 			name:  "after the rejection expired",
 			lines: []string{"hello"}, row: 1, col: 5,
 			completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}},
@@ -91,7 +98,7 @@ func TestRejectedCompletionIsSuppressed(t *testing.T) {
 			name:  "after the user typed on",
 			lines: []string{"import "}, row: 1, col: 7,
 			completion: &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"import numpy as np"}},
-			between:    func(h *harness) { h.buf.lines, h.buf.col = []string{"import nump"}, 11 },
+			between:    func(h *harness) { h.buf.Lines, h.buf.Col = []string{"import nump"}, 11 },
 			shown:      true,
 		},
 		{
@@ -130,7 +137,7 @@ func TestRejectedCompletionIsSuppressed(t *testing.T) {
 			name:  "punctuation added to a short context line",
 			lines: []string{"fn foo() {", "  let x = 1;", "}"}, row: 2, col: 0,
 			completion: &types.Completion{StartLine: 2, EndLineInc: 2, Lines: []string{"  let x = 42;"}},
-			between:    func(h *harness) { h.buf.lines = []string{"fn foo() {", "  let x = 1;", "};"} },
+			between:    func(h *harness) { h.buf.Lines = []string{"fn foo() {", "  let x = 1;", "};"} },
 		},
 	}
 	for _, tt := range tests {
@@ -158,7 +165,7 @@ func TestTypingAgainstCompletionRejectsIt(t *testing.T) {
 	completion := &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{line + ".round(2)"}}
 	h, prov := showCompletion(t, completion, []string{line}, 1, len(line))
 
-	h.buf.lines, h.buf.col = []string{line + ","}, len(line)+1
+	h.buf.Lines, h.buf.Col = []string{line + ","}, len(line)+1
 	assert.False(t, requestAgain(h, prov, completion, "text_changed"), "same completion after diverging typing")
 }
 
@@ -166,9 +173,9 @@ func TestTypingAgainstCompletionRejectsIt(t *testing.T) {
 func TestTypingAgainstCursorTargetRejectsIt(t *testing.T) {
 	completion := &types.Completion{StartLine: 10, EndLineInc: 10, Lines: []string{"line 10 modified"}}
 	h, prov := showCompletion(t, completion, numbered(20, "line %d"), 1, 0)
-	assert.Equal(t, 10, h.buf.target, "cursor target shown")
+	assert.Equal(t, 10, h.buf.targetLine(), "cursor target shown")
 
-	h.buf.lines[0], h.buf.col = "line 1x", 7
+	h.buf.Lines[0], h.buf.Col = "line 1x", 7
 	assert.False(t, requestAgain(h, prov, completion, "text_changed"), "same completion after typing")
 }
 
@@ -180,11 +187,11 @@ func TestAcceptForgetsRejections(t *testing.T) {
 		h, prov := showCompletion(t, rejected, []string{"hello", "", "other"}, 1, 5)
 		h.send("esc")
 		prov.push(&types.Completion{StartLine: 3, EndLineInc: 3, Lines: []string{"other thing"}})
-		h.buf.row = 3
+		h.buf.Row = 3
 		h.send("trigger_completion")
 		h.send("accept")
 
-		h.buf.row, h.buf.col = 1, 5
+		h.buf.Row, h.buf.Col = 1, 5
 		assert.True(t, requestAgain(h, prov, rejected, "text_changed"), "rejected completion shown again")
 	})
 	t.Run("cursor target", func(t *testing.T) {
@@ -193,7 +200,7 @@ func TestAcceptForgetsRejections(t *testing.T) {
 		h.send("esc")
 		prov.push(&types.Completion{StartLine: 15, EndLineInc: 15, Lines: []string{"line 15 modified"}})
 		h.send("trigger_completion")
-		assert.Equal(t, 15, h.buf.target, "second cursor target shown")
+		assert.Equal(t, 15, h.buf.targetLine(), "second cursor target shown")
 		h.send("accept")
 		h.send("esc")
 
@@ -211,15 +218,15 @@ func TestRejectionCacheKeepsLatestPerFile(t *testing.T) {
 	h.send("esc")
 	for i := 1; i <= rejectedCompletionMaxPerFile; i++ {
 		line := 1 + 6*i
-		h.buf.row = line
+		h.buf.Row = line
 		prov.push(completion(line))
 		h.send("trigger_completion")
 		h.send("esc")
 	}
 
-	h.buf.row = 1
+	h.buf.Row = 1
 	assert.True(t, requestAgain(h, prov, completion(1), "text_changed"), "oldest rejection forgotten")
 	h.send("esc")
-	h.buf.row = 1 + 6*rejectedCompletionMaxPerFile
-	assert.False(t, requestAgain(h, prov, completion(h.buf.row), "text_changed"), "latest rejection kept")
+	h.buf.Row = 1 + 6*rejectedCompletionMaxPerFile
+	assert.False(t, requestAgain(h, prov, completion(h.buf.Row), "text_changed"), "latest rejection kept")
 }

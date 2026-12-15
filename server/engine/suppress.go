@@ -78,9 +78,9 @@ func (e *Engine) suppressForMidLine() bool {
 		return false
 	}
 
-	lines := e.buffer.Lines()
-	row := e.buffer.Row() // 1-indexed
-	col := e.buffer.Col() // 0-indexed
+	lines := e.doc.lines
+	row := e.doc.row // 1-indexed
+	col := e.doc.col // 0-indexed
 
 	if row < 1 || row > len(lines) {
 		return false
@@ -99,32 +99,7 @@ func (e *Engine) suppressForMidLine() bool {
 // save (or initial open). Files that skip history (e.g. COMMIT_EDITMSG) are
 // never suppressed.
 func (e *Engine) suppressForNoEdits() bool {
-	return !history.SkipHistory(e.buffer.Path()) && !e.buffer.Modified()
-}
-
-// suppressForDisabledScope returns the matched scope name if the cursor is
-// inside a treesitter scope listed in DisabledIn, or "" if not suppressed.
-func (e *Engine) suppressForDisabledScope() string {
-	if len(e.config.DisabledIn) == 0 {
-		return ""
-	}
-
-	scopes := e.buffer.CursorScopes()
-	if len(scopes) == 0 {
-		return ""
-	}
-
-	disabled := make(map[string]bool, len(e.config.DisabledIn))
-	for _, s := range e.config.DisabledIn {
-		disabled[s] = true
-	}
-
-	for _, scope := range scopes {
-		if disabled[scope] {
-			return scope
-		}
-	}
-	return ""
+	return !history.SkipHistory(e.doc.path) && !e.doc.modified
 }
 
 // suppressRejectedCompletionForStage returns true when the staged completion
@@ -203,8 +178,8 @@ func (e *Engine) rejectedCompletionFor(comp *types.Completion) *rejectedCompleti
 		return nil
 	}
 
-	beforeLine, afterLine := surroundingCompletionContext(e.buffer.Lines(), comp.StartLine, comp.EndLineInc)
-	oldLines := currentCompletionOldLines(e.buffer.Lines(), comp.StartLine, comp.EndLineInc)
+	beforeLine, afterLine := surroundingCompletionContext(e.doc.lines, comp.StartLine, comp.EndLineInc)
+	oldLines := currentCompletionOldLines(e.doc.lines, comp.StartLine, comp.EndLineInc)
 
 	// A completion with no new lines and no old lines isn't a real edit; nothing
 	// to compare against later, so don't bother caching it.
@@ -213,7 +188,7 @@ func (e *Engine) rejectedCompletionFor(comp *types.Completion) *rejectedCompleti
 	}
 
 	return &rejectedCompletion{
-		filePath:   e.buffer.Path(),
+		filePath:   e.doc.path,
 		startLine:  comp.StartLine,
 		endLineInc: comp.EndLineInc,
 		beforeLine: beforeLine,

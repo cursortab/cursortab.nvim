@@ -169,6 +169,11 @@ type zeta21LineInfo struct {
 	isGoodStart bool
 }
 
+// renderedZeta21Editable is the editable region as the prompt shows it: each
+// marker but the last is followed by a newline and the lines of its block,
+// each ending with a newline. A newline is added before the next marker
+// after a block that does not end with one: the block at the end of a text
+// without a final newline, or a block ending with the cursor marker.
 type renderedZeta21Editable struct {
 	text          string
 	boundaryLines []int
@@ -430,10 +435,10 @@ func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21Ma
 	} else {
 		replacement = strings.TrimPrefix(replacement, "\n")
 	}
+	// The newline before the end marker ends the last line of the span, as
+	// each line of a block ends with one in the prompt.
 	if strings.HasSuffix(replacement, "\r\n") {
-		replacement = strings.TrimSuffix(replacement, "\r\n")
-	} else {
-		replacement = strings.TrimSuffix(replacement, "\n")
+		replacement = strings.TrimSuffix(replacement, "\r\n") + "\n"
 	}
 	return zeta21MarkerSpan{replacement: replacement, startLine: startLine, endLine: endLine}, true
 }

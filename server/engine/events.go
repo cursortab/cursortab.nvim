@@ -3,30 +3,33 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 
-	"cursortab/buffer"
 	"cursortab/logger"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
 
 // EventType represents the type of event in the engine
 type EventType string
 
-// Event type constants
+// Event type constants. The events of the frontend have the names of
+// protocol.Event types.
 const (
-	EventEsc               EventType = "esc"
-	EventTextChanged       EventType = "text_changed"
+	EventEsc               EventType = protocol.EventEsc
+	EventTextChanged       EventType = protocol.EventTextChanged
 	EventTextChangeTimeout EventType = "text_change_timeout"
-	EventTrigger           EventType = "trigger_completion"
-	EventCursorMoved       EventType = "cursor_moved"
-	EventInsertEnter       EventType = "insert_enter"
-	EventInsertLeave       EventType = "insert_leave"
-	EventAccept            EventType = "accept"
-	EventPartialAccept     EventType = "partial_accept"
-	EventFileSynced        EventType = "file_synced"
-	EventBufEnter          EventType = "buf_enter"
+	EventTrigger           EventType = protocol.EventTrigger
+	EventCursorMoved       EventType = protocol.EventCursorMoved
+	EventInsertEnter       EventType = protocol.EventInsertEnter
+	EventInsertLeave       EventType = protocol.EventInsertLeave
+	EventAccept            EventType = protocol.EventAccept
+	EventPartialAccept     EventType = protocol.EventPartialAccept
+	EventDisplayFailed     EventType = protocol.EventDisplayFailed
+	EventFileSynced        EventType = protocol.EventFileSynced
 	EventIdleTimeout       EventType = "idle_timeout"
+	EventCommitTimeout     EventType = "commit_timeout"
 	EventCompletionReady   EventType = "completion_ready"
 	EventCompletionError   EventType = "completion_error"
 	EventPrefetchReady     EventType = "prefetch_ready"
@@ -34,6 +37,9 @@ const (
 
 	// eventSettle is sent by Settle, which waits until the engine settled.
 	eventSettle EventType = "settle"
+	// eventOpen and eventChange carry the document messages of the frontend.
+	eventOpen   EventType = "document_open"
+	eventChange EventType = "document_change"
 )
 
 type Event struct {
@@ -42,19 +48,22 @@ type Event struct {
 	Response  *types.CompletionResponse
 	Stream    CompletionStream
 	Err       error
-	Editor    buffer.EditorState // Editor events: the editor when it sent them
+	Editor    protocol.State // Editor events: the editor when it sent them
 
-	timer   uint64          // Timeouts: id of the timer that fired
-	settled chan<- Snapshot // eventSettle: receives the snapshot once settled
+	origin   origin                   // Context of the completed request or prefetch
+	timer    uint64                   // Timeouts: id of the timer that fired
+	settled  chan<- Snapshot          // eventSettle: receives the snapshot once settled
+	document *protocol.Document       // eventOpen
+	change   *protocol.DocumentChange // eventChange
 }
 
-// EventTypeFromString returns the EventType of an event the editor may send,
-// or "" for anything else.
+// EventTypeFromString returns the EventType of an event the frontend may
+// send, or "" for anything else.
 func EventTypeFromString(s string) EventType {
 	switch EventType(s) {
 	case EventEsc, EventTextChanged, EventTrigger, EventCursorMoved,
 		EventInsertEnter, EventInsertLeave, EventAccept, EventPartialAccept,
-		EventFileSynced, EventBufEnter:
+		EventDisplayFailed, EventFileSynced:
 		return EventType(s)
 	}
 	return ""
@@ -89,8 +98,9 @@ func EventTypeFromString(s string) EventType {
 //	Every way back to Idle goes through toIdle, which clears the UI.
 //	Rejection (any -> Idle): Esc, InsertLeave, CursorMoved, TextChanged
 //	mismatch. Tab during streaming accepts the rendered stage; the rest of
-//	the stream continues as the prefetch. An accept applies only the display
-//	it names, while the buffer is as it was rendered against.
+//	the stream continues as the prefetch. The frontend applies an accept
+//	itself; the engine takes it as an accept only when it names the display
+//	and made the edit of the display, and as typing otherwise.
 var transitions = map[state]map[EventType]func(*Engine){
 	stateIdle: {
 		EventTextChangeTimeout: (*Engine).doRequestCompletion,
@@ -139,16 +149,16 @@ func (e *Engine) handleEvent(event Event) {
 }
 
 // process runs one unit of engine work, fires a debounce a Settle call
-// waits for, and publishes the resulting status once. Nothing runs after
-// Close.
+// waits for, and publishes the resulting status once, before it answers the
+// Settle calls. Nothing runs after Close.
 func (e *Engine) process(work func()) {
 	if e.ctx.Err() != nil {
 		return
 	}
-	defer e.notifyStateChange(false)
 	work()
 	for e.ctx.Err() == nil && e.flushDebounce() {
 	}
+	e.notifyStateChange()
 	e.releaseSettled()
 }
 
@@ -157,13 +167,25 @@ func (e *Engine) step(event Event) {
 		e.settleWaiters = append(e.settleWaiters, event.settled)
 		return
 	}
+	switch event.Type {
+	case eventOpen:
+		e.open(*event.document)
+		return
+	case eventChange:
+		e.change(*event.change)
+		return
+	}
 	logger.Debug("handle event: %v (state=%s)", event.Type, e.state)
 	defer func() {
 		logger.Debug("after event: %v (state=%s)", event.Type, e.state)
 	}()
+	if event.Type == EventAccept || event.Type == EventPartialAccept {
+		e.displaySent = false
+		defer e.answerAccept()
+	}
 
-	if event.Editor.Mode != "" {
-		e.setMode(event.Editor.Mode)
+	if EventTypeFromString(string(event.Type)) != "" && !e.observe(event.Editor) {
+		return
 	}
 
 	switch event.Type {
@@ -175,16 +197,22 @@ func (e *Engine) step(event Event) {
 		if !e.idleTimer.fired(event.timer) {
 			return
 		}
-	case EventBufEnter:
-		// Opening the entered buffer before any edit makes its unedited
-		// content the baseline of its history.
-		e.syncBuffer()
+	case EventCommitTimeout:
+		// Typing paused: the edits so far join the history, as when leaving
+		// insert mode, so that requests while still typing see them.
+		if e.commitTimer.fired(event.timer) {
+			e.commitUserEdits()
+		}
 		return
 	case EventFileSynced:
-		// The buffer was written or read: its content equals the file, so
+		// The document was written or read: its content equals the file, so
 		// earlier edits are no longer pending changes.
-		if e.syncBuffer() {
-			e.history.Synced(e.buffer.Path(), e.buffer.Lines())
+		e.history.Synced(e.doc.path, e.doc.lines)
+		return
+	case EventDisplayFailed:
+		if e.display.show.ID != 0 && event.Editor.Shown == e.display.show.ID {
+			logger.Debug("display %d failed to show", e.display.show.ID)
+			e.dropUnshown()
 		}
 		return
 	case EventTextChanged:
@@ -192,13 +220,12 @@ func (e *Engine) step(event Event) {
 			return
 		}
 	case EventAccept, EventPartialAccept:
-		defer e.buffer.FinishAccept()
-		if !e.syncBuffer() {
-			return
-		}
-		if !e.isShown(event.Editor) {
-			logger.Debug("%s dropped: display %d is not shown as rendered", event.Type, event.Editor.Shown)
-			return
+		if !e.madeEdit(event) {
+			logger.Debug("%s of display %d taken as typing", event.Type, event.Editor.Shown)
+			event.Type = EventTextChanged
+			if e.rendersText(event.Editor) {
+				return
+			}
 		}
 	}
 
@@ -215,29 +242,40 @@ func (e *Engine) step(event Event) {
 		// The editor reports an edit as this event alone, also when it moved
 		// the cursor, so the edit restarts the idle timer like a cursor move.
 		e.startIdleTimer()
-		e.recordTextChangeAction(event.Editor)
+		e.startCommitTimer()
+		e.recordTextChangeAction()
 	case EventCursorMoved:
-		e.recordCursorMovementAction(event.Editor)
+		e.recordCursorMovementAction()
 	case EventInsertLeave:
 		// Leaving insert mode always commits the user's edits to history.
 		e.textChangeTimer.stop()
-		if e.syncBuffer() {
-			e.history.CommitUserEdits(e.buffer.Path(), e.buffer.Lines(), e.clock.Now().UnixNano())
-		}
+		e.commitUserEdits()
 	}
 }
 
-// rendersText reports whether what the engine displays was rendered against
-// the text of a text change event, or a later one: the engine read the change
-// before its event arrived.
-func (e *Engine) rendersText(editor buffer.EditorState) bool {
-	return e.display.id != 0 && editor.Buf == e.buffer.ID() && editor.Tick <= e.display.tick
+// rendersText reports whether what the engine displays was made for the text
+// of a text change event, or a later one: a request answered between the
+// change and its event.
+func (e *Engine) rendersText(editor protocol.State) bool {
+	return e.display.show.ID != 0 && editor.Version <= e.display.show.Version
 }
 
-// isShown reports whether the display an accept names is the one shown, and
-// the buffer is still as the display was rendered against.
-func (e *Engine) isShown(editor buffer.EditorState) bool {
-	return e.display.id != 0 && editor.Shown == e.display.id && e.buffer.Tick() == e.display.tick
+// madeEdit reports whether the frontend made the edit of the display an
+// accept or partial accept names: the document is the lines of the display
+// with the edit applied.
+func (e *Engine) madeEdit(event Event) bool {
+	if e.display.show.ID == 0 || event.Editor.Shown != e.display.show.ID {
+		return false
+	}
+	edit := &e.display.show.Accept
+	if event.Type == EventPartialAccept {
+		edit = e.display.show.Partial
+	}
+	if edit == nil {
+		return false
+	}
+	lines, err := protocol.ApplyEdits(e.display.lines, edit.Changes)
+	return err == nil && slices.Equal(lines, e.doc.lines)
 }
 
 // handleBackgroundEvent handles the results of requests and prefetches.
@@ -251,6 +289,7 @@ func (e *Engine) handleBackgroundEvent(event Event) bool {
 			}
 			return true
 		}
+		e.origin = event.origin
 		if event.Stream != nil {
 			e.startStream(event.Stream)
 			return true
@@ -282,6 +321,7 @@ func (e *Engine) handleBackgroundEvent(event Event) bool {
 			e.prefetch = nil
 			return true
 		}
+		p.origin = event.origin
 		e.handlePrefetchAnswered(event.Response)
 		return true
 	}

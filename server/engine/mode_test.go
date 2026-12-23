@@ -6,6 +6,7 @@ import (
 
 	"cursortab/assert"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
 
@@ -28,7 +29,7 @@ func TestManualCompletionInModeWithCompletionsOff(t *testing.T) {
 
 	snapshot = h.send("accept")
 	assert.Equal(t, "HasCursorTarget", snapshot.State, "cursor target shown")
-	assert.Equal(t, "line one", h.buf.Lines()[0], "completion applied")
+	assert.Equal(t, "line one", h.buf.Lines[0], "completion applied")
 
 	snapshot = h.send("accept")
 	assert.Equal(t, "HasCompletion", snapshot.State, "prefetch shown at the target")
@@ -44,8 +45,8 @@ func TestEnteringModeWithCompletionsOff(t *testing.T) {
 		prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}})
 		h := newHarness(t, newMockBuffer(), prov, insertModeOff)
 		h.send("insert_leave")
-		h.buf.lines = []string{"line 1x", "line 2", "line 3"}
-		h.buf.col = 6
+		h.buf.Lines = []string{"line 1x", "line 2", "line 3"}
+		h.buf.Col = 6
 
 		snapshot := h.send("text_changed")
 		assert.Equal(t, "HasCompletion", snapshot.State, "shown in normal mode")
@@ -81,8 +82,8 @@ func TestLeavingInsertModeDropsThePrefetch(t *testing.T) {
 			if manual {
 				h.send("trigger_completion")
 			} else {
-				h.buf.lines = []string{"line 1x", "line 2", "line 3"}
-				h.buf.col = 7
+				h.buf.Lines = []string{"line 1x", "line 2", "line 3"}
+				h.buf.Col = 7
 				h.send("text_changed")
 			}
 
@@ -109,7 +110,7 @@ func TestModeDropIsIgnored(t *testing.T) {
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}})
 	h := newHarness(t, newMockBuffer(), prov, insertModeOff, func(d *Deps, _ *Config) { d.Metrics = sender })
 	h.send("insert_leave")
-	h.buf.lines, h.buf.col = []string{"line 1x", "line 2", "line 3"}, 6
+	h.buf.Lines, h.buf.Col = []string{"line 1x", "line 2", "line 3"}, 6
 	h.send("text_changed")
 
 	h.send("insert_enter")
@@ -125,7 +126,7 @@ func TestModeWithCompletionsOffStopsTheDebounce(t *testing.T) {
 	prov := newMockProvider()
 	h := newHarness(t, newMockBuffer(), prov, insertModeOff)
 	h.send("insert_leave")
-	h.buf.lines = []string{"line 1x", "line 2", "line 3"}
+	h.buf.Lines = []string{"line 1x", "line 2", "line 3"}
 	h.post("text_changed", "insert_enter")
 	h.handled()
 
@@ -141,8 +142,8 @@ func TestModeComesWithEachEvent(t *testing.T) {
 	prov := newMockProvider()
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}})
 	h := newHarness(t, newMockBuffer(), prov, insertModeOff)
-	h.buf.setMode("n")
-	h.buf.lines, h.buf.col = []string{"line 1x", "line 2", "line 3"}, 6
+	h.buf.Mode = protocol.ModeNormal
+	h.buf.Lines, h.buf.Col = []string{"line 1x", "line 2", "line 3"}, 6
 
 	snapshot := h.send("text_changed")
 	assert.Equal(t, "HasCompletion", snapshot.State, "shown in normal mode")

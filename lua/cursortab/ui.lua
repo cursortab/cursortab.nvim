@@ -88,24 +88,6 @@ local has_completion = false
 ---@type boolean
 local has_cursor_prediction = false
 
----@class ShownDisplay
----@field id integer Display id of the server, which an accept names
----@field tick integer Text tick of the buffer as the user sees the display against
----@field line string Text of the cursor line then
----@field cursor integer[] Cursor then
-
--- The display shown as of the editor now: tick, the cursor line and the
--- cursor.
----@param id integer
----@param tick integer
----@return ShownDisplay
-local function shown_now(id, tick)
-	return { id = id, tick = tick, line = vim.api.nvim_get_current_line(), cursor = vim.api.nvim_win_get_cursor(0) }
-end
-
----@type ShownDisplay|nil
-local shown = nil
-
 -- Expected line state for partial typing optimization (append_chars only)
 ---@type string|nil
 local expected_line = nil -- Target line content
@@ -151,8 +133,6 @@ local completion_windows = {} -- Array of {win_id, buf_id} for overlay window cl
 
 ---@class Group
 ---@field type string "modification" | "addition" | "deletion"
----@field start_line integer 1-indexed, relative to diff content
----@field end_line integer 1-indexed, inclusive
 ---@field buffer_line integer 1-indexed absolute buffer position for rendering
 ---@field lines string[] New content
 ---@field old_lines string[] Old content (modifications only)
@@ -160,14 +140,25 @@ local completion_windows = {} -- Array of {win_id, buf_id} for overlay window cl
 ---@field col_start integer|nil For character-level hints
 ---@field col_end integer|nil For character-level hints
 
----@class DiffResult
----@field groups Group[] Array of groups for rendering
----@field startLine integer Start line of the buffer range (1-indexed, used for apply operation)
----@field cursor_line integer Cursor position (1-indexed, relative to content)
----@field cursor_col integer Cursor column (0-indexed)
----@field bufnr integer Buffer the completion was computed for
----@field tick integer Text tick of the content it was computed for
----@field id integer Display id of the server
+-- Whether a modification group shows its new lines below the old ones rather
+-- than beside them: side by side, they do not fit the text width of win.
+---@param group Group
+---@param win integer
+---@return boolean
+local function is_stacked(group, win)
+	if group.type ~= "modification" or (group.render_hint or "") ~= "" then
+		return false
+	end
+	local function widest(lines)
+		local width = 0
+		for _, line in ipairs(lines or {}) do
+			width = math.max(width, vim.fn.strdisplaywidth(line))
+		end
+		return width
+	end
+	local text_width = vim.api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff
+	return widest(group.old_lines) + 2 + widest(group.lines) > text_width
+end
 
 local function ensure_close_cursor_prediction()
 	if jump_text_extmark_id and jump_text_buf and vim.api.nvim_buf_is_valid(jump_text_buf) then
@@ -424,7 +415,8 @@ local function create_overlay_window(parent_win, buffer_line, col, content, synt
 	})
 
 	local overlay_start_line = buffer_line + row_offset
-	local overlay_has_cursor_line = cursor_line >= overlay_start_line and cursor_line < overlay_start_line + #content_lines
+	local overlay_has_cursor_line = cursor_line >= overlay_start_line
+		and cursor_line < overlay_start_line + #content_lines
 
 	-- Inherit conceal settings from parent window so overlay text renders identically.
 	-- On the cursor line, Neovim reveals concealed text (unless the mode is in 'concealcursor'),
@@ -645,17 +637,11 @@ local function render_replace_chars(group, nvim_line, current_win, syntax_ft, ns
 	local original_line_width = vim.fn.strdisplaywidth(old_content)
 
 	if content ~= "" then
-		local overlay_win, overlay_buf, bytes_trimmed = create_overlay_window(
-			current_win,
-			nvim_line,
-			0,
-			content,
-			syntax_ft,
-			{
+		local overlay_win, overlay_buf, bytes_trimmed =
+			create_overlay_window(current_win, nvim_line, 0, content, syntax_ft, {
 				min_width = original_line_width,
 				ns_id = ns_id,
-			}
-		)
+			})
 		table.insert(completion_windows, { win_id = overlay_win, buf_id = overlay_buf })
 
 		-- Highlight the changed portion
@@ -680,9 +666,9 @@ end
 ---@param syntax_ft string
 ---@param ns_id integer
 local function render_modification(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
-	local line_count = group.end_line - group.start_line + 1
+	local line_count = #group.lines
 	local win_width = vim.api.nvim_win_get_width(current_win)
-	local use_stacked = group.render_hint == "stacked"
+	local use_stacked = is_stacked(group, current_win)
 
 	-- Compute max display width across all old lines for side-by-side overlay positioning
 	local max_old_width = 0
@@ -719,19 +705,13 @@ local function render_modification(group, nvim_line, current_win, current_buf, s
 		for i = 1, line_count do
 			local new_line = group.lines[i]
 			if new_line and new_line ~= "" then
-				local overlay_win, overlay_buf, _ = create_overlay_window(
-					current_win,
-					last_nvim_line,
-					0,
-					new_line,
-					syntax_ft,
-					{
+				local overlay_win, overlay_buf, _ =
+					create_overlay_window(current_win, last_nvim_line, 0, new_line, syntax_ft, {
 						bg_highlight = "CursorTabModification",
 						min_width = win_width,
 						ns_id = ns_id,
 						row_offset = i,
-					}
-				)
+					})
 				table.insert(completion_windows, { win_id = overlay_win, buf_id = overlay_buf })
 			end
 		end
@@ -740,17 +720,11 @@ local function render_modification(group, nvim_line, current_win, current_buf, s
 		for i = 1, line_count do
 			local new_line = group.lines[i]
 			if new_line and new_line ~= "" then
-				local overlay_win, overlay_buf, _ = create_overlay_window(
-					current_win,
-					nvim_line + i - 1,
-					overlay_col,
-					new_line,
-					syntax_ft,
-					{
+				local overlay_win, overlay_buf, _ =
+					create_overlay_window(current_win, nvim_line + i - 1, overlay_col, new_line, syntax_ft, {
 						bg_highlight = "CursorTabModification",
 						ns_id = ns_id,
-					}
-				)
+					})
 				table.insert(completion_windows, { win_id = overlay_win, buf_id = overlay_buf })
 			end
 		end
@@ -766,7 +740,7 @@ end
 ---@param ns_id integer
 local function render_addition(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
 	local buf_line_count = vim.api.nvim_buf_line_count(current_buf)
-	local line_count = group.end_line - group.start_line + 1
+	local line_count = #group.lines
 
 	-- Create empty virtual lines as placeholders
 	local virt_lines_array = {}
@@ -803,27 +777,21 @@ local function render_addition(group, nvim_line, current_win, current_buf, synta
 		for _, line in ipairs(group.lines) do
 			table.insert(display_lines, line ~= "" and line or " ")
 		end
-		local overlay_win, overlay_buf, _ = create_overlay_window(
-			current_win,
-			overlay_buffer_line,
-			0,
-			display_lines,
-			syntax_ft,
-			{
+		local overlay_win, overlay_buf, _ =
+			create_overlay_window(current_win, overlay_buffer_line, 0, display_lines, syntax_ft, {
 				bg_highlight = "CursorTabAddition",
 				min_width = win_width,
 				ns_id = ns_id,
 				row_offset = overlay_row_offset,
-			}
-		)
+			})
 		table.insert(completion_windows, { win_id = overlay_win, buf_id = overlay_buf })
 	end
 end
 
--- Function to show completion diff highlighting (called from Go)
----@param diff_result DiffResult Completion diff result from the server
+-- Show the changes of a completion.
+---@param groups Group[]
 ---@return boolean shown false in a floating window
-local function show_completion(diff_result)
+local function show_completion(groups)
 	clear_expected_line_state()
 
 	local current_buf = vim.api.nvim_get_current_buf()
@@ -844,10 +812,10 @@ local function show_completion(diff_result)
 	local topline = vim.fn.getwininfo(current_win)[1].topline
 	local max_row = 0
 	local extra_virt = 0
-	for _, group in ipairs(diff_result.groups or {}) do
+	for _, group in ipairs(groups) do
 		local nvim_line = group.buffer_line - 1
-		local line_count = group.end_line - group.start_line + 1
-		if group.render_hint == "stacked" then
+		local line_count = #group.lines
+		if is_stacked(group, current_win) then
 			local last_row = (nvim_line + 2 * line_count - 1 + extra_virt) - (topline - 1)
 			if last_row > max_row then
 				max_row = last_row
@@ -862,15 +830,14 @@ local function show_completion(diff_result)
 
 	local found_first_append = false
 
-	-- Process each group in order (groups are already sorted by start_line from Go)
-	for _, group in ipairs(diff_result.groups or {}) do
-		local is_single_line = group.start_line == group.end_line
+	-- Process each group in the order the server sends them
+	for _, group in ipairs(groups) do
+		local is_single_line = #group.lines == 1
 
 		-- Use buffer_line directly (1-indexed absolute buffer position computed by Go)
 		local nvim_line = group.buffer_line - 1 -- 0-indexed for nvim API
 
 		-- Handle character-level render hints (single-line only)
-		-- "stacked" is a layout hint for modifications, not a character-level hint
 		local is_char_hint = group.render_hint == "append_chars"
 			or group.render_hint == "replace_chars"
 			or group.render_hint == "delete_chars"
@@ -892,7 +859,7 @@ local function show_completion(diff_result)
 			render_addition(group, nvim_line, current_win, current_buf, syntax_ft, ns_id)
 		elseif group.type == "deletion" then
 			-- Deletions are always rendered per-line within the group
-			for i = 1, (group.end_line - group.start_line + 1) do
+			for i = 1, #group.lines do
 				highlight_removed_line(nvim_line + i - 1, current_buf, ns_id)
 			end
 		end
@@ -900,7 +867,7 @@ local function show_completion(diff_result)
 	return true
 end
 
--- Function to show cursor prediction jump text (called from Go)
+-- Show the jump text of a cursor target.
 ---@param line_num integer Predicted line number (1-indexed)
 ---@return boolean shown false in a floating window
 local function show_cursor_prediction(line_num)
@@ -1011,65 +978,43 @@ function ui.ensure_close_all()
 	clear_expected_line_state()
 end
 
--- Show completion diff highlighting. Reports whether it shows it, and the
--- error that kept it from rendering.
----@param diff_result DiffResult Completion diff result from the server
+-- Show the changes of a completion, made for the current text. Reports
+-- whether it shows them, and the error that kept it from rendering.
+---@param groups Group[]
 ---@return boolean shown
 ---@return string|nil err
-function ui.show_completion(diff_result)
+function ui.show_completion(groups)
 	ui.close_all()
-	local ok, result = pcall(show_completion, diff_result)
+	local ok, result = pcall(show_completion, groups)
 	if not ok or not result then
 		ui.close_all()
 		return false, not ok and tostring(result) or nil
 	end
 	has_completion = true
-	shown = shown_now(diff_result.id, diff_result.tick)
 	return true
 end
 
--- Show cursor prediction jump text. Reports whether it shows it, and the
--- error that kept it from rendering.
----@param target {line: integer, id: integer, tick: integer} Predicted line (1-indexed), display id, and text tick
+-- Show a cursor target. Reports whether it shows it, and the error that kept
+-- it from rendering.
+---@param line integer 1-indexed
 ---@return boolean shown
 ---@return string|nil err
-function ui.show_cursor_prediction(target)
+function ui.show_cursor_prediction(line)
 	ui.close_all()
-	local ok, result = pcall(show_cursor_prediction, target.line)
+	local ok, result = pcall(show_cursor_prediction, line)
 	if not ok or not result then
 		ui.close_all()
 		return false, not ok and tostring(result) or nil
 	end
 	has_cursor_prediction = true
-	shown = shown_now(target.id, target.tick)
 	return true
 end
 
--- Close all UI elements and reset state (for on_reject)
+-- Close all UI elements and reset state.
 function ui.close_all()
 	ui.ensure_close_all()
 	has_completion = false
 	has_cursor_prediction = false
-	shown = nil
-end
-
--- What is shown, for an accept to name: nil when nothing is.
----@return ShownDisplay|nil
-function ui.shown()
-	return shown
-end
-
--- Whether the editor is as the user saw what is shown: same text tick,
--- cursor line and cursor. Neovim reports text typed ahead in Insert mode only
--- after the mappings of the keys that follow ran, so the line tells it first.
----@param tick integer Text tick of the current buffer
----@return boolean
-function ui.shown_is_current(tick)
-	if not shown or shown.tick ~= tick or shown.line ~= vim.api.nvim_get_current_line() then
-		return false
-	end
-	local cursor = vim.api.nvim_win_get_cursor(0)
-	return shown.cursor[1] == cursor[1] and shown.cursor[2] == cursor[2]
 end
 
 -- Check if completion is visible
@@ -1114,14 +1059,13 @@ function ui.typing_matches_completion(line_num, current_content)
 end
 
 -- Show the rest of the completion after the user typed matching content,
--- before the server renders it again, as of text tick. Reports whether any
--- of it is left to show.
+-- until the server shows it again for the new text. Reports whether any of
+-- it is left to show.
 ---@param line_num integer Current cursor line (1-indexed)
 ---@param current_content string Current line content
----@param tick integer Text tick of the buffer with the typing
 ---@return boolean left
-function ui.update_ghost_text_for_typing(line_num, current_content, tick)
-	if not expected_line or not shown then
+function ui.update_ghost_text_for_typing(line_num, current_content)
+	if not expected_line then
 		return false
 	end
 	local current_len = #current_content
@@ -1129,7 +1073,6 @@ function ui.update_ghost_text_for_typing(line_num, current_content, tick)
 	if remaining_ghost == "" then
 		return false
 	end
-	shown = shown_now(shown.id, tick)
 	if not append_chars_extmark_id or not append_chars_buf or not vim.api.nvim_buf_is_valid(append_chars_buf) then
 		return true
 	end

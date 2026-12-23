@@ -46,8 +46,8 @@ function M.get_context(bufnr, row, col, max_siblings)
 
 	local cursor_node = vim.treesitter.get_node({ bufnr = bufnr, pos = { row, col } })
 	if not cursor_node then
-		-- nil, not {}: an empty table encodes as a msgpack array, which the Go
-		-- client cannot decode into a map.
+		-- nil, not {}: an empty table encodes as a JSON array, which the
+		-- server cannot decode into its symbols.
 		return nil
 	end
 
@@ -155,7 +155,7 @@ function M.get_context(bufnr, row, col, max_siblings)
 	}
 end
 
----Get treesitter node types from cursor to root.
+---Get treesitter node types from cursor to root, none without a parser.
 ---@param bufnr integer Buffer number
 ---@param row integer 1-indexed cursor row
 ---@param col integer 0-indexed cursor column
@@ -167,8 +167,8 @@ function M.cursor_scopes(bufnr, row, col)
 		col = col - 1
 	end
 
-	local node = vim.treesitter.get_node({ bufnr = bufnr, pos = { row, col } })
-	if not node then
+	local ok, node = pcall(vim.treesitter.get_node, { bufnr = bufnr, pos = { row, col } })
+	if not ok then
 		return {}
 	end
 

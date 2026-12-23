@@ -81,6 +81,7 @@ an error. A list option replaces the default list. >lua
     behavior = {
       idle_completion_delay = 50,
       text_change_debounce = 50,
+      edit_commit_delay = -1,
       max_visible_lines = 12,
       cursor_prediction = {
         enabled = true,
@@ -106,6 +107,7 @@ an error. A list option replaces the default list. >lua
       temperature = 0.0,
       -- context_size: inline, fim, zeta-2.1, zeta-2: 1024; sweep, zeta: max_tokens
       max_tokens = 512,      -- inline: 64, fim: 128
+      max_prompt_bytes = 0,  -- sweep only
       top_k = 50,
       top_p = 0.0,
       completion_timeout = 5000,
@@ -206,6 +208,11 @@ BEHAVIOR OPTIONS                                   *cursortab-config-behavior*
     Milliseconds after the last text change before a completion is
     requested. -1 turns off requests on text change. Default: 50.
 
+`behavior.edit_commit_delay`
+    Milliseconds without typing after which your edits join the edit
+    history that the model sees, as they do when you leave insert mode or
+    accept. -1 waits for those. Default: -1.
+
 `behavior.idle_completion_delay`
     Milliseconds the cursor must rest in normal mode, after moving or
     leaving insert mode, before a completion is requested. -1 turns it off.
@@ -258,7 +265,8 @@ BEHAVIOR OPTIONS                                   *cursortab-config-behavior*
     Default: true.
 
 Automatic requests are also skipped in a buffer without unsaved changes,
-and, for the inline provider, with code to the right of the cursor.
+and, for the inline provider, with code to the right of the cursor. A buffer
+with bytes that are not valid UTF-8 gets no completions.
 
 ------------------------------------------------------------------------------
 PROVIDER OPTIONS                                   *cursortab-config-provider*
@@ -303,6 +311,11 @@ PROVIDER OPTIONS                                   *cursortab-config-provider*
     cursor and read the rest. Must be greater than 0. Copilot, windsurf,
     and mercuryapi ignore it. Default: 1024 for inline, fim, zeta-2.1, and
     zeta-2; `max_tokens` for sweep and zeta.
+
+`provider.max_prompt_bytes`
+    Most bytes of the prompt (sweep only). Context that does not fit is
+    left out; if the edit itself does not fit, the request is skipped.
+    0 for no limit. Default: 0.
 
 `provider.max_diff_history_tokens`
     Most tokens of recent edits sent as context. 0 for no limit.
@@ -485,9 +498,8 @@ require("cursortab").partial_accept()             *cursortab.partial_accept()*
       end, { expr = true })
 <
 require("cursortab").is_completing()               *cursortab.is_completing()*
-    True from an accept until the server handled it, and then while the
-    buffer and the cursor stay as the edit left them. nvim-cmp and
-    blink.cmp are patched to stay closed meanwhile.
+    True after an accept while the buffer and the cursor stay as its edit
+    left them. nvim-cmp and blink.cmp are patched to stay closed meanwhile.
 
 require("cursortab").restart()                           *cursortab.restart()*
     Same as |:CursortabRestart|.

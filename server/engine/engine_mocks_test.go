@@ -4,53 +4,43 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"cursortab/buffer"
 	"cursortab/ctx"
 	"cursortab/history"
 	"cursortab/metrics"
-	"cursortab/text"
+	"cursortab/protocol"
+	"cursortab/protocol/protocoltest"
 	"cursortab/types"
 )
 
-// mockBuffer is an in-memory Buffer. It applies the engine's edits and
-// records what the engine displays. Tests change it only while the engine is
-// settled.
+// mockBuffer is the frontend of the tests: a protocoltest.Frontend that also
+// answers the context requests, and fails on demand. Tests change its fields
+// only while the engine is settled; post syncs the document before each
+// event, as a frontend sends its changes before the event.
 type mockBuffer struct {
-	mu             sync.Mutex
-	lines          []string
-	row            int // 1-indexed
-	col            int // 0-indexed byte column
-	path           string
-	viewportTop    int
-	viewportBottom int
-	unmodified     bool
-	switchOnSync   bool   // Next Sync reports a buffer switch
-	pathOnSync     string // Next Sync renames the buffer to this path
-	diagnostics    *types.Diagnostics
-	treesitter     *types.TreesitterContext
-	executeErr     error   // Error of applying a displayed completion
-	moveErr        error   // Error of moving the cursor
-	syncErrs       []error // Results of the next Syncs, in order
-	syncPanics     bool
-	hidden         bool // The editor shows no render, as after a change it did not report yet
-	mode           string
+	protocoltest.Frontend
+	diagnostics []*types.Diagnostic
+	treesitter  *types.TreesitterContext
+	scopes      []string
+	scopesErr   error
+	// switchDocument makes the next post open another document.
+	switchDocument bool
+	// hidden makes the frontend fail to show what the engine shows, as when
+	// its window closed.
+	hidden bool
+	// clearPanics makes the next Clear panic.
+	clearPanics bool
+	docs        int // Documents opened
 
-	// tick is the text tick of tickLines, which it bumps once lines differ.
-	tick      int
-	tickLines []string
-
+	mu               sync.Mutex
+	renders          int // Completions shown
+	displays         int // Shows and clears
+	accepted         int // Accepts applied
 	diagnosticsCalls int
 	treesitterCalls  int
-	acceptsAnswered  int
-	renders          int  // Completions displayed
-	shown            bool // A completion is displayed
-	target           int  // Line of the displayed cursor target, 0 for none
-	displayID        int  // Display id of what is shown, 0 for nothing
 }
 
 func newMockBuffer(lines ...string) *mockBuffer {
@@ -58,243 +48,112 @@ func newMockBuffer(lines ...string) *mockBuffer {
 		lines = []string{"line 1", "line 2", "line 3"}
 	}
 	return &mockBuffer{
-		lines:          lines,
-		row:            1,
-		path:           "test.go",
-		viewportTop:    1,
-		viewportBottom: 50,
-		tick:           1,
-		tickLines:      slices.Clone(lines),
+		docs: 1,
+		Frontend: protocoltest.Frontend{
+			Doc:       "doc1",
+			Path:      "/workspace/test.go",
+			Workspace: "/workspace",
+			Lines:     lines,
+			Row:       1,
+			// Modified so that completions are not suppressed.
+			Modified: true,
+			Viewport: protocoltest.Viewport{Top: 1, Bottom: 50},
+		},
 	}
 }
 
-func (b *mockBuffer) Sync() (bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.syncPanics {
-		panic("sync bug")
+func (b *mockBuffer) Show(show protocol.Show) {
+	b.countDisplay()
+	if b.hidden {
+		b.Frontend.Clear()
+		state := b.State()
+		state.Shown = show.ID
+		b.Server.HandleEvent(protocol.Event{Type: protocol.EventDisplayFailed, State: state})
+		return
 	}
-	if len(b.syncErrs) > 0 {
-		err := b.syncErrs[0]
-		b.syncErrs = b.syncErrs[1:]
-		if err != nil {
-			return false, err
-		}
+	before := b.Shown()
+	b.Frontend.Show(show)
+	if after := b.Shown(); after != nil && after.Kind == protocol.KindCompletion &&
+		(before == nil || before.ID != after.ID || before.Version != after.Version) {
+		b.mu.Lock()
+		b.renders++
+		b.mu.Unlock()
 	}
-	switched := b.switchOnSync
-	b.switchOnSync = false
-	if b.pathOnSync != "" {
-		b.path, b.pathOnSync = b.pathOnSync, ""
+}
+
+func (b *mockBuffer) Clear() {
+	if b.clearPanics {
+		b.clearPanics = false
+		panic("clear bug")
 	}
-	return switched, nil
+	b.countDisplay()
+	b.Frontend.Clear()
 }
 
-func (b *mockBuffer) WorkspacePath() string { return "/workspace" }
-
-func (b *mockBuffer) ID() int { return 1 }
-
-func (b *mockBuffer) Tick() int {
+func (b *mockBuffer) countDisplay() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.textTick()
+	b.displays++
 }
 
-// textTick returns the text tick of lines, as Neovim counts changes: tests
-// change lines directly, so a change shows when the lines are read.
-func (b *mockBuffer) textTick() int {
-	if !slices.Equal(b.lines, b.tickLines) {
-		b.tick++
-		b.tickLines = slices.Clone(b.lines)
-	}
-	return b.tick
-}
-
-// Modified defaults to true so completions are not suppressed in tests.
-func (b *mockBuffer) Modified() bool { return !b.unmodified }
-
-func (b *mockBuffer) Lines() []string {
+// displayCount returns how many shows and clears the frontend got.
+func (b *mockBuffer) displayCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.lines
+	return b.displays
 }
 
-func (b *mockBuffer) Row() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.row
-}
-
-func (b *mockBuffer) Col() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.col
-}
-
-func (b *mockBuffer) Path() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.path
-}
-
-func (b *mockBuffer) Filetype() string { return "" }
-
-func (b *mockBuffer) ViewportBounds() (top, bottom int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.viewportTop, b.viewportBottom
-}
-
-func (b *mockBuffer) AvailableWidth() int { return 120 }
-
-func (b *mockBuffer) Diagnostics() *types.Diagnostics {
+func (b *mockBuffer) Diagnostics(context.Context) []*types.Diagnostic {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.diagnosticsCalls++
 	return b.diagnostics
 }
 
-func (b *mockBuffer) TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext {
+func (b *mockBuffer) Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.treesitterCalls++
 	return b.treesitter
 }
 
-func (b *mockBuffer) CursorScopes() []string { return nil }
-
-func (b *mockBuffer) PrepareCompletion(id, startLine, endLineInc int, lines []string, groups []*text.Group) (buffer.Batch, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	batch := &mockApplyBatch{buf: b, tick: b.textTick(), edit: history.Edit{
-		StartLine:  startLine,
-		EndLineInc: endLineInc,
-		Lines:      slices.Clone(lines),
-	}}
-	if b.hidden {
-		return batch, false
-	}
-	b.renders++
-	b.shown = true
-	b.target = 0
-	b.displayID = id
-	return batch, true
+func (b *mockBuffer) Scopes(context.Context, int, int) ([]string, error) {
+	return b.scopes, b.scopesErr
 }
 
-// mockApplyBatch applies an edit the way nvim_buf_set_lines does: the range
-// must lie in the buffer and must not end before it starts. Like the Neovim
-// batch, it fails once the text changed since it was rendered.
-type mockApplyBatch struct {
-	buf  *mockBuffer
-	tick int
-	edit history.Edit
+func (b *mockBuffer) Related(context.Context) []*types.RelatedFile { return nil }
+
+// sync sends the engine what changed of the document, after switching to
+// another document when asked.
+func (b *mockBuffer) sync() {
+	if b.switchDocument {
+		b.switchDocument = false
+		b.docs++
+		b.Doc = fmt.Sprint("doc", b.docs)
+	}
+	b.Sync()
 }
 
-func (m *mockApplyBatch) Execute() error {
-	b := m.buf
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.executeErr != nil {
-		return b.executeErr
+// displayedID returns the display id of what is shown, 0 for nothing.
+func (b *mockBuffer) displayedID() int {
+	if show := b.Shown(); show != nil {
+		return show.ID
 	}
-	if b.textTick() != m.tick {
-		return fmt.Errorf("the buffer changed since the edit was computed")
-	}
-	b.shown = false
-	return b.apply(m.edit)
+	return 0
 }
 
-func (b *mockBuffer) apply(edit history.Edit) error {
-	start, end := edit.StartLine-1, edit.EndLineInc
-	if start < 0 || end > len(b.lines) {
-		return fmt.Errorf("index out of bounds: %d..%d of %d lines", start, end, len(b.lines))
-	}
-	if start > end {
-		return fmt.Errorf("'start' is higher than 'end': %d > %d", start, end)
-	}
-	b.lines = edit.Apply(b.lines)
-	return nil
-}
-
-func (b *mockBuffer) ShowCursorTarget(id, line int) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.hidden {
-		return false
-	}
-	b.shown = false
-	b.target = line
-	b.displayID = id
-	return true
-}
-
-func (b *mockBuffer) ClearUI() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.shown = false
-	b.target = 0
-	b.displayID = 0
-}
-
-func (b *mockBuffer) FinishAccept() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.acceptsAnswered++
-}
-
-func (b *mockBuffer) MoveCursor(line int, center, mark bool) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.moveErr != nil {
-		return b.moveErr
-	}
-	if line < 1 || line > len(b.lines) {
-		return fmt.Errorf("cursor position outside buffer: line %d of %d", line, len(b.lines))
-	}
-	b.row = line
-	b.col = len(b.lines[line-1]) - len(strings.TrimLeft(b.lines[line-1], " \t"))
-	return nil
-}
-
-func (b *mockBuffer) AppendText(line int, txt string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if line < 1 || line > len(b.lines) {
-		return fmt.Errorf("index out of bounds: line %d of %d", line, len(b.lines))
-	}
-	b.lines = slices.Clone(b.lines)
-	b.lines[line-1] += txt
-	b.row, b.col = line, len(b.lines[line-1])
-	return nil
-}
-
-func (b *mockBuffer) SetLines(edit history.Edit) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.apply(edit); err != nil {
-		return err
-	}
-	b.row, b.col = edit.StartLine, 0
-	if n := len(edit.Lines); n > 0 {
-		b.row, b.col = edit.StartLine+n-1, len(edit.Lines[n-1])
-	}
-	b.row = max(1, min(b.row, len(b.lines)))
-	return nil
-}
-
-// editorState returns the editor state as the editor reports it with each
-// event. An accept names what is shown.
-func (b *mockBuffer) editorState() buffer.EditorState {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	pos := buffer.EditorState{Row: b.row, Col: b.col, Buf: 1, Tick: b.textTick(), Mode: b.mode, Shown: b.displayID}
-	for i, line := range b.lines {
-		if i < b.row-1 {
-			pos.Offset += len(line) + 1
+// display returns what the frontend displays: the completions shown so far,
+// whether one is shown, and the cursor target line.
+func (b *mockBuffer) display() (renders int, shown bool, target int) {
+	if show := b.Shown(); show != nil {
+		shown = show.Kind == protocol.KindCompletion
+		if show.Kind == protocol.KindTarget {
+			target = show.Accept.Cursor.Line + 1
 		}
-		pos.Size += len(line) + 1
 	}
-	pos.Offset += b.col
-	return pos
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.renders, shown, target
 }
 
 // mockProvider answers each request with the next queued response, or an
@@ -543,33 +402,30 @@ func (r *recordingSender) find(eventType metrics.EventType) *metrics.Event {
 	return nil
 }
 
-// harness runs an engine on a mock buffer and drives it through editor
-// events, as an editor does.
+// harness runs an engine with a mock frontend and drives it through its
+// events, as a frontend does.
 type harness struct {
 	t       *testing.T
 	eng     *Engine
 	buf     *mockBuffer
 	clock   *mockClock
 	history *history.Store
-
-	mu       sync.Mutex
-	statuses []types.EngineStatus
 }
 
 // harnessOption adjusts the dependencies or the config of a harness engine.
 type harnessOption func(*Deps, *Config)
 
 // newHarness starts an engine with the plugin defaults, without idle
-// completions, and enters the buffer in insert mode.
+// completions, and enters the document in insert mode.
 func newHarness(t *testing.T, buf *mockBuffer, prov Provider, opts ...harnessOption) *harness {
 	t.Helper()
 	h := &harness{t: t, buf: buf, clock: newMockClock(), history: history.NewStore(3)}
 	deps := Deps{
-		Provider:      prov,
-		Buffer:        buf,
-		Clock:         h.clock,
-		History:       h.history,
-		StateNotifier: h.recordStatus,
+		Provider: prov,
+		Editor:   buf,
+		Context:  buf,
+		Clock:    h.clock,
+		History:  h.history,
 	}
 	config := Config{
 		CompletionTimeout:   5 * time.Second,
@@ -588,50 +444,62 @@ func newHarness(t *testing.T, buf *mockBuffer, prov Provider, opts ...harnessOpt
 		opt(&deps, &config)
 	}
 	h.eng = New(deps, config)
+	buf.Server = h.eng
 	go h.eng.Run()
 	t.Cleanup(h.eng.Close)
-	h.send("buf_enter", "insert_enter")
+	h.send("insert_enter")
 	return h
 }
 
-func (h *harness) recordStatus(status types.EngineStatus) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.statuses = append(h.statuses, status)
-}
-
 // status returns the last published status.
-func (h *harness) status() types.EngineStatus {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.statuses[len(h.statuses)-1]
+func (h *harness) status() protocol.Status {
+	statuses := h.buf.Statuses()
+	return statuses[len(statuses)-1]
 }
 
-func (h *harness) published(status types.EngineStatus) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return slices.Contains(h.statuses, status)
+func (h *harness) published(status protocol.Status) bool {
+	return slices.Contains(h.buf.Statuses(), status)
 }
 
-// post sends editor events without waiting. Entering and leaving insert
-// mode switch the mode the editor reports.
+// post sends frontend events without waiting, each after the changes of the
+// document. "open" sends only the changes. Entering and leaving insert mode
+// switch the mode the frontend reports. An accept the frontend cannot apply
+// sends nothing.
 func (h *harness) post(events ...string) {
 	h.t.Helper()
 	for _, name := range events {
-		if EventTypeFromString(name) == "" {
-			h.t.Fatalf("unknown editor event %q", name)
-		}
+		h.buf.sync()
 		switch name {
+		case "open":
+			continue
 		case "insert_enter":
-			h.buf.setMode("i")
+			h.buf.Mode = protocol.ModeInsert
 		case "insert_leave":
-			h.buf.setMode("n")
+			h.buf.Mode = protocol.ModeNormal
+		case protocol.EventAccept, protocol.EventPartialAccept:
+			if h.buf.Accept(name) {
+				h.buf.mu.Lock()
+				h.buf.accepted++
+				h.buf.mu.Unlock()
+			}
+			continue
 		}
-		h.eng.HandleEditorEvent(name, h.buf.editorState())
+		if EventTypeFromString(name) == "" {
+			h.t.Fatalf("unknown frontend event %q", name)
+		}
+		h.postState(name, 0)
 	}
 }
 
-// send sends editor events and waits until the engine settled.
+// postState sends event with the frontend state as of the last sync, naming
+// display shown.
+func (h *harness) postState(event string, shown int) {
+	state := h.buf.State()
+	state.Shown = shown
+	h.eng.HandleEvent(protocol.Event{Type: event, State: state})
+}
+
+// send sends frontend events and waits until the engine settled.
 func (h *harness) send(events ...string) Snapshot {
 	h.t.Helper()
 	h.post(events...)
@@ -669,30 +537,12 @@ func waitFor(t *testing.T, cond func() bool, label string) {
 	}
 }
 
-func (b *mockBuffer) setMode(mode string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.mode = mode
+func (b *mockBuffer) isShown() bool {
+	_, shown, _ := b.display()
+	return shown
 }
 
-// displayedID returns the display id of what is shown, 0 for nothing.
-func (b *mockBuffer) displayedID() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.displayID
-}
-
-// answered returns the number of accepts the engine answered.
-func (b *mockBuffer) answered() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.acceptsAnswered
-}
-
-// display returns what the buffer displays: the completions rendered so far,
-// whether one is shown, and the cursor target line.
-func (b *mockBuffer) display() (renders int, shown bool, target int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.renders, b.shown, b.target
+func (b *mockBuffer) targetLine() int {
+	_, _, target := b.display()
+	return target
 }

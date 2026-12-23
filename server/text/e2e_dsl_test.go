@@ -32,7 +32,7 @@ import (
 	"strings"
 )
 
-// formatExpected converts the Lua-format stages to the text DSL.
+// formatExpected converts stage views to the text DSL.
 // Returns "none" for nil/empty input.
 func formatExpected(stages []map[string]any) string {
 	if len(stages) == 0 {
@@ -49,7 +49,7 @@ func formatExpected(stages []map[string]any) string {
 		cursorCol := toInt(stage["cursor_col"])
 		fmt.Fprintf(&b, "stage @%d cursor=%d:%d\n", startLine, cursorLine, cursorCol)
 
-		// Handle both []any (from JSON parse) and []map[string]any (from ToLuaFormat)
+		// Handle both []any (from JSON parse) and []map[string]any (from stageView)
 		var groups []map[string]any
 		switch v := stage["groups"].(type) {
 		case []any:
@@ -93,7 +93,7 @@ func formatExpected(stages []map[string]any) string {
 	return b.String()
 }
 
-// parseExpected parses the text DSL back into Lua-format stages.
+// parseExpected parses the text DSL back into stage views.
 // Returns nil for "none" input.
 func parseExpected(s string) ([]map[string]any, error) {
 	s = strings.TrimSpace(s)

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -9,8 +10,134 @@ import (
 	"cursortab/assert"
 	"cursortab/ctx"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/types"
 )
+
+type slowContext struct {
+	noContext
+	started  chan struct{}
+	canceled chan error
+}
+
+func (s *slowContext) Related(ctx context.Context) []*types.RelatedFile {
+	close(s.started)
+	<-ctx.Done()
+	s.canceled <- ctx.Err()
+	return nil
+}
+
+func TestSwitchCancelsContextCollection(t *testing.T) {
+	reader := &slowContext{started: make(chan struct{}), canceled: make(chan error, 1)}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.RecentFiles{}}
+	h := newHarness(t, newMockBuffer(), prov, func(d *Deps, _ *Config) { d.Context = reader })
+	h.post("trigger_completion")
+	select {
+	case <-reader.started:
+	case <-time.After(time.Second):
+		t.Fatal("context request did not start")
+	}
+	h.buf.switchDocument = true
+	h.send("open")
+	select {
+	case err := <-reader.canceled:
+		assert.Equal(t, context.Canceled, err, "switch cancels the lookup before its deadline")
+	case <-time.After(time.Second):
+		t.Fatal("context request still pending")
+	}
+	assert.Equal(t, 0, prov.calls(), "superseded request never reaches provider")
+}
+
+func TestSlowContextDoesNotPreventCompletion(t *testing.T) {
+	reader := &slowContext{started: make(chan struct{}), canceled: make(chan error, 1)}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.RecentFiles{}}
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}})
+	h := newHarness(t, newMockBuffer("hello"), prov, func(d *Deps, _ *Config) { d.Context = reader })
+
+	snapshot := h.send("trigger_completion")
+	assert.Equal(t, "HasCompletion", snapshot.State, "provider can answer without related files")
+	assert.Equal(t, context.DeadlineExceeded, <-reader.canceled, "lookup has its own deadline")
+}
+
+func TestScopeGateAndMetricsUseRequestContext(t *testing.T) {
+	buf := newMockBuffer("hello")
+	buf.scopes = []string{"comment"}
+	buf.diagnostics = []*types.Diagnostic{{Message: "unused variable"}}
+	sender := &recordingSender{}
+	prov := newMockProvider()
+	prov.materials = ctx.Materials{ctx.Diagnostics{}}
+	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}})
+	h := newHarness(t, buf, prov, func(d *Deps, c *Config) {
+		d.Metrics = sender
+		c.DisabledIn = []string{"comment"}
+	})
+	h.send("text_changed")
+	assert.Equal(t, 0, prov.calls(), "automatic requests respect the disabled scope")
+	h.send("trigger_completion")
+	assert.True(t, buf.isShown(), "manual completion bypasses scope gate")
+	assert.Equal(t, 1, buf.diagnosticsCalls, "display reuses the request diagnostics")
+	waitFor(t, func() bool { return sender.find(metrics.EventShown) != nil }, "shown metric")
+	snapshot := sender.find(metrics.EventShown).Snapshot
+	assert.True(t, snapshot.HasDiagnostics, "request diagnostics")
+	assert.Equal(t, "comment", snapshot.TreesitterScope, "request scope")
+}
+
+func TestUnansweredScopeCheckStopsAutomaticRequests(t *testing.T) {
+	buf := newMockBuffer("hello")
+	buf.scopesErr = context.DeadlineExceeded
+	prov := newMockProvider()
+	h := newHarness(t, buf, prov, func(_ *Deps, c *Config) { c.DisabledIn = []string{"comment"} })
+
+	assert.Equal(t, "Idle", h.send("text_changed").State, "state")
+	assert.Equal(t, 0, prov.calls(), "the cursor can be in a disabled scope")
+	h.send("trigger_completion")
+	assert.Equal(t, 1, prov.calls(), "manual requests need no check")
+}
+
+// A change can shift the lines that work in flight is for, so the work stops
+// with the change, before the event that comes with it.
+func TestChangeStopsWorkInFlight(t *testing.T) {
+	stage := &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}
+	tests := []struct {
+		name  string
+		start func(*harness, *mockStreamingProvider)
+	}{
+		{"request", func(h *harness, prov *mockStreamingProvider) {
+			prov.hold(h.t)
+			h.post("trigger_completion")
+			waitFor(h.t, func() bool { return prov.calls() == 1 }, "request started")
+		}},
+		{"stream", func(h *harness, prov *mockStreamingProvider) {
+			prov.streams = []*mockCompletionStream{newMockCompletionStream(0, streamBuffer, nil)}
+			h.post("trigger_completion")
+			waitFor(h.t, func() bool { return h.status().State == "StreamingCompletion" }, "stream started")
+		}},
+		{"prefetch", func(h *harness, prov *mockStreamingProvider) {
+			prov.respond(&types.CompletionResponse{
+				Completion:   stage,
+				CursorTarget: &types.CursorPredictionTarget{LineNumber: 1, ShouldRetrigger: true},
+			})
+			h.send("trigger_completion")
+			prov.hold(h.t)
+			h.post("accept")
+			waitFor(h.t, func() bool { return prov.calls() == 2 }, "prefetch started")
+			waitFor(h.t, func() bool { return h.status() == protocol.Status{State: "Idle", Pending: true} }, "accepted")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, prov := newStreamHarness(t)
+			tt.start(h, prov)
+
+			h.buf.Lines = slices.Clone(h.buf.Lines[1:])
+			h.post("open")
+			waitFor(t, func() bool { return h.status() == protocol.Status{State: "Idle"} }, "work stopped")
+			assert.False(t, h.buf.isShown(), "nothing shown")
+		})
+	}
+}
 
 func TestRequestErrorReturnsToIdle(t *testing.T) {
 	prov := newMockProvider()
@@ -20,12 +147,12 @@ func TestRequestErrorReturnsToIdle(t *testing.T) {
 	snapshot := h.send("trigger_completion")
 
 	assert.Equal(t, "Idle", snapshot.State, "provider error finishes the request")
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "nothing pending")
 }
 
 func TestRequestCollectsOnlyRequiredMaterials(t *testing.T) {
 	buf := newMockBuffer("existing")
-	buf.diagnostics = &types.Diagnostics{FilePath: "test.go"}
+	buf.diagnostics = []*types.Diagnostic{{Message: "unused variable"}}
 	buf.treesitter = &types.TreesitterContext{EnclosingSignature: "func main()"}
 	prov := newMockProvider()
 	prov.materials = ctx.Materials{ctx.Diagnostics{}}
@@ -38,7 +165,7 @@ func TestRequestCollectsOnlyRequiredMaterials(t *testing.T) {
 	assert.Equal(t, 0, buf.treesitterCalls, "treesitter not collected")
 	diagnostics, ok := ctx.Find[ctx.Diagnostics](prov.input(0).Materials)
 	assert.True(t, ok, "diagnostics passed to the provider")
-	assert.Equal(t, buf.diagnostics, diagnostics.Data, "diagnostics data")
+	assert.Equal(t, &types.Diagnostics{FilePath: "test.go", Items: buf.diagnostics}, diagnostics.Data, "diagnostics data")
 }
 
 // A provider that needs the live editor state cannot predict the next edit
@@ -55,21 +182,6 @@ func TestAcceptDoesNotPrefetchWithLiveEditorStateProvider(t *testing.T) {
 	assert.Equal(t, 1, prov.calls(), "no prefetch after accept")
 }
 
-func TestAcceptApplyErrorResetsToIdle(t *testing.T) {
-	buf := newMockBuffer()
-	buf.executeErr = errors.New("execute failed")
-	prov := newMockProvider()
-	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"x"}})
-	h := newHarness(t, buf, prov)
-	h.send("trigger_completion")
-
-	snapshot := h.send("accept")
-
-	assert.Equal(t, "Idle", snapshot.State, "state after a failed apply")
-	assert.False(t, buf.shown, "completion cleared")
-	assert.Equal(t, []string{"line 1", "line 2", "line 3"}, buf.lines, "buffer unchanged")
-}
-
 func TestTypingRestartsIdleTimer(t *testing.T) {
 	prov := newMockProvider()
 	h := newHarness(t, newMockBuffer(), prov, func(_ *Deps, c *Config) {
@@ -77,12 +189,12 @@ func TestTypingRestartsIdleTimer(t *testing.T) {
 		c.IdleCompletionDelay = 500 * time.Millisecond
 	})
 
-	h.buf.lines = []string{"line 1x", "line 2", "line 3"}
-	h.buf.col = 7
+	h.buf.Lines = []string{"line 1x", "line 2", "line 3"}
+	h.buf.Col = 7
 	h.send("text_changed")
 	h.clock.Advance(400 * time.Millisecond)
-	h.buf.lines = []string{"line 1xy", "line 2", "line 3"}
-	h.buf.col = 8
+	h.buf.Lines = []string{"line 1xy", "line 2", "line 3"}
+	h.buf.Col = 8
 	h.send("text_changed")
 	h.clock.Advance(400 * time.Millisecond)
 	h.settle()
@@ -100,11 +212,11 @@ func TestManualFlagReachesMetrics(t *testing.T) {
 	prov := newMockProvider()
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"hello world"}})
 	h := newHarness(t, newMockBuffer("hello"), prov, func(d *Deps, _ *Config) { d.Metrics = sender })
-	h.buf.col = 5
+	h.buf.Col = 5
 
 	h.send("trigger_completion")
-	h.buf.lines = []string{"hello w"}
-	h.buf.col = 7
+	h.buf.Lines = []string{"hello w"}
+	h.buf.Col = 7
 	h.send("text_changed")
 	h.send("accept")
 	h.eng.Close()
@@ -130,7 +242,7 @@ func TestPrefetchOfLastStageSeesItApplied(t *testing.T) {
 	h.send("accept")
 
 	want := []string{"x = 10", "", "def f():", "    return 1", "", "if True:", "    pass"}
-	assert.Equal(t, want, h.buf.lines, "buffer after the last stage")
+	assert.Equal(t, want, h.buf.Lines, "buffer after the last stage")
 	assert.Equal(t, want, prov.input(1).Current.File.Lines, "prefetch input")
 }
 
@@ -151,11 +263,9 @@ func TestUserActionDropsRunningPrefetch(t *testing.T) {
 			waitFor(t, func() bool { return prov.calls() == 2 }, "prefetch started")
 			switch action {
 			case "type":
-				buf.mu.Lock()
-				buf.lines = slices.Clone(buf.lines)
-				buf.lines[0] += "!"
-				buf.col = len(buf.lines[0])
-				buf.mu.Unlock()
+				buf.Lines = slices.Clone(buf.Lines)
+				buf.Lines[0] += "!"
+				buf.Col = len(buf.Lines[0])
 				h.post("text_changed")
 			case "esc":
 				h.post("esc")
@@ -164,9 +274,7 @@ func TestUserActionDropsRunningPrefetch(t *testing.T) {
 			waitFor(t, func() bool { return !h.status().Pending }, "prefetch answered")
 
 			assert.Equal(t, "Idle", h.status().State, "nothing shown")
-			buf.mu.Lock()
-			assert.Equal(t, 0, buf.target, "no cursor target from the stale prefetch")
-			buf.mu.Unlock()
+			assert.Equal(t, 0, buf.targetLine(), "no cursor target from the stale prefetch")
 		})
 	}
 }
@@ -203,7 +311,7 @@ func TestAcceptCursorTargetWhilePrefetchRuns(t *testing.T) {
 		prov.release()
 		snapshot := h.settle()
 
-		assert.Equal(t, 10, h.buf.Row(), "cursor at the target")
+		assert.Equal(t, 10, h.buf.Row, "cursor at the target")
 		assert.Equal(t, "HasCompletion", snapshot.State, "prefetch shown")
 		assert.Equal(t, "line ten", snapshot.StagedLines[9], "prefetched completion")
 	})
@@ -213,11 +321,11 @@ func TestAcceptCursorTargetWhilePrefetchRuns(t *testing.T) {
 		h.handled()
 		waitFor(t, func() bool {
 			prov.tryRelease()
-			return h.status() == types.EngineStatus{State: "Idle"}
+			return h.status() == protocol.Status{State: "Idle"}
 		}, "requests answered")
 
 		_, shown, target := h.buf.display()
-		assert.Equal(t, 10, h.buf.Row(), "cursor at the target")
+		assert.Equal(t, 10, h.buf.Row, "cursor at the target")
 		assert.False(t, shown, "nothing displayed")
 		assert.Equal(t, 0, target, "no cursor target")
 	})
@@ -229,7 +337,7 @@ func TestPrefetchDoesNotInterruptShownCompletion(t *testing.T) {
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 5, Lines: []string{"line one", "line 2", "line 3", "line 4", "line five"}})
 	prov.push(&types.Completion{StartLine: 10, EndLineInc: 10, Lines: []string{"line ten"}})
 	h := newHarness(t, newMockBuffer(numbered(12, "line %d")...), prov)
-	h.buf.row = 3
+	h.buf.Row = 3
 	h.send("trigger_completion")
 	prov.hold(t)
 	h.post("accept")
@@ -239,14 +347,14 @@ func TestPrefetchDoesNotInterruptShownCompletion(t *testing.T) {
 	prov.release()
 	snapshot := h.settle()
 
-	_, shown, target := h.buf.display()
-	assert.Equal(t, "HasCompletion", snapshot.State, "last stage still shown")
-	assert.True(t, shown, "last stage displayed")
-	assert.Equal(t, 0, target, "no cursor target")
+	assert.Equal(t, "HasCursorTarget", snapshot.State, "cursor target to the last stage still shown")
+	assert.Equal(t, 5, h.buf.targetLine(), "cursor target")
 	assert.Len(t, 12, snapshot.StagedLines, "staged lines")
 	assert.Equal(t, "line five", snapshot.StagedLines[4], "last stage")
 	h.send("accept")
-	assert.Equal(t, 10, h.buf.target, "prefetch predicts the next edit")
+	assert.True(t, h.buf.isShown(), "last stage displayed")
+	h.send("accept")
+	assert.Equal(t, 10, h.buf.targetLine(), "prefetch predicts the next edit")
 }
 
 // A panic of the provider ends its request; the session goes on.
@@ -258,7 +366,7 @@ func TestProviderPanicEndsTheRequest(t *testing.T) {
 	snapshot := h.send("trigger_completion")
 
 	assert.Equal(t, "Idle", snapshot.State, "request ended")
-	assert.Equal(t, types.EngineStatus{State: "Idle"}, h.status(), "nothing pending")
+	assert.Equal(t, protocol.Status{State: "Idle"}, h.status(), "nothing pending")
 	prov.mu.Lock()
 	prov.panics = false
 	prov.mu.Unlock()
@@ -272,7 +380,7 @@ func TestRestartedDebounceTimeoutIsIgnored(t *testing.T) {
 	prov := newMockProvider()
 	clock := newMockClock()
 	buf := newMockBuffer()
-	e := New(Deps{Provider: prov, Buffer: buf, Clock: clock}, Config{
+	e := New(Deps{Provider: prov, Editor: buf, Clock: clock}, Config{
 		CompletionTimeout:   time.Second,
 		IdleCompletionDelay: -1,
 		TextChangeDebounce:  50 * time.Millisecond,
@@ -298,10 +406,8 @@ func TestUserActionsEndShownCompletion(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			h, _ := showCompletion(t, &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}, nil, 1, 0)
 			if action == "file_switch" {
-				h.buf.mu.Lock()
-				h.buf.switchOnSync = true
-				h.buf.mu.Unlock()
-				action = "buf_enter"
+				h.buf.switchDocument = true
+				action = "open"
 			}
 
 			snapshot := h.send(action)

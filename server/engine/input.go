@@ -9,7 +9,7 @@ import (
 // completionInputOptions describe a buffer other than the current one, as
 // it will be after an accept.
 type completionInputOptions struct {
-	lines     []string // The buffer lines; the current ones when nil
+	lines     []string // The document lines; the current ones when nil
 	cursorRow int      // The cursor, at the start of this row; the current one when 0
 }
 
@@ -19,7 +19,7 @@ func (e *Engine) buildContextSourceInput(opts completionInputOptions, requiremen
 	return ctx.ContextSourceInput{
 		Current:  current,
 		Snapshot: snapshot,
-		Buffer:   e.buffer,
+		Buffer:   e.context,
 		Limits: ctx.CollectionLimits{
 			MaxSiblings:        defaultMaxSiblings,
 			MaxDiffBytes:       defaultMaxDiffBytes,
@@ -34,16 +34,16 @@ func (e *Engine) buildContextSourceInput(opts completionInputOptions, requiremen
 func (e *Engine) buildCurrentSnapshot(opts completionInputOptions) ctx.CurrentSnapshot {
 	lines := opts.lines
 	if lines == nil {
-		lines = e.buffer.Lines()
+		lines = e.doc.lines
 	}
-	row, col := e.buffer.Row(), e.buffer.Col()
+	row, col := e.doc.row, e.doc.col
 	if opts.cursorRow > 0 {
 		row, col = opts.cursorRow, 0
 	}
 	return ctx.CurrentSnapshot{
-		WorkspacePath: e.buffer.WorkspacePath(),
+		WorkspacePath: e.doc.workspace,
 		File: ctx.FileSnapshot{
-			Path:  e.buffer.Path(),
+			Path:  e.doc.path,
 			Lines: slices.Clone(lines),
 		},
 		Cursor: ctx.CursorPosition{
@@ -63,7 +63,7 @@ func (e *Engine) buildFileContextSnapshot(requirements ctx.Materials) ctx.FileCo
 		return ctx.FileContextSnapshot{}
 	}
 
-	currentPath := e.buffer.Path()
+	currentPath := e.doc.path
 	snapshot := ctx.FileContextSnapshot{NowNs: e.clock.Now().UnixNano()}
 	if needs.RecentFileLines || needs.RecentFileDiffHistories {
 		for _, file := range e.history.Recent(currentPath) {

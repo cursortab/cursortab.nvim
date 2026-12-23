@@ -1,13 +1,12 @@
 package scenario
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
-	"sync"
-	"sync/atomic"
 
-	"cursortab/buffer"
 	"cursortab/eval/cassette"
+	"cursortab/provider/copilot"
 )
 
 // CopilotRequestBody is the request body of a Copilot cassette interaction:
@@ -23,64 +22,22 @@ func CopilotRequestBody(lines []string, row, col int) []byte {
 	return body
 }
 
-// cassetteCopilotLSP replays Copilot LSP exchanges from a cassette. The
-// provider calls SendCopilotNESRequest, and the registered handler gets the
-// recorded edits JSON of the next step of the run, when it was recorded for
-// the same buffer and cursor, see CopilotRequestBody.
-//
-// This implements copilot.LSPBuffer so the same copilot.Provider that runs
-// in production Neovim can run against recordings. A request without a
-// recording gets an error answer, and Err reports it after the run.
+// cassetteCopilotLSP replays Copilot LSP exchanges from a cassette: each
+// request gets the recorded edits of the next step of the run, when it was
+// recorded for the same buffer and cursor, see CopilotRequestBody. A request
+// without a recording fails, and Err reports it after the run.
 type cassetteCopilotLSP struct {
 	*cassette.Replayer
-	buf      *fakeBuffer
-	mu       sync.Mutex
-	handler  func(reqID int64, editsJSON string, errMsg string)
-	clientID atomic.Int64
+	buf *fakeFrontend
 }
 
-func newCassetteCopilotLSP(replayer *cassette.Replayer, buf *fakeBuffer) *cassetteCopilotLSP {
-	c := &cassetteCopilotLSP{Replayer: replayer, buf: buf}
-	c.clientID.Store(1)
-	return c
-}
+var _ copilot.LSP = (*cassetteCopilotLSP)(nil)
 
-// GetCopilotClient implements copilot.LSPBuffer. It always reports a single
-// stable client: there's no real LSP attached, and the provider uses the id
-// only to detect reconnection.
-func (c *cassetteCopilotLSP) GetCopilotClient() (*buffer.CopilotClientInfo, error) {
-	return &buffer.CopilotClientInfo{ID: int(c.clientID.Load())}, nil
-}
-
-// SendCopilotDidFocus implements copilot.LSPBuffer: no-op.
-func (c *cassetteCopilotLSP) SendCopilotDidFocus() error { return nil }
-
-// SendCopilotNESRequest implements copilot.LSPBuffer. Instead of dispatching
-// over Neovim RPC, it answers with the recorded interaction from a
-// goroutine, as the LSP answers asynchronously.
-func (c *cassetteCopilotLSP) SendCopilotNESRequest(reqID int64) error {
-	c.mu.Lock()
-	handler := c.handler
-	c.mu.Unlock()
-	answer := func(edits, errMsg string) {
-		if handler != nil {
-			go handler(reqID, edits, errMsg)
-		}
-	}
-
-	_, body, err := c.Replay(CopilotRequestBody(c.buf.Lines(), c.buf.Row(), c.buf.Col()))
+func (c *cassetteCopilotLSP) NextEdits(context.Context, bool) (json.RawMessage, error) {
+	lines, row, col := c.buf.cursor()
+	_, body, err := c.Replay(CopilotRequestBody(lines, row, col))
 	if err != nil {
-		answer("", err.Error())
-		return nil
+		return nil, err
 	}
-	answer(string(body), "")
-	return nil
-}
-
-// RegisterCopilotHandler implements copilot.LSPBuffer.
-func (c *cassetteCopilotLSP) RegisterCopilotHandler(handler func(reqID int64, editsJSON string, errMsg string)) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.handler = handler
-	return nil
+	return body, nil
 }

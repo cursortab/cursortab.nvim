@@ -1,20 +1,24 @@
--- Server process and RPC communication for cursortab.nvim. Each Neovim runs
--- its own server as a job that talks msgpack-RPC over stdin and stdout, and
+-- Server process and session for cursortab.nvim. Each Neovim runs its own
+-- server, which talks JSON-RPC over stdin and stdout (docs/protocol.md) and
 -- exits when Neovim closes its stdin.
 
 local config = require("cursortab.config")
-local buffer = require("cursortab.buffer")
+local rpc = require("cursortab.rpc")
 
 local server = {}
 
--- Version of the RPC protocol, checked by the server: protocolVersion in
--- server/session.go.
-local protocol = 1
+-- Version of the protocol, checked by the server: Version in
+-- server/protocol/protocol.go.
+local protocol = 2
 
----@type integer|nil
-local chan = nil
+---@type CursortabRpcClient|nil
+local client = nil
 ---@type integer|nil
 local pid = nil
+
+-- Handlers of the messages of the server, by method.
+---@type table<string, fun(params: any): any>
+local handlers = {}
 
 ---@class CursortabServerInfo
 ---@field pid integer
@@ -62,13 +66,16 @@ end
 
 local warned_missing_api_key = false
 
--- Settings of the session, sent when the server starts.
+-- Options of the session, sent when the server starts: those the user set,
+-- the modes, and the API key. The server defaults the others.
 ---@param cfg CursortabConfig
 local function session_config(cfg)
-	local v = vim.version()
-	local api_key = ""
-	if (cfg.provider.api_key_env or "") ~= "" then
-		api_key = vim.env[cfg.provider.api_key_env] or ""
+	local session = vim.deepcopy(config.session())
+	session.behavior = session.behavior or {}
+	session.behavior.complete_in_insert = vim.tbl_contains(cfg.behavior.enabled_modes, "insert")
+	session.behavior.complete_in_normal = vim.tbl_contains(cfg.behavior.enabled_modes, "normal")
+	if cfg.provider.api_key_env ~= "" then
+		local api_key = vim.env[cfg.provider.api_key_env] or ""
 		if api_key == "" and not warned_missing_api_key then
 			warned_missing_api_key = true
 			vim.notify(
@@ -76,43 +83,26 @@ local function session_config(cfg)
 				vim.log.levels.WARN
 			)
 		end
+		session.provider = session.provider or {}
+		session.provider.api_key = api_key
 	end
-	return vim.json.encode({
+	return session
+end
+
+-- Parameters of initialize: Neovim answers every optional request.
+---@param cfg CursortabConfig
+local function initialize_params(cfg)
+	local v = vim.version()
+	return {
 		protocol = protocol,
-		ns_id = ns_id,
-		editor_version = string.format("%d.%d.%d", v.major, v.minor, v.patch),
-		editor_os = vim.uv.os_uname().sysname, ---@diagnostic disable-line: undefined-field
-		contribute_data = cfg.contribute_data,
-		log_level = cfg.log_level,
-		behavior = {
-			idle_completion_delay = cfg.behavior.idle_completion_delay,
-			text_change_debounce = cfg.behavior.text_change_debounce,
-			max_visible_lines = cfg.behavior.max_visible_lines,
-			disabled_in = cfg.behavior.disabled_in,
-			complete_in_insert = vim.tbl_contains(cfg.behavior.enabled_modes, "insert"),
-			complete_in_normal = vim.tbl_contains(cfg.behavior.enabled_modes, "normal"),
-			cursor_prediction = {
-				enabled = cfg.behavior.cursor_prediction.enabled,
-				auto_advance = cfg.behavior.cursor_prediction.auto_advance,
-				proximity_threshold = cfg.behavior.cursor_prediction.proximity_threshold,
-			},
+		client = {
+			name = "neovim",
+			version = string.format("%d.%d.%d", v.major, v.minor, v.patch),
+			os = vim.uv.os_uname().sysname, ---@diagnostic disable-line: undefined-field
 		},
-		provider = {
-			type = cfg.provider.type,
-			url = cfg.provider.url,
-			api_key = api_key,
-			model = cfg.provider.model,
-			temperature = cfg.provider.temperature,
-			context_size = cfg.provider.context_size,
-			max_tokens = cfg.provider.max_tokens,
-			top_k = cfg.provider.top_k,
-			top_p = cfg.provider.top_p,
-			completion_timeout = cfg.provider.completion_timeout,
-			max_diff_history_tokens = cfg.provider.max_diff_history_tokens,
-			completion_path = cfg.provider.completion_path,
-			fim_tokens = cfg.provider.fim_tokens,
-		},
-	})
+		capabilities = { diagnostics = true, syntax = true, copilot = true, windsurf = true },
+		config = session_config(cfg),
+	}
 end
 
 -- Set while the server stops to start a new one.
@@ -121,6 +111,9 @@ local restarting = false
 -- Called once when the next session starts, dropped when it fails.
 ---@type fun()|nil
 local on_started = nil
+
+---@type fun()|nil
+local on_connect = nil
 
 ---@type fun()|nil
 local on_disconnect = nil
@@ -138,12 +131,12 @@ local stderr_tail = 20
 -- Time after which a server whose session has not started is reported.
 local start_timeout_ms = 10000
 
--- Append the data of an on_stderr callback to lines, keeping the last
--- stderr_tail complete lines and the partial last one. The first item of
--- data continues the partial last line.
+-- Append a chunk of stderr to lines, keeping the last stderr_tail complete
+-- lines and the partial last one.
 ---@param lines string[]
----@param data string[]
-local function append_stderr(lines, data)
+---@param chunk string
+local function append_stderr(lines, chunk)
+	local data = vim.split(chunk, "\n", { plain = true })
 	lines[#lines] = lines[#lines] .. data[1]
 	for i = 2, #data do
 		table.insert(lines, data[i])
@@ -153,12 +146,13 @@ local function append_stderr(lines, data)
 	end
 end
 
--- Why a job exited, from its exit code: 128 + N when signal N killed it.
+-- Why a process exited.
 ---@param code integer
+---@param signal integer
 ---@return string
-local function exit_reason(code)
-	if code > 128 then
-		return "was killed by signal " .. (code - 128)
+local function exit_reason(code, signal)
+	if signal ~= 0 then
+		return "was killed by signal " .. signal
 	end
 	return "exited with code " .. code
 end
@@ -194,7 +188,7 @@ local function schedule_crash_restart()
 	table.insert(crash_times, now)
 	local id = crash_restart_id
 	vim.defer_fn(function()
-		if id == crash_restart_id and not chan then
+		if id == crash_restart_id and not client then
 			start()
 		end
 	end, crash_restart_delay_ms * math.pow(2, #crash_times - 1))
@@ -205,9 +199,10 @@ end
 -- an exit that nobody asked for, which starts a new server unless exits come
 -- too often. A server whose init failed already reported why.
 ---@param code integer
+---@param signal integer
 ---@param stderr string[]
-local function on_server_exit(code, stderr)
-	chan = nil
+local function on_server_exit(code, signal, stderr)
+	client = nil
 	pid = nil
 	session = nil
 	if on_disconnect then
@@ -226,7 +221,7 @@ local function on_server_exit(code, stderr)
 	end
 	local tail = vim.trim(table.concat(stderr, "\n"))
 	local message = "the server "
-		.. exit_reason(code)
+		.. exit_reason(code, signal)
 		.. (tail ~= "" and (":\n" .. tail) or "")
 		.. "\nSee the log: "
 		.. server.log_path()
@@ -245,8 +240,28 @@ local function on_server_exit(code, stderr)
 	)
 end
 
+-- The session runs.
+---@param info CursortabServerInfo
+local function on_session_started(info)
+	session = info
+	local done = on_started
+	on_started = nil
+	if done then
+		done()
+	end
+end
+
+-- The server could not start the session, and exits.
+---@param message string
+local function on_session_error(message)
+	session_error = message
+	on_started = nil
+	vim.notify("cursortab: " .. message .. "\nRun :CursortabRestart after fixing it", vim.log.levels.ERROR)
+end
+
 -- Start the server and begin the session. Nothing here waits for the
--- server: it reports the start of the session or its error by RPC.
+-- server: the answer to initialize reports the start of the session or its
+-- error.
 ---@return boolean
 start = function()
 	local binary_path = get_binary_path()
@@ -273,29 +288,42 @@ start = function()
 	end
 
 	local stderr = { "" }
-	local job
-	job = vim.fn.jobstart({ binary_path, "-log", server.log_path() }, {
-		rpc = true,
+	---@type CursortabRpcClient
+	local started
+	ok, started = pcall(rpc.start, { binary_path, "-log", server.log_path() }, {
 		cwd = cfg.state_dir,
-		on_stderr = function(_, data)
-			append_stderr(stderr, data)
+		handlers = handlers,
+		on_stderr = function(chunk)
+			append_stderr(stderr, chunk)
 		end,
-		on_exit = function(_, code)
-			if chan == job then
-				on_server_exit(code, stderr)
+		on_exit = function(code, signal)
+			if client == started then
+				on_server_exit(code, signal, stderr)
 			end
 		end,
 	})
-	if job <= 0 then
-		fail("could not start the server " .. binary_path)
+	if not ok then
+		fail("could not start the server " .. binary_path .. ": " .. tostring(started))
 		return false
 	end
-	chan = job
-	pid = vim.fn.jobpid(job)
-	vim.rpcnotify(job, "cursortab_init", session_config(cfg))
-	server.send_event("buf_enter")
+	client = started
+	pid = started.pid
+	started:request("initialize", initialize_params(cfg), function(init_err, info)
+		if client ~= started then
+			return
+		end
+		if init_err then
+			on_session_error(init_err.message)
+		else
+			on_session_started(info)
+		end
+	end)
+	-- The server handles messages in order: those sent now follow initialize.
+	if on_connect then
+		on_connect()
+	end
 	vim.defer_fn(function()
-		if chan == job and not session and not session_error then
+		if client == started and not session and not session_error then
 			vim.notify(
 				"cursortab: the server has not started its session after "
 					.. (start_timeout_ms / 1000)
@@ -308,23 +336,28 @@ start = function()
 	return true
 end
 
--- Send an editor event with the editor state. Returns whether it was sent:
--- not for a skipped buffer, while disabled, or with no server running.
----@param event_name string
----@param opts {mode: string|nil, shown: integer|nil}|nil See buffer.editor_state
+-- Whether a server runs.
+---@return boolean
+function server.running()
+	return client ~= nil
+end
+
+-- Send a notification. Returns whether it was sent: not with no server
+-- running.
+---@param method string
+---@param params table|nil
 ---@return boolean sent
-function server.send_event(event_name, opts)
-	if buffer.should_skip() or not is_enabled then
-		return false
-	end
+function server.notify(method, params)
+	return client ~= nil and client:notify(method, params)
+end
 
-	-- Drop event if no server runs (it starts on setup/restart, not here)
-	if not chan then
-		return false
+-- Set the handlers of the messages of the server, by method. A request
+-- handler returns the result.
+---@param by_method table<string, fun(params: any): any>
+function server.set_handlers(by_method)
+	for method, handler in pairs(by_method) do
+		handlers[method] = handler
 	end
-
-	-- A failed notify means the server is exiting; its on_exit reports why.
-	return (pcall(vim.fn.rpcnotify, chan, "cursortab_event", event_name, buffer.editor_state(opts)))
 end
 
 function server.get_namespace_id()
@@ -340,13 +373,6 @@ function server.is_enabled()
 	return is_enabled
 end
 
--- Reject what is shown, ignoring should_skip and the enabled flag.
-function server.send_reject()
-	if chan then
-		pcall(vim.fn.rpcnotify, chan, "cursortab_event", "esc", buffer.editor_state())
-	end
-end
-
 ---@class CursortabServerStatus
 ---@field running boolean Whether a server process runs
 ---@field pid integer|nil
@@ -357,7 +383,7 @@ end
 ---@return CursortabServerStatus
 function server.status()
 	return {
-		running = chan ~= nil,
+		running = client ~= nil,
 		pid = pid,
 		session = session,
 		session_error = session_error,
@@ -365,55 +391,27 @@ function server.status()
 	}
 end
 
--- RPC callback: the session runs.
----@param info CursortabServerInfo
-function server.on_session_started(info)
-	session = info
-	local done = on_started
-	on_started = nil
-	-- Return the RPC response first: the server waits for it.
-	if done then
-		vim.schedule(done)
-	end
-end
-
--- RPC callback: the server could not start the session, and exits.
----@param message string
-function server.on_session_error(message)
-	session_error = message
-	on_started = nil
-	vim.notify("cursortab: " .. message .. "\nRun :CursortabRestart after fixing it", vim.log.levels.ERROR)
-end
-
----@type table<integer, fun(state: string)>
-local sync_waiters = {}
-local last_sync_id = 0
-
--- Call done with the engine state once the engine handled the events sent so
--- far and nothing is in flight. A pending text change debounce fires at once.
--- Used by tests.
+-- Call done with the engine state once the engine handled the messages sent
+-- so far and nothing is in flight. A pending text change debounce fires at
+-- once. Used by tests.
 ---@param done fun(state: string)
 function server.sync(done)
-	if not chan then
+	if not client then
 		error("cursortab: the server is not running")
 	end
-	last_sync_id = last_sync_id + 1
-	sync_waiters[last_sync_id] = done
-	vim.fn.rpcnotify(chan, "cursortab_sync", last_sync_id)
+	client:request("settle", nil, function(err, result)
+		if err then
+			error("cursortab: settle: " .. err.message)
+		end
+		done(result.state)
+	end)
 end
 
--- RPC callback: the engine settled for the sync with this id.
----@param id integer
----@param state string
-function server.on_synced(id, state)
-	local done = sync_waiters[id]
-	sync_waiters[id] = nil
-	-- Return the RPC response first: the server waits for it.
-	if done then
-		vim.schedule(function()
-			done(state)
-		end)
-	end
+-- Called after the server starts, once initialize is sent: what is sent then
+-- reaches the session.
+---@param handler fun()
+function server.set_connect_handler(handler)
+	on_connect = handler
 end
 
 -- Called after the server exits.
@@ -424,7 +422,7 @@ end
 
 -- Start the server unless it runs.
 function server.start()
-	if not chan then
+	if not client then
 		start()
 	end
 end
@@ -436,7 +434,7 @@ function server.restart(done)
 	on_started = done
 	crash_restart_id = crash_restart_id + 1
 	crash_times = {}
-	if not chan then
+	if not client then
 		start()
 		return
 	end
@@ -444,7 +442,7 @@ function server.restart(done)
 	session = nil
 	pid = nil
 	restarting = true
-	vim.fn.jobstop(chan)
+	client:stop()
 end
 
 return server

@@ -1,102 +1,58 @@
+local bridge = require("cursortab.bridge")
 local buffer = require("cursortab.buffer")
 local config = require("cursortab.config")
-local server = require("cursortab.server")
+local context = require("cursortab.context")
+local display = require("cursortab.display")
+local document = require("cursortab.document")
 local events = require("cursortab.events")
+local server = require("cursortab.server")
 local ui = require("cursortab.ui")
 
 ---@class CursortabModule
 local M = {}
 
--- The server calls the on_* functions over RPC through require("cursortab").
-
----RPC callback: called when completion is rejected
-function M.on_reject()
-	events.on_accept_handled()
-	ui.close_all()
-end
-
----RPC callback: the server handled an accept, whether or not it changed
----anything.
-function M.on_accept_handled()
-	events.on_accept_handled()
-end
-
 ---Accept the shown completion, or jump to the shown cursor target.
 ---@return boolean taken false when nothing is shown
 function M.accept()
-	return events.accept()
+	return display.accept("accept")
 end
 
 ---Accept the next word (end-of-line completion) or line (multi-line
 ---completion) of the shown completion.
 ---@return boolean taken false when no completion is shown
 function M.partial_accept()
-	return events.partial_accept()
+	return display.accept("partial_accept")
 end
 
----True from an accept until the server handled it, and then while the
----buffer and the cursor stay as cursortab's edit left them, so other
----completion plugins can keep their menus closed meanwhile.
+---True while the buffer and the cursor stay as cursortab's last accept left
+---them, so other completion plugins can keep their menus closed meanwhile.
 ---@return boolean
 function M.is_completing()
-	return events.is_completing()
+	return display.is_completing()
 end
 
 ---@class CursortabEngineStatus
 ---@field state "Idle"|"PendingCompletion"|"HasCompletion"|"HasCursorTarget"|"StreamingCompletion"
 ---@field pending boolean Any active foreground request, prefetch, or stream
 
----RPC callback: broadcasts changes to engine state or request activity.
+---Broadcast a change of the engine state or request activity.
 ---@param status CursortabEngineStatus
-function M.on_state_change(status)
-	-- Return the RPC response before subscribers run: the engine waits for it,
-	-- so a callback that restarts the server would otherwise wait on itself.
-	vim.schedule(function()
-		vim.api.nvim_exec_autocmds("User", {
-			pattern = "CursortabStateChanged",
-			data = status,
-		})
-	end)
+local function on_status(status)
+	vim.api.nvim_exec_autocmds("User", {
+		pattern = "CursortabStateChanged",
+		data = status,
+	})
 end
 
----@class CursortabRenderResult
----@field shown boolean
----@field stale boolean|nil Rendered for a buffer or text the user changed since, whose event follows
----@field error string|nil Why rendering failed
-
--- Whether a render for buffer bufnr at text tick is for the current text. A
--- render for older text would show at the wrong place: the change sent its
--- text event, which the server handles next.
----@param bufnr integer
----@param tick integer
----@return boolean
-local function current(bufnr, tick)
-	return bufnr == vim.api.nvim_get_current_buf() and tick == buffer.text_tick(bufnr)
-end
-
----RPC callback: called when completion is ready
----@param diff_result DiffResult Completion diff result from the Go server
----@return CursortabRenderResult
-function M.on_completion_ready(diff_result)
-	if not current(diff_result.bufnr, diff_result.tick) then
-		ui.close_all()
-		return { shown = false, stale = true }
-	end
-	local shown, err = ui.show_completion(diff_result)
-	return { shown = shown, error = err }
-end
-
----RPC callback: called when cursor prediction is ready
----@param target {line: integer, id: integer, bufnr: integer, tick: integer} Predicted line (1-indexed), display id, buffer and text tick
----@return CursortabRenderResult
-function M.on_cursor_prediction_ready(target)
-	if not current(target.bufnr, target.tick) then
-		ui.close_all()
-		return { shown = false, stale = true }
-	end
-	local shown, err = ui.show_cursor_prediction(target)
-	return { shown = shown, error = err }
-end
+-- Handlers of the messages of the server (docs/protocol.md).
+local handlers = vim.tbl_extend(
+	"error",
+	{ status = on_status },
+	document.handlers,
+	display.handlers,
+	context.handlers,
+	bridge.handlers
+)
 
 ---Toggle cursortab functionality on/off
 function M.toggle()
@@ -201,10 +157,19 @@ function M.setup(user_config)
 		M._patch_completion_plugins()
 	end)
 
+	server.set_handlers(handlers)
+	-- A new server gets the current document.
+	server.set_connect_handler(function()
+		document.reset()
+		if not buffer.should_skip() and server.is_enabled() then
+			document.ensure_open()
+		end
+	end)
 	-- A server that exits leaves no completion or engine state behind.
 	server.set_disconnect_handler(function()
-		M.on_reject()
-		M.on_state_change({ state = "Idle", pending = false })
+		display.reset()
+		document.reset()
+		on_status({ state = "Idle", pending = false })
 	end)
 
 	vim.defer_fn(function()
@@ -218,7 +183,7 @@ end
 ---@return function
 local function wrap_enabled(original)
 	return function()
-		if events.is_completing() then
+		if display.is_completing() then
 			return false
 		end
 		if type(original) == "function" then

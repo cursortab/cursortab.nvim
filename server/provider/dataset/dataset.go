@@ -13,12 +13,16 @@ import (
 type Sender struct {
 	client   *dataset.Client
 	deviceID string
+	frontend string
 }
 
-func NewSender(deviceID, version, baseURL string) *Sender {
+// NewSender returns a sender for the device, the server version and the
+// name of the frontend.
+func NewSender(deviceID, version, frontend, baseURL string) *Sender {
 	return &Sender{
 		client:   dataset.New(baseURL, version),
 		deviceID: deviceID,
+		frontend: frontend,
 	}
 }
 
@@ -35,6 +39,7 @@ func (s *Sender) SendMetric(ctx context.Context, event metrics.Event) {
 
 	req := &dataset.EventRequest{
 		DeviceID:          s.deviceID,
+		Frontend:          s.frontend,
 		Outcome:           string(event.Type),
 		DisplayDurationMs: displayDurationMs,
 		Snapshot:          *event.Snapshot,

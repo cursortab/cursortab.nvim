@@ -7,9 +7,9 @@ import (
 
 // Snapshot is the engine state once the engine settled.
 type Snapshot struct {
-	// State is the name of the engine state, as in types.EngineStatus.
+	// State is the name of the engine state, as in protocol.Status.
 	State string
-	// StagedLines is the buffer with every stage of the staged completion
+	// StagedLines is the document with every stage of the staged completion
 	// still to accept applied, or nil without a staged completion.
 	StagedLines []string
 	// Stream is the progress of the stream of the last request, zero when
@@ -76,7 +76,7 @@ func (e *Engine) releaseSettled() {
 	}
 	snapshot := Snapshot{State: e.state.String(), Stream: e.lastStream}
 	if e.staged != nil {
-		snapshot.StagedLines = applyAllStages(e.buffer.Lines(), e.staged.stages[e.staged.current:])
+		snapshot.StagedLines = applyAllStages(e.doc.lines, e.staged.stages[e.staged.current:])
 	}
 	for _, waiter := range e.settleWaiters {
 		waiter <- snapshot

@@ -63,33 +63,18 @@ func BuildProviderForTarget(t Target, runCfg Config, transport http.RoundTripper
 	}
 }
 
-// targetConfig is the provider config of t: the plugin config of its user,
-// with the model and URL of the target and the API key of the run.
+// targetConfig is the provider config of t: the session config of its user,
+// with the URL of the target and the API key of the run.
 func targetConfig(t Target, apiKey string) (*types.ProviderConfig, error) {
-	configs, err := targetConfigs()
+	session, err := t.sessionConfig()
 	if err != nil {
-		return nil, fmt.Errorf("scenario: target_configs.json: %w", err)
+		return nil, err
 	}
-	plugin, ok := configs[t.Name]
-	if !ok {
-		return nil, fmt.Errorf("scenario: target %q has no plugin config: go test ./scenario -run TestTargetConfigsMatchThePlugin -update", t.Name)
-	}
-	cfg := &types.ProviderConfig{
-		URL:               plugin.URL,
-		APIKey:            apiKey,
-		Model:             t.Model,
-		Temperature:       plugin.Temperature,
-		ContextSize:       plugin.ContextSize,
-		MaxTokens:         plugin.MaxTokens,
-		TopK:              plugin.TopK,
-		TopP:              plugin.TopP,
-		CompletionPath:    plugin.CompletionPath,
-		FIMTokens:         plugin.FIMTokens,
-		CompletionTimeout: plugin.CompletionTimeout,
-	}
+	cfg := session.Provider.ProviderConfig("")
 	if t.URL != "" {
 		cfg.URL = t.URL
 	}
+	cfg.APIKey = apiKey
 	if cfg.APIKey == "" {
 		cfg.APIKey = "eval-placeholder"
 	}

@@ -31,8 +31,10 @@ type Context interface {
 	// Symbols returns the syntax context around the position (1-indexed
 	// row, 0-indexed byte col).
 	Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext
-	// Scopes returns the syntax node types from the position to the root.
-	Scopes(ctx context.Context, row, col int) []string
+	// Scopes returns the syntax node types from the position to the root,
+	// none without syntax support. Unlike the other queries, it fails when
+	// the frontend does not answer: a scope can turn completions off.
+	Scopes(ctx context.Context, row, col int) ([]string, error)
 	// Related returns the text the frontend relates to the current document,
 	// most relevant first.
 	Related(context.Context) []*types.RelatedFile

@@ -131,15 +131,13 @@ func (f *frontend) Related(ctx context.Context) []*types.RelatedFile {
 	return files
 }
 
-func (f *frontend) Scopes(ctx context.Context, row, col int) []string {
+func (f *frontend) Scopes(ctx context.Context, row, col int) ([]string, error) {
 	if !f.capabilities.Syntax {
-		return nil
+		return nil, nil
 	}
 	var scopes []string
-	if f.call(ctx, protocol.MethodScopes, position(row, col), &scopes) != nil {
-		return nil
-	}
-	return scopes
+	err := f.call(ctx, protocol.MethodScopes, position(row, col), &scopes)
+	return scopes, err
 }
 
 // copilot.LSP

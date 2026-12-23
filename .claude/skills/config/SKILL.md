@@ -85,8 +85,8 @@ re-record them once the change is intended.
 
 ### Documentation
 
-- **`README.md`** and **`doc/cursortab.txt`**: the configuration example in the
-  setup block, with the valid values of enum options. Keep both in sync.
+- **`doc/cursortab.txt`**: every option, in the setup block and in its section.
+- **`README.md`**: only common changes.
 - **`docs/protocol.md`**: only for a change of how the config is exchanged.
 
 ## Removing or renaming options

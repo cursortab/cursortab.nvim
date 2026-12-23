@@ -71,6 +71,9 @@ function M.check()
 		vim.health.info("timeout: " .. p.completion_timeout .. "ms")
 		vim.health.info("context_size: " .. (p.context_size > 0 and p.context_size or "-"))
 		vim.health.info("max_tokens: " .. p.max_tokens)
+		if p.type == "sweep" then
+			vim.health.info("max_prompt_bytes: " .. (p.max_prompt_bytes > 0 and p.max_prompt_bytes or "no limit"))
+		end
 		vim.health.info("temperature: " .. p.temperature)
 		vim.health.info("top_k: " .. p.top_k)
 		vim.health.info("top_p: " .. p.top_p)

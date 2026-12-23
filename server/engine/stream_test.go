@@ -73,6 +73,35 @@ func TestAcceptDuringStream(t *testing.T) {
 	assert.Equal(t, protocol.Status{State: "HasCursorTarget"}, h.status(), "stream finished")
 }
 
+// The end of a stream between a change and its event leaves the shown stage
+// alone, also when another final stage is nearer to the cursor: the final
+// stages are for the text before the change.
+func TestStreamEndAfterChangeKeepsTheShownStage(t *testing.T) {
+	stream := newMockCompletionStream(0, streamBuffer, &types.CompletionResponse{})
+	prov := &mockStreamingProvider{mockProvider: newMockProvider(), streams: []*mockCompletionStream{stream}}
+	buf := newMockBuffer(streamBuffer...)
+	buf.Row = 5
+	h := newHarness(t, buf, prov, func(_ *Deps, c *Config) { c.CursorPrediction.ProximityThreshold = 3 })
+	h.post("trigger_completion")
+	streamLines(t, h, stream, "line 1", "line 2 done", "line 3", "line 4", "line 5", "line 6", "line seven")
+	displays := h.buf.displayCount()
+
+	h.buf.Lines = slices.Clone(h.buf.Lines)
+	h.buf.Lines[1], h.buf.Row, h.buf.Col = "line 2 ", 2, 7
+	h.post("open")
+	h.handled()
+	for _, line := range streamBuffer[7:] {
+		stream.lines <- line
+	}
+	close(stream.lines)
+	waitFor(t, func() bool { return h.status().State == "HasCompletion" }, "stream ended")
+	assert.Equal(t, displays, h.buf.displayCount(), "nothing shown for the text before")
+
+	assert.Equal(t, "HasCompletion", h.send("text_changed").State, "typing follows the shown stage")
+	h.send("accept")
+	assert.Equal(t, "line 2 done", h.buf.Lines[1], "shown stage accepted")
+}
+
 // A new request after an accept during streaming drops the rest of the
 // stream, so its late result cannot show a stale cursor target.
 func TestRequestAfterAcceptDuringStreamDropsTheStream(t *testing.T) {

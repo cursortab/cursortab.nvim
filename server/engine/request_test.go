@@ -96,6 +96,49 @@ func TestUnansweredScopeCheckStopsAutomaticRequests(t *testing.T) {
 	assert.Equal(t, 1, prov.calls(), "manual requests need no check")
 }
 
+// A change can shift the lines that work in flight is for, so the work stops
+// with the change, before the event that comes with it.
+func TestChangeStopsWorkInFlight(t *testing.T) {
+	stage := &types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line one"}}
+	tests := []struct {
+		name  string
+		start func(*harness, *mockStreamingProvider)
+	}{
+		{"request", func(h *harness, prov *mockStreamingProvider) {
+			prov.hold(h.t)
+			h.post("trigger_completion")
+			waitFor(h.t, func() bool { return prov.calls() == 1 }, "request started")
+		}},
+		{"stream", func(h *harness, prov *mockStreamingProvider) {
+			prov.streams = []*mockCompletionStream{newMockCompletionStream(0, streamBuffer, nil)}
+			h.post("trigger_completion")
+			waitFor(h.t, func() bool { return h.status().State == "StreamingCompletion" }, "stream started")
+		}},
+		{"prefetch", func(h *harness, prov *mockStreamingProvider) {
+			prov.respond(&types.CompletionResponse{
+				Completion:   stage,
+				CursorTarget: &types.CursorPredictionTarget{LineNumber: 1, ShouldRetrigger: true},
+			})
+			h.send("trigger_completion")
+			prov.hold(h.t)
+			h.post("accept")
+			waitFor(h.t, func() bool { return prov.calls() == 2 }, "prefetch started")
+			waitFor(h.t, func() bool { return h.status() == protocol.Status{State: "Idle", Pending: true} }, "accepted")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, prov := newStreamHarness(t)
+			tt.start(h, prov)
+
+			h.buf.Lines = slices.Clone(h.buf.Lines[1:])
+			h.post("open")
+			waitFor(t, func() bool { return h.status() == protocol.Status{State: "Idle"} }, "work stopped")
+			assert.False(t, h.buf.isShown(), "nothing shown")
+		})
+	}
+}
+
 func TestRequestErrorReturnsToIdle(t *testing.T) {
 	prov := newMockProvider()
 	prov.err = errors.New("provider failed")

@@ -95,9 +95,11 @@ func (e *Engine) open(d protocol.Document) {
 	e.doc.path, e.doc.workspace, e.doc.language = path, d.Workspace, d.Language
 }
 
-// change applies a change of the current document. A change the engine
-// cannot apply, as for text it does not have, drops the completion work and
-// asks for a resync.
+// change applies a change of the current document. The event that comes with
+// it follows: until then, it can be the accept of a shown completion, or
+// typing that follows it. Without one, it makes all completion work stale. A
+// change the engine cannot apply, as for text it does not have, asks for a
+// resync.
 func (e *Engine) change(c protocol.DocumentChange) {
 	if c.Doc != e.doc.id || e.doc.stale {
 		logger.Debug("dropped a change of document %q", c.Doc)
@@ -107,6 +109,9 @@ func (e *Engine) change(c protocol.DocumentChange) {
 	if err != nil {
 		e.resync(err)
 		return
+	}
+	if e.display.completion == nil {
+		e.rejectAndRemember(metrics.EventIgnored)
 	}
 	e.doc.lines, e.doc.version = lines, c.Version
 	e.history.Observe(e.doc.path, lines)

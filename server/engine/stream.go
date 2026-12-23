@@ -119,7 +119,6 @@ func (e *Engine) handleStreamComplete() {
 		e.reject(metrics.EventDiscarded)
 		return
 	}
-	e.staged = &stagedCompletion{stages: stages}
 
 	// Keep a stage rendered during streaming when it makes the same edit as
 	// the first final stage; re-rendering it would only flicker, as groups
@@ -127,10 +126,18 @@ func (e *Engine) handleStreamComplete() {
 	// that is not the first would apply the wrong edit. Its metrics carry
 	// over to the stage shown instead.
 	if rendersStage(e.display.completion, stages[0]) {
+		e.staged = &stagedCompletion{stages: stages}
 		e.cursorTarget = stages[0].CursorTarget
 		e.state = stateHasCompletion
 		return
 	}
+	// The document changed under the rendered stage, and the event that tells
+	// how follows: the final stages are for the text before.
+	if e.display.completion != nil && e.display.show.Version != e.doc.version {
+		e.state = stateHasCompletion
+		return
+	}
+	e.staged = &stagedCompletion{stages: stages}
 	// The stage shown next replaces it on screen.
 	e.display = displayedCompletion{}
 	e.showStage()

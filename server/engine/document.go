@@ -68,6 +68,9 @@ func (e *Engine) open(d protocol.Document) {
 	}
 	path := relativeToWorkspace(d.Path, d.Workspace)
 	if d.Doc != e.doc.id {
+		if e.commitTimer.running() {
+			e.commitUserEdits()
+		}
 		e.cancelDocumentWork()
 		e.toIdle(metrics.EventIgnored)
 		e.lastStream = StreamProgress{}

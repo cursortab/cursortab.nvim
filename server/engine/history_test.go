@@ -132,3 +132,15 @@ func TestTypingPauseCommitsEditsWithEditCommitDelay(t *testing.T) {
 	assert.Equal(t, "one", diffs[0].Original, "edited line")
 	assert.Equal(t, "one two three", diffs[0].Updated, "edits so far")
 }
+
+func TestEditCommitDelayRunsInModesWithoutCompletions(t *testing.T) {
+	h := newHarness(t, newMockBuffer("one"), newMockProvider(), func(_ *Deps, c *Config) {
+		c.EditCommitDelay = time.Second
+		c.CompleteInInsert = false
+	})
+	h.buf.Lines = []string{"two"}
+	h.send("text_changed")
+	h.clock.Advance(time.Second)
+	h.settle()
+	assert.Len(t, 1, h.history.Diffs("test.go"), "edits committed")
+}

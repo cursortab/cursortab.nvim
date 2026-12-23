@@ -41,6 +41,16 @@ func TestDocumentTimersEndOnSwitch(t *testing.T) {
 	assert.Len(t, 0, h.history.Diffs("test.go"), "no edit committed by previous timer")
 }
 
+func TestSwitchCommitsEditsWaitingForTheCommitDelay(t *testing.T) {
+	h := newHarness(t, newMockBuffer("one"), newMockProvider(), func(_ *Deps, c *Config) { c.EditCommitDelay = time.Second })
+	h.buf.Lines = []string{"two"}
+	h.post("text_changed")
+	h.buf.switchDocument = true
+	h.buf.Path = "/workspace/other.go"
+	h.send("open")
+	assert.Len(t, 1, h.history.Diffs("test.go"), "edits of the document left")
+}
+
 func TestNewDocumentAtSamePathStartsFreshHistory(t *testing.T) {
 	h := newHarness(t, newMockBuffer("one"), newMockProvider())
 	h.buf.Lines = []string{"two"}

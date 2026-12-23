@@ -449,7 +449,7 @@ func (e *Engine) prefetched() *types.CompletionResponse {
 }
 
 func (e *Engine) startIdleTimer() {
-	e.startTimer(&e.idleTimer, e.config.IdleCompletionDelay, EventIdleTimeout)
+	e.startCompletionTimer(&e.idleTimer, e.config.IdleCompletionDelay, EventIdleTimeout)
 }
 
 func (e *Engine) stopIdleTimer() {
@@ -457,7 +457,7 @@ func (e *Engine) stopIdleTimer() {
 }
 
 func (e *Engine) startTextChangeTimer() {
-	e.startTimer(&e.textChangeTimer, e.config.TextChangeDebounce, EventTextChangeTimeout)
+	e.startCompletionTimer(&e.textChangeTimer, e.config.TextChangeDebounce, EventTextChangeTimeout)
 }
 
 func (e *Engine) startCommitTimer() {
@@ -471,11 +471,21 @@ func (e *Engine) commitUserEdits() {
 	e.history.CommitUserEdits(e.doc.path, e.doc.lines, e.clock.Now().UnixNano())
 }
 
+// startCompletionTimer (re)starts t, whose event requests a completion: modes
+// with completions turned off disable it.
+func (e *Engine) startCompletionTimer(t *engineTimer, delay time.Duration, eventType EventType) {
+	if !e.modeEnabled() {
+		t.stop()
+		return
+	}
+	e.startTimer(t, delay, eventType)
+}
+
 // startTimer (re)starts t to send eventType after delay. A negative delay
-// disables the timer, as do modes with completions turned off.
+// disables the timer.
 func (e *Engine) startTimer(t *engineTimer, delay time.Duration, eventType EventType) {
 	t.stop()
-	if delay < 0 || !e.modeEnabled() {
+	if delay < 0 {
 		return
 	}
 	e.lastTimerID++

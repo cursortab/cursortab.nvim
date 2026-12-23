@@ -51,6 +51,18 @@ func TestSwitchCommitsEditsWaitingForTheCommitDelay(t *testing.T) {
 	assert.Len(t, 1, h.history.Diffs("test.go"), "edits of the document left")
 }
 
+func TestLostDocumentIsIgnoredUntilOpened(t *testing.T) {
+	prov := newMockProvider()
+	h := newHarness(t, newMockBuffer("one"), prov)
+	h.eng.Lose()
+	h.send("trigger_completion")
+	assert.Equal(t, 0, prov.calls(), "events dropped")
+
+	h.buf.switchDocument = true
+	h.send("trigger_completion")
+	assert.Equal(t, 1, prov.calls(), "next document")
+}
+
 func TestNewDocumentAtSamePathStartsFreshHistory(t *testing.T) {
 	h := newHarness(t, newMockBuffer("one"), newMockProvider())
 	h.buf.Lines = []string{"two"}

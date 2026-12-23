@@ -37,9 +37,11 @@ const (
 
 	// eventSettle is sent by Settle, which waits until the engine settled.
 	eventSettle EventType = "settle"
-	// eventOpen and eventChange carry the document messages of the frontend.
+	// eventOpen and eventChange carry the document messages of the frontend;
+	// eventLose stands for one with text the engine cannot take.
 	eventOpen   EventType = "document_open"
 	eventChange EventType = "document_change"
+	eventLose   EventType = "document_lose"
 )
 
 type Event struct {
@@ -173,6 +175,9 @@ func (e *Engine) step(event Event) {
 		return
 	case eventChange:
 		e.change(*event.change)
+		return
+	case eventLose:
+		e.lose()
 		return
 	}
 	logger.Debug("handle event: %v (state=%s)", event.Type, e.state)

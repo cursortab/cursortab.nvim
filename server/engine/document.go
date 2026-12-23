@@ -22,9 +22,8 @@ type document struct {
 	path      string // Relative to the workspace when inside it
 	workspace string
 	language  string
-	// stale marks a document whose text the engine lost track of, after it
-	// asked for a resync. Its changes and events are dropped until the
-	// frontend opens it again.
+	// stale marks a document whose text the engine does not have (see lose).
+	// Its changes and events are dropped until the frontend opens it again.
 	stale bool
 
 	row      int // 1-indexed
@@ -113,12 +112,20 @@ func (e *Engine) change(c protocol.DocumentChange) {
 	e.history.Observe(e.doc.path, lines)
 }
 
-// resync drops the completion work and asks the frontend for the document,
-// which the engine lost track of for err.
+// lose drops the completion work and the current document, until the frontend
+// opens one.
+func (e *Engine) lose() {
+	e.reject(metrics.EventDiscarded)
+	e.idleTimer.stop()
+	e.textChangeTimer.stop()
+	e.doc.stale = true
+}
+
+// resync asks the frontend for the document, which the engine lost track of
+// for err.
 func (e *Engine) resync(err error) {
 	logger.Warn("resync of document %q: %v", e.doc.id, err)
-	e.reject(metrics.EventDiscarded)
-	e.doc.stale = true
+	e.lose()
 	e.editor.Resync(e.doc.id)
 }
 

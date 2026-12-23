@@ -264,7 +264,8 @@ BEHAVIOR OPTIONS                                   *cursortab-config-behavior*
     Default: true.
 
 Automatic requests are also skipped in a buffer without unsaved changes,
-and, for the inline provider, with code to the right of the cursor.
+and, for the inline provider, with code to the right of the cursor. A buffer
+with bytes that are not valid UTF-8 gets no completions.
 
 ------------------------------------------------------------------------------
 PROVIDER OPTIONS                                   *cursortab-config-provider*

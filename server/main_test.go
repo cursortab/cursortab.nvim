@@ -150,6 +150,30 @@ func TestSessionRunsTheEngine(t *testing.T) {
 	assert.Equal(t, "Idle", settled.State, "state")
 }
 
+// Byte columns do not match in text that is not UTF-8, so the session gives
+// that document no completions.
+func TestSessionDropsDocumentsThatAreNotUTF8(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "cursortab-1.log")
+	e := startServer(t, logPath)
+	_, err := e.initialize(t, initializeParams(t, validConfig()))
+	assert.NoError(t, err, "initialize")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	open := json.RawMessage("{\"doc\":\"1\",\"version\":1,\"path\":\"/a.go\",\"lines\":[\"caf\xe9\"]}")
+	err = e.conn.Call(ctx, protocol.MethodOpen, open, nil)
+	assert.Error(t, err, "open")
+	assert.NoError(t, e.conn.Notify(protocol.MethodEvent, protocol.Event{
+		Type:  protocol.EventTrigger,
+		State: protocol.State{Doc: "1", Version: 1, Mode: protocol.ModeInsert},
+	}), "event")
+	assert.NoError(t, e.conn.Call(ctx, protocol.MethodSettle, nil, nil), "settle")
+	log, err := os.ReadFile(logPath)
+	assert.NoError(t, err, "read log")
+	assert.Contains(t, string(log), "not UTF-8", "log")
+	assert.Contains(t, string(log), `dropped an event of document "1"`, "log")
+}
+
 func TestSessionInitErrorIsAnsweredAndEndsTheServer(t *testing.T) {
 	tests := []struct {
 		name    string

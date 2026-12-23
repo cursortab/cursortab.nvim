@@ -308,6 +308,12 @@ func (e *Engine) Change(c protocol.DocumentChange) {
 	e.send(Event{Type: eventChange, change: &c})
 }
 
+// Lose queues the loss of the current document: the frontend sent text the
+// engine cannot take. Until the next Open, changes and events are dropped.
+func (e *Engine) Lose() {
+	e.send(Event{Type: eventLose})
+}
+
 // HandleEvent queues an event of the frontend. Unknown events are dropped.
 func (e *Engine) HandleEvent(event protocol.Event) {
 	if eventType := EventTypeFromString(event.Type); eventType != "" {

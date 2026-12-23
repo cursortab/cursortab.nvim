@@ -26,7 +26,9 @@ Content-Length: 52\r\n
 Both sides send requests and notifications. The server handles the messages of
 the frontend one at a time, in the order they came. Each side answers a request
 it does not know with the error `-32601` and ignores a notification it does not
-know. Text is UTF-8: the server replaces invalid bytes.
+know. Text is UTF-8: byte columns would not match in a document with invalid
+bytes, so the server drops it and gives no completions until the next
+`document/open`.
 
 `doc` is a string. Fields this page calls optional are left out when empty;
 others are always present.

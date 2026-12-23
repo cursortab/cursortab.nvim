@@ -206,16 +206,20 @@ type engineTimer struct {
 }
 
 func (t *engineTimer) stop() {
-	if t.timer != nil {
+	if t.running() {
 		t.timer.Stop()
 	}
 	*t = engineTimer{}
 }
 
+func (t *engineTimer) running() bool {
+	return t.timer != nil
+}
+
 // fired reports whether the timeout with id is the one of t, which then no
 // longer runs.
 func (t *engineTimer) fired(id uint64) bool {
-	if t.timer == nil || t.id != id {
+	if !t.running() || t.id != id {
 		return false
 	}
 	*t = engineTimer{}

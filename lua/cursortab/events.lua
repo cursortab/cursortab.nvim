@@ -27,7 +27,8 @@ local on_key_ns = nil
 
 -- Send an event with the state of the current window. Returns whether it was
 -- sent: not for a skipped buffer, while disabled, or with no server running.
--- The current buffer becomes the current document first.
+-- The current buffer becomes the current document first, in the working
+-- directory of its window.
 ---@param name string
 ---@param opts {mode: "insert"|"normal"|nil}|nil See document.state
 ---@return boolean sent
@@ -153,10 +154,11 @@ local function setup_autocommands()
 		end,
 	})
 
-	-- The path, language or workspace of the current document changed.
-	vim.api.nvim_create_autocmd({ "BufFilePost", "FileType", "DirChanged" }, {
+	-- The path or language of the current document changed. A change of the
+	-- working directory goes with the next event.
+	vim.api.nvim_create_autocmd({ "BufFilePost", "FileType" }, {
 		callback = function(args)
-			if args.event == "DirChanged" or args.buf == document.opened() then
+			if args.buf == document.opened() then
 				document.reopen()
 			end
 		end,

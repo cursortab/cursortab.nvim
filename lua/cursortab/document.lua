@@ -28,6 +28,9 @@ local own_edit = false
 -- changes are sent as they happen.
 ---@type integer|nil
 local opened = nil
+-- The working directory the server has as the workspace of that document.
+---@type string|nil
+local workspace = nil
 
 ---@param buf integer
 ---@return string
@@ -73,7 +76,8 @@ local function replace_lines(first, last, count, lines)
 	return { range = { start = start, ["end"] = { line = count - 1, col = vim.v.maxcol } }, text = text }
 end
 
--- Send the document buf in full, as the current document of the server.
+-- Send the document buf in full, as the current document of the server, in
+-- the workspace set.
 ---@param buf integer
 local function open(buf)
 	opened = buf
@@ -81,7 +85,7 @@ local function open(buf)
 		doc = doc_id(buf),
 		version = text_ticks[buf],
 		path = vim.api.nvim_buf_get_name(buf),
-		workspace = vim.fn.getcwd(),
+		workspace = workspace,
 		language = vim.bo[buf].filetype,
 		lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false),
 	})
@@ -137,17 +141,19 @@ function document.text_tick(buf)
 	return text_ticks[buf] or vim.api.nvim_buf_get_changedtick(buf)
 end
 
--- Make the current buffer the current document of the server, unless it is.
+-- Make the current buffer the current document of the server, with the
+-- working directory of its window as the workspace, unless it is.
 function document.ensure_open()
-	local buf = vim.api.nvim_get_current_buf()
-	if buf ~= opened and server.running() then
+	local buf, cwd = vim.api.nvim_get_current_buf(), vim.fn.getcwd()
+	if (buf ~= opened or cwd ~= workspace) and server.running() then
 		document.attach(buf)
+		workspace = cwd
 		open(buf)
 	end
 end
 
--- Send the current document again, as after a rename or a change of the
--- working directory, or when the server asks for doc.
+-- Send the current document again, as after a rename, or when the server asks
+-- for doc.
 ---@param doc string|nil Only that document
 function document.reopen(doc)
 	if opened and (doc == nil or doc == doc_id(opened)) and vim.api.nvim_buf_is_loaded(opened) then

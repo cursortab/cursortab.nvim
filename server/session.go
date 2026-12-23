@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cursortab/config"
 	"cursortab/engine"
@@ -158,6 +159,13 @@ func (s *session) handle(method string, params json.RawMessage) (any, error) {
 	if eng == nil {
 		logger.Debug("dropped %s before initialize", method)
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "the session is not initialized"}
+	}
+	// Decoding replaces invalid bytes by a longer character, which would shift
+	// the byte columns of the edits the engine sends back.
+	if (method == protocol.MethodOpen || method == protocol.MethodChange) && !utf8.Valid(params) {
+		logger.Warn("%s: the document is not UTF-8, it gets no completions", method)
+		eng.Lose()
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "text is not UTF-8"}
 	}
 	switch method {
 	case protocol.MethodOpen:

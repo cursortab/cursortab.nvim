@@ -70,6 +70,16 @@ test("a restart drops the old session at once and starts a new one", function()
 	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
 end)
 
+test("a restart replaces a server that hangs", function()
+	local old = session_pid()
+	vim.uv.kill(old, "sigstop")
+	server.restart()
+	wait_for("the new session", function()
+		return session_pid() and session_pid() ~= old
+	end)
+	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
+end)
+
 test("a crash is reported, and the server starts again on its own", function()
 	local old = session_pid()
 	vim.uv.kill(old, "sigkill")

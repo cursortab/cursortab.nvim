@@ -205,9 +205,19 @@ function Client:request(method, params, callback)
 	return true
 end
 
--- Stop the server with a termination signal. on_exit follows.
+-- Time a server has to exit after the termination signal. It delivers pending
+-- metrics for up to metricsDrainTimeout (server/engine/metrics.go).
+local stop_timeout_ms = 2000
+
+-- Stop the server with a termination signal, and kill it when it does not
+-- exit in time. on_exit follows.
 function Client:stop()
 	pcall(self.process.kill, self.process, "sigterm")
+	vim.defer_fn(function()
+		if not self.closed then
+			pcall(self.process.kill, self.process, "sigkill")
+		end
+	end, stop_timeout_ms)
 end
 
 return rpc

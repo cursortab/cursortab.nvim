@@ -25,6 +25,7 @@ type mockBuffer struct {
 	diagnostics []*types.Diagnostic
 	treesitter  *types.TreesitterContext
 	scopes      []string
+	scopesErr   error
 	// switchDocument makes the next post open another document.
 	switchDocument bool
 	// hidden makes the frontend fail to show what the engine shows, as when
@@ -116,7 +117,9 @@ func (b *mockBuffer) Symbols(ctx context.Context, row, col, maxSiblings int) *ty
 	return b.treesitter
 }
 
-func (b *mockBuffer) Scopes(context.Context, int, int) []string { return b.scopes }
+func (b *mockBuffer) Scopes(context.Context, int, int) ([]string, error) {
+	return b.scopes, b.scopesErr
+}
 
 func (b *mockBuffer) Related(context.Context) []*types.RelatedFile { return nil }
 

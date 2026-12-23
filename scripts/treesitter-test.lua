@@ -14,4 +14,7 @@ assert(context == nil, "expected nil, got " .. vim.inspect(context))
 
 assert(vim.json.encode({}) == "[]", "empty Lua table must encode as a JSON array")
 
+local plain = vim.api.nvim_create_buf(true, false)
+assert(vim.deep_equal(treesitter.cursor_scopes(plain, 1, 0), {}), "a buffer without a parser has no scopes")
+
 print("treesitter tests passed")

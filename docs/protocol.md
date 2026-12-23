@@ -218,8 +218,11 @@ every message before it and nothing is in flight. Tests use it.
 The server asks for optional context with requests, only with the capability the
 frontend declared. Optional context queries share a 200 ms budget within the
 completion request. The server continues without missing context when that
-budget expires. Superseding a request cancels its lookups; the frontend may
-still answer, but the server ignores the late reply.
+budget expires. The exception is `context/scopes` when the user turned
+completions off in some scopes (`behavior.disabled_in`): the server waits up to
+2 s for it, and requests no completion without an answer. Superseding a request
+cancels its lookups; the frontend may still answer, but the server ignores the
+late reply.
 
 | Request               | Capability    | Params                      | Result                                                             |
 | --------------------- | ------------- | --------------------------- | ------------------------------------------------------------------ |

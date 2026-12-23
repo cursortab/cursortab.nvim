@@ -84,6 +84,18 @@ func TestScopeGateAndMetricsUseRequestContext(t *testing.T) {
 	assert.Equal(t, "comment", snapshot.TreesitterScope, "request scope")
 }
 
+func TestUnansweredScopeCheckStopsAutomaticRequests(t *testing.T) {
+	buf := newMockBuffer("hello")
+	buf.scopesErr = context.DeadlineExceeded
+	prov := newMockProvider()
+	h := newHarness(t, buf, prov, func(_ *Deps, c *Config) { c.DisabledIn = []string{"comment"} })
+
+	assert.Equal(t, "Idle", h.send("text_changed").State, "state")
+	assert.Equal(t, 0, prov.calls(), "the cursor can be in a disabled scope")
+	h.send("trigger_completion")
+	assert.Equal(t, 1, prov.calls(), "manual requests need no check")
+}
+
 func TestRequestErrorReturnsToIdle(t *testing.T) {
 	prov := newMockProvider()
 	prov.err = errors.New("provider failed")

@@ -9,6 +9,7 @@ local root = vim.fn.getcwd()
 -- Set up in the child: the plugin with a stub server. The test file opens
 -- before setup unless lazy is false. _G.sent records the events, and
 -- _G.messages every message: the method, or event:<type> for an event.
+-- _G.opened records the file and the directory of each document opened.
 -- _G.show_completion(row, id) shows the completion id that appends " + 2" to
 -- row for the current text, as the server does, and returns whether it shows.
 local child_setup = [[
@@ -21,6 +22,7 @@ end
 local server = require("cursortab.server")
 _G.sent = {}
 _G.messages = {}
+_G.opened = {}
 server.start = function() end
 server.running = function()
 	return true
@@ -28,6 +30,7 @@ end
 server.notify = function(method, params)
 	if method == "document/open" then
 		_G.server_doc = { doc = params.doc, version = params.version, lines = params.lines }
+		table.insert(_G.opened, vim.fs.basename(params.path) .. " in " .. vim.fs.basename(params.workspace))
 	elseif method == "document/change" then
 		_G.server_doc = _G.apply_change(_G.server_doc, params)
 	end
@@ -172,6 +175,26 @@ test("entering a buffer opens it in the server once", { lazy = false }, function
 	t.lua("vim.cmd.split(); vim.cmd.enew(); vim.bo.filetype = 'lua'")
 	local _, count = t.messages():gsub("document/open", "")
 	t.eq(1, count, "document/open messages after entering a new buffer")
+end)
+
+test("a document opens in the working directory of its window", { lazy = false }, function(t)
+	t.lua([[
+		for _, name in ipairs({ "a", "b" }) do
+			local dir = vim.fn.tempname() .. "/" .. name
+			vim.fn.mkdir(dir, "p")
+			vim.cmd.split(dir .. "/" .. name .. ".lua")
+			vim.cmd.lcd(dir)
+		end
+	]])
+	t.keys("i<Esc>")
+	t.lua("_G.opened = {}")
+	t.keys("<C-w>j")
+	t.keys("<C-w>k")
+	t.eq({ "a.lua in a", "b.lua in b" }, t.lua("return _G.opened"), "documents opened")
+
+	t.lua("_G.opened = {}; vim.cmd.lcd(vim.fs.dirname(vim.fn.getcwd()) .. '/../' ); _G.cwd = vim.fs.basename(vim.fn.getcwd())")
+	t.keys("i<Esc>")
+	t.eq({ "b.lua in " .. t.lua("return _G.cwd") }, t.lua("return _G.opened"), "documents opened after :lcd")
 end)
 
 test("a text change reaches the server before its event", {}, function(t)

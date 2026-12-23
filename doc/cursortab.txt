@@ -107,6 +107,7 @@ an error. A list option replaces the default list. >lua
       temperature = 0.0,
       -- context_size: inline, fim, zeta-2.1, zeta-2: 1024; sweep, zeta: max_tokens
       max_tokens = 512,      -- inline: 64, fim: 128
+      max_prompt_bytes = 0,  -- sweep only
       top_k = 50,
       top_p = 0.0,
       completion_timeout = 5000,
@@ -310,6 +311,11 @@ PROVIDER OPTIONS                                   *cursortab-config-provider*
     cursor and read the rest. Must be greater than 0. Copilot, windsurf,
     and mercuryapi ignore it. Default: 1024 for inline, fim, zeta-2.1, and
     zeta-2; `max_tokens` for sweep and zeta.
+
+`provider.max_prompt_bytes`
+    Most bytes of the prompt (sweep only). Context that does not fit is
+    left out; if the edit itself does not fit, the request is skipped.
+    0 for no limit. Default: 0.
 
 `provider.max_diff_history_tokens`
     Most tokens of recent edits sent as context. 0 for no limit.

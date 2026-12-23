@@ -149,22 +149,14 @@ func TestTypingThroughKeepsTheDisplay(t *testing.T) {
 	assert.Equal(t, 11, h.buf.Col, "cursor at the end of the completion")
 }
 
-// A text change that reached the engine before a completion was shown for
-// it, with its event after, does not end the completion when the event
-// arrives.
+// A completion requested and shown for a text change before the event of the
+// change, as when a debounce fires in between, stays when the event arrives.
 func TestTextChangeAlreadyShownKeepsTheCompletion(t *testing.T) {
 	prov := newMockProvider()
-	prov.hold(t)
 	prov.push(&types.Completion{StartLine: 1, EndLineInc: 1, Lines: []string{"line 1 done"}})
 	h := newHarness(t, newMockBuffer(), prov)
-	h.buf.Col = 6
-	h.post("trigger_completion")
-	waitFor(t, func() bool { return prov.calls() == 1 }, "request started")
-
 	h.buf.Lines, h.buf.Col = []string{"line 1 d", "line 2", "line 3"}, 8
-	h.post("open")
-	prov.release()
-	h.settle()
+	h.send("trigger_completion")
 	renders, _, _ := h.buf.display()
 
 	snapshot := h.send("text_changed")

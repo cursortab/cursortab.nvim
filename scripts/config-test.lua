@@ -21,6 +21,9 @@ assert(vim.deep_equal(config.session(), {
 	behavior = { max_visible_lines = 4, cursor_prediction = { enabled = false } },
 	provider = { type = "sweep", typo = 1 },
 }), vim.inspect(config.session()))
+-- Empty tables set nothing, and would encode as JSON arrays.
+config.setup({ behavior = { cursor_prediction = {} }, provider = { type = "fim", fim_tokens = {} } })
+assert(vim.deep_equal(config.session(), { provider = { type = "fim" } }), vim.inspect(config.session()))
 assert(vim.deep_equal(config.setup({}), config.get()))
 assert(vim.deep_equal(config.session(), {}))
 

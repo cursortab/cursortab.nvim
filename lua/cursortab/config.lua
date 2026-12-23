@@ -240,7 +240,7 @@ function config.get()
 	return current_config
 end
 
--- The options of the session that the user set, as setup got them.
+-- The options of the session that the user set, without empty tables.
 ---@return table
 function config.session()
 	return current_session
@@ -262,15 +262,33 @@ local function pick_session(user, keys)
 	return out
 end
 
+-- options without its empty tables, at any depth: they set nothing, and
+-- encode as a JSON array where the server takes an object.
+---@param options table
+---@return table
+local function without_empty(options)
+	local out = {}
+	for key, value in pairs(options) do
+		if type(value) == "table" then
+			value = without_empty(value)
+		end
+		if type(value) ~= "table" or next(value) ~= nil then
+			out[key] = value
+		end
+	end
+	return out
+end
+
 ---@param user_config table|nil User configuration overrides
 ---@return CursortabConfig
 function config.setup(user_config)
 	local user = vim.deepcopy(user_config or {})
 	validate_config(user)
-	current_session = pick_session(user, session_options)
-	if current_session.provider then
-		current_session.provider.api_key_env = nil
+	local session = pick_session(user, session_options)
+	if session.provider then
+		session.provider.api_key_env = nil
 	end
+	current_session = without_empty(session)
 	current_config = vim.tbl_deep_extend("force", vim.deepcopy(default_config), user)
 	-- An absolute path: the server runs in it, whatever the working directory
 	-- of the editor.

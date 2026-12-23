@@ -86,10 +86,6 @@ local function session_config(cfg)
 		session.provider = session.provider or {}
 		session.provider.api_key = api_key
 	end
-	-- An empty table encodes as a JSON array, not as an object.
-	if session.provider and next(session.provider) == nil then
-		session.provider = nil
-	end
 	return session
 end
 

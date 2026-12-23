@@ -6,7 +6,7 @@ frontend starts its own server and talks with it over the stdin and stdout of
 the server. The server exits when its stdin closes.
 
 The frontend starts the server as
-`cursortab-server -log <dir>/cursortab-<pid>.log`, with the process id of the
+`cursortab -log <dir>/cursortab-<pid>.log`, with the process id of the
 editor: the directory holds the state of the server, which removes there the
 week-old logs of editors that exited.
 

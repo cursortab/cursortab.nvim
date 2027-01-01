@@ -127,7 +127,8 @@ display.handlers = {
 }
 
 -- Close the menus of nvim-cmp and blink.cmp. Must run via vim.schedule (not
--- safe in expr mappings).
+-- safe in expr mappings). blink.cancel() would also undo the item it previews
+-- in the text, and with it the accepted edit.
 local function dismiss_completion_menus()
 	local ok_cmp, cmp = pcall(require, "cmp")
 	if ok_cmp and type(cmp.visible) == "function" and cmp.visible() then
@@ -135,7 +136,7 @@ local function dismiss_completion_menus()
 	end
 	local ok_blink, blink = pcall(require, "blink.cmp")
 	if ok_blink and blink.is_visible and blink.is_visible() then
-		blink.cancel()
+		blink.hide()
 	end
 end
 

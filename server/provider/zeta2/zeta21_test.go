@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,13 @@ func TestZeta21Parse(t *testing.T) {
 	forty := numberedLines(40)
 	replaced := append([]string{"new value"}, forty[21:35]...)
 
+	firstBlock := append([]string{"new value"}, forty[5:20]...)
+	twoBlocks := slices.Concat(firstBlock, replaced)
+
+	spaced := slices.Concat(numberedLines(7), []string{""}, numberedLines(7))
+	spacedEdit := slices.Concat([]string{"new value"}, numberedLines(7)[1:], []string{"", "new value"}, numberedLines(7)[1:])
+	spacedWant := &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 15, Lines: spacedEdit}}
+
 	sixty := numberedLines(60)
 	trimmed := stateForLines(sixty, 30)
 	trimmed.Window = provider.RequestWindow{Lines: sixty[10:50], Start: 10, CursorLine: 19}
@@ -76,6 +84,30 @@ func TestZeta21Parse(t *testing.T) {
 			state:  stateForLines(forty, 20),
 			result: openai.CompletionResult{Text: "<|marker_2|>\n" + strings.Join(replaced, "\n") + "\n<|marker_3|>" + zeta21EOSMarker},
 			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 21, EndLineInc: 35, Lines: replaced}},
+		},
+		{
+			name:   "strips the markers inside a span of several blocks",
+			state:  stateForLines(forty, 20),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(firstBlock, "\n") + "\n<|marker_2|>\n" + strings.Join(replaced, "\n") + "\n<|marker_3|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 5, EndLineInc: 35, Lines: twoBlocks}},
+		},
+		{
+			name:   "keeps the blank line that the model omits before an inner marker",
+			state:  stateForLines(spaced, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(spacedEdit[:7], "\n") + "\n<|marker_2|>\n" + strings.Join(spacedEdit[8:], "\n") + "\n<|marker_3|>"},
+			want:   spacedWant,
+		},
+		{
+			name:   "keeps a single blank line when the model writes it before an inner marker",
+			state:  stateForLines(spaced, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(spacedEdit[:8], "\n") + "\n<|marker_2|>\n" + strings.Join(spacedEdit[8:], "\n") + "\n<|marker_3|>"},
+			want:   spacedWant,
+		},
+		{
+			name:   "strips an inner marker that ends in CRLF",
+			state:  stateForLines([]string{"a", "b", "c"}, 2),
+			result: openai.CompletionResult{Text: "<|marker_1|>\r\na\n<|marker_1|>\r\nB\nc\r\n<|marker_2|>"},
+			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 3, Lines: []string{"a", "B", "c"}}},
 		},
 		{
 			name:   "applies the trimmed window offset",
@@ -110,7 +142,7 @@ func TestZeta21Parse(t *testing.T) {
 		{"a single marker is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\nchanged"}, empty},
 		{"descending markers are rejected", abc, openai.CompletionResult{Text: "<|marker_2|>\nchanged\n<|marker_1|>"}, empty},
 		{"text between repeated markers is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>changed<|marker_1|>"}, empty},
-		{"more than two markers are rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\na\n<|marker_2|>\nb\n<|marker_3|>"}, empty},
+		{"a span that ends past the last boundary is rejected", abc, openai.CompletionResult{Text: "<|marker_1|>\na\n<|marker_2|>\nb\n<|marker_3|>"}, empty},
 		{"markers past the last boundary are rejected", abc, openai.CompletionResult{Text: "<|marker_9|>\nchanged\n<|marker_10|>"}, empty},
 		{"marker zero is rejected", abc, openai.CompletionResult{Text: "<|marker_0|>\nchanged\n<|marker_1|>"}, empty},
 	}

@@ -346,6 +346,8 @@ func relativeCursorByte(lines []string, startLine, cursorLine, cursorCol int) in
 
 var zeta21NumberedMarkerPattern = regexp.MustCompile(`<\|marker_(\d+)\|>`)
 
+var zeta21InnerMarkerPattern = regexp.MustCompile(`<\|marker_(\d+)\|>(\r?\n)?`)
+
 type zeta21MarkerHit struct {
 	number int
 	start  int
@@ -390,12 +392,14 @@ func parseZeta21Result(ctx *provider.RequestState, result *openai.CompletionResu
 
 func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21MarkerSpan, bool) {
 	matches := zeta21NumberedMarkerPattern.FindAllStringSubmatchIndex(output, -1)
-	if len(matches) != 2 {
+	if len(matches) < 2 {
 		return zeta21MarkerSpan{}, false
 	}
 
-	hits := make([]zeta21MarkerHit, 0, len(matches))
-	for _, match := range matches {
+	// The model can repeat the markers inside the span it rewrites. Only the
+	// first and the last bound the span.
+	hits := make([]zeta21MarkerHit, 0, 2)
+	for _, match := range [][]int{matches[0], matches[len(matches)-1]} {
 		number, err := strconv.Atoi(output[match[2]:match[3]])
 		if err != nil || number < 1 {
 			return zeta21MarkerSpan{}, false
@@ -418,7 +422,7 @@ func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21Ma
 		return zeta21MarkerSpan{}, false
 	}
 
-	replacement := output[hits[0].end:hits[1].start]
+	replacement := joinZeta21Blocks(ctx.Window.Lines, boundaries, output[hits[0].end:hits[1].start])
 	if hits[0].number == hits[1].number {
 		if strings.TrimSpace(replacement) != "" {
 			return zeta21MarkerSpan{}, false
@@ -436,4 +440,38 @@ func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21Ma
 		replacement = strings.TrimSuffix(replacement, "\n")
 	}
 	return zeta21MarkerSpan{replacement: replacement, startLine: startLine, endLine: endLine}, true
+}
+
+// joinZeta21Blocks removes the markers inside a span, each with the newline
+// that the prompt puts after it. When a blank line precedes the marker in the
+// prompt, the model tends to write a single newline for both, so that newline
+// stays as the blank line. boundaries holds the 0-based line of each marker.
+func joinZeta21Blocks(lines []string, boundaries []int, span string) string {
+	var b strings.Builder
+	pos := 0
+	for _, match := range zeta21InnerMarkerPattern.FindAllStringSubmatchIndex(span, -1) {
+		b.WriteString(span[pos:match[0]])
+		pos = match[1]
+
+		number, err := strconv.Atoi(span[match[2]:match[3]])
+		if err != nil || number < 1 || number > len(boundaries) || match[4] < 0 {
+			continue
+		}
+		line := boundaries[number-1]
+		if line > 0 && strings.TrimSpace(lines[line-1]) == "" && !endsInBlankLine(b.String()) {
+			b.WriteString(span[match[4]:match[5]])
+		}
+	}
+	b.WriteString(span[pos:])
+	return b.String()
+}
+
+// endsInBlankLine reports whether the last line of text is blank and
+// terminated. Empty text counts as blank.
+func endsInBlankLine(text string) bool {
+	body, terminated := strings.CutSuffix(text, "\n")
+	if !terminated {
+		return text == ""
+	}
+	return strings.TrimSpace(body[strings.LastIndexByte(body, '\n')+1:]) == ""
 }

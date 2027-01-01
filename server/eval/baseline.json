@@ -75,9 +75,9 @@
     "errors": 0
   },
   "zeta-2.1": {
-    "score": 0.5684330129033629,
-    "deltaChrF": 60.71898092376831,
-    "showRate": 0.88,
+    "score": 0.6129905546019961,
+    "deltaChrF": 63.96423178455612,
+    "showRate": 0.92,
     "quietRate": 1,
     "scored": 50,
     "stale": 0,

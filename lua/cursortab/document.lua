@@ -1,6 +1,7 @@
--- The current document of the server: the buffer it has, kept in sync with
--- every text change, and the events about it (docs/protocol.md).
+-- The current document of the server: the buffer it has, brought up to date
+-- before each event, and the events about it (docs/protocol.md).
 
+local buffer = require("cursortab.buffer")
 local server = require("cursortab.server")
 
 ---@class DocumentModule
@@ -24,13 +25,21 @@ local unhandled = {}
 -- Cursortab edits a buffer: inside document.edit_as_own.
 local own_edit = false
 
--- The buffer the server has as its current document, nil when none. Its text
--- changes are sent as they happen.
+-- The buffer the server has as its current document, nil when none.
 ---@type integer|nil
 local opened = nil
--- The working directory the server has as the workspace of that document.
+-- The working directory and the name of the buffer the server has as the
+-- workspace and the path of that document.
 ---@type string|nil
 local workspace = nil
+---@type string|nil
+local path = nil
+
+-- The text changes of the current document the server does not have yet, as
+-- one change: its lines [first, last) of count lines became the lines
+-- [first, new_last) of the buffer, 0-indexed. Nil when it has the text.
+---@type {first: integer, last: integer, count: integer, new_last: integer}|nil
+local pending = nil
 
 ---@param buf integer
 ---@return string
@@ -76,15 +85,73 @@ local function replace_lines(first, last, count, lines)
 	return { range = { start = start, ["end"] = { line = count - 1, col = vim.v.maxcol } }, text = text }
 end
 
+-- Add a change to pending: the lines [first, last) of a document of count
+-- lines became [first, new_last).
+---@param first integer
+---@param last integer
+---@param count integer
+---@param new_last integer
+local function add_pending(first, last, count, new_last)
+	if not pending then
+		pending = { first = first, last = last, count = count, new_last = new_last }
+		return
+	end
+	-- The smallest range that covers both, in the lines before this change.
+	local stop = math.max(pending.new_last, last)
+	pending.last = pending.last + stop - pending.new_last
+	pending.new_last = stop + new_last - last
+	pending.first = math.min(pending.first, first)
+end
+
+-- Forget the current document: the server that had it exited, or it may no
+-- longer get its text.
+function document.reset()
+	opened, pending = nil, nil
+end
+
+-- Whether the text of buf may reach the server.
+---@param buf integer
+---@return boolean
+local function can_send(buf)
+	return server.is_enabled() and not buffer.is_ignored(buf)
+end
+
+-- Send the pending changes of the current document, or forget it when its
+-- text may no longer reach the server.
+local function flush()
+	if not opened or not pending then
+		return
+	end
+	if not can_send(opened) then
+		document.reset()
+		return
+	end
+	local change = pending
+	pending = nil
+	local lines = vim.api.nvim_buf_get_lines(opened, change.first, change.new_last, false)
+	server.notify("document/change", {
+		doc = doc_id(opened),
+		version = text_ticks[opened],
+		changes = { replace_lines(change.first, change.last, change.count, lines) },
+	})
+end
+
 -- Send the document buf in full, as the current document of the server, in
--- the workspace set.
+-- the workspace set. The server keeps the text of the one before.
 ---@param buf integer
 local function open(buf)
-	opened = buf
+	if buf ~= opened then
+		flush()
+	end
+	document.reset()
+	if not can_send(buf) then
+		return
+	end
+	opened, path = buf, vim.api.nvim_buf_get_name(buf)
 	server.notify("document/open", {
 		doc = doc_id(buf),
 		version = text_ticks[buf],
-		path = vim.api.nvim_buf_get_name(buf),
+		path = path,
 		workspace = workspace,
 		language = vim.bo[buf].filetype,
 		lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false),
@@ -100,17 +167,14 @@ function document.attach(buf)
 	text_ticks[buf] = vim.api.nvim_buf_get_changedtick(buf)
 	line_counts[buf] = vim.api.nvim_buf_line_count(buf)
 	attached[buf] = vim.api.nvim_buf_attach(buf, false, {
-		on_lines = function(_, b, tick, first, last, new_last)
+		on_lines = function(_, b, tick, first, last)
 			on_text_change(b, tick)
 			local count = line_counts[b]
 			line_counts[b] = vim.api.nvim_buf_line_count(b)
 			if b == opened then
-				local lines = vim.api.nvim_buf_get_lines(b, first, new_last, false)
-				server.notify("document/change", {
-					doc = doc_id(b),
-					version = tick,
-					changes = { replace_lines(first, last, count, lines) },
-				})
+				-- From the line count: the reported range is empty after every line
+				-- is deleted, while the buffer keeps an empty one.
+				add_pending(first, last, count, last + line_counts[b] - count)
 			end
 		end,
 		on_reload = function(_, b)
@@ -123,7 +187,7 @@ function document.attach(buf)
 		on_detach = function(_, b)
 			attached[b], text_ticks[b], line_counts[b], unhandled[b] = nil, nil, nil, nil
 			if b == opened then
-				opened = nil
+				document.reset()
 			end
 		end,
 	}) or nil
@@ -141,35 +205,42 @@ function document.text_tick(buf)
 	return text_ticks[buf] or vim.api.nvim_buf_get_changedtick(buf)
 end
 
--- Make the current buffer the current document of the server, with the
--- working directory of its window as the workspace, unless it is.
+-- Make the current buffer the current document of the server, with its name
+-- and the working directory of its window, unless it is. Returns whether it
+-- is: not a skipped buffer, while disabled, or with no server running.
+---@return boolean
 function document.ensure_open()
+	if buffer.should_skip() or not server.is_enabled() or not server.running() then
+		return false
+	end
 	local buf, cwd = vim.api.nvim_get_current_buf(), vim.fn.getcwd()
-	if (buf ~= opened or cwd ~= workspace) and server.running() then
+	local current = buf == opened and cwd == workspace and vim.api.nvim_buf_get_name(buf) == path
+	if not current then
 		document.attach(buf)
 		workspace = cwd
 		open(buf)
 	end
+	return opened == buf
 end
 
--- Send the current document again, as after a rename, or when the server asks
--- for doc.
----@param doc string|nil Only that document
-function document.reopen(doc)
-	if opened and (doc == nil or doc == doc_id(opened)) and vim.api.nvim_buf_is_loaded(opened) then
-		open(opened)
+-- Send buf again if it is the current document, as after a rename, or when
+-- the server asks for it.
+---@param buf integer
+function document.reopen(buf)
+	if buf == opened and vim.api.nvim_buf_is_loaded(buf) then
+		open(buf)
 	end
 end
 
--- The buffer of the current document of the server, nil when none.
+-- The buffer to answer a request of the server from: that of its current
+-- document, nil when none, when the server does not have its latest text, or
+-- when it may no longer get it.
 ---@return integer|nil
-function document.opened()
-	return opened
-end
-
--- Forget the current document: the server that had it exited.
-function document.reset()
-	opened = nil
+function document.synced()
+	if opened and not pending and can_send(opened) then
+		return opened
+	end
+	return nil
 end
 
 -- Whether buf changed by the user since the text event handler last took
@@ -223,13 +294,15 @@ function document.state(opts)
 	}
 end
 
--- Send an event about the current document, with the state of the window
--- that shows it: the current window, or another one while the user is in a
--- buffer the server does not have. Returns whether it was sent.
+-- Send the text changes of the current document, then an event about it, with
+-- the state of the window that shows it: the current window, or another one
+-- while the user is in a buffer the server does not have. Returns whether the
+-- event was sent.
 ---@param name string
 ---@param opts {mode: "insert"|"normal"|nil, shown: integer|nil}|nil See document.state
 ---@return boolean sent
 function document.send(name, opts)
+	flush()
 	if not opened or not vim.api.nvim_buf_is_loaded(opened) then
 		return false
 	end
@@ -247,7 +320,7 @@ end
 -- Handlers of the messages of the server about documents.
 document.handlers = {
 	resync = function(params)
-		document.reopen(params.doc)
+		document.reopen(tonumber(params.doc))
 	end,
 }
 

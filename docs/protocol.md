@@ -96,10 +96,10 @@ Each change of the text of the current document follows as a `document/change`
 notification `{doc, version, changes}`, where `changes` are text edits. `version`
 is the version once they are applied.
 
-The frontend sends the changes of the current document as they happen, its own
-edits included, and before the event that comes with them. How it splits them
-into `document/change` notifications is up to it: the event names the version
-once they are all applied.
+The frontend sends the changes of the current document, its own edits included,
+before the event that comes with them. How it splits or merges them into
+`document/change` notifications is up to it: the event names the version once
+they are all applied.
 
 ### Resync
 

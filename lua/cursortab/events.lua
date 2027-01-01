@@ -23,7 +23,7 @@ local on_key_ns = nil
 -- the cursor that the edit recorded in w:cursortab_cursor. Neovim fires
 -- CursorMoved(I) before TextChanged(I/P) for the same edit, so a cursor event
 -- that comes with a user change is left to the text event. The text changes
--- of an edit still reach the server as document changes.
+-- of an edit still reach the server, before the next event.
 
 -- Send an event with the state of the current window. Returns whether it was
 -- sent: not for a skipped buffer, while disabled, or with no server running.
@@ -33,11 +33,7 @@ local on_key_ns = nil
 ---@param opts {mode: "insert"|"normal"|nil}|nil See document.state
 ---@return boolean sent
 function events.send_event(name, opts)
-	if buffer.should_skip() or not server.is_enabled() or not server.running() then
-		return false
-	end
-	document.ensure_open()
-	return document.send(name, opts)
+	return document.ensure_open() and document.send(name, opts)
 end
 
 local function on_escape()
@@ -146,11 +142,7 @@ local function setup_autocommands()
 			document.attach(args.buf)
 			document.take_change(args.buf)
 			vim.w.cursortab_cursor = nil
-			vim.schedule(function()
-				if not buffer.should_skip() and server.is_enabled() then
-					document.ensure_open()
-				end
-			end)
+			vim.schedule(document.ensure_open)
 		end,
 	})
 
@@ -158,9 +150,7 @@ local function setup_autocommands()
 	-- working directory goes with the next event.
 	vim.api.nvim_create_autocmd({ "BufFilePost", "FileType" }, {
 		callback = function(args)
-			if args.buf == document.opened() then
-				document.reopen()
-			end
+			document.reopen(args.buf)
 		end,
 	})
 

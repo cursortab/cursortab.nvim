@@ -101,6 +101,22 @@ local function is_gitignored(path)
 	return ignored
 end
 
+-- Whether the filetype or the path of buf is ignored: its text stays in the
+-- editor.
+---@param buf integer
+---@return boolean
+function buffer.is_ignored(buf)
+	local behavior = config.get().behavior
+	if is_ignored_filetype(vim.bo[buf].filetype, behavior.ignore_filetypes) then
+		return true
+	end
+	local path = vim.api.nvim_buf_get_name(buf)
+	if path == "" then
+		return false
+	end
+	return matches_ignore_paths(path, behavior.ignore_paths) or (behavior.ignore_gitignored and is_gitignored(path))
+end
+
 -- Global buffer state cache to avoid expensive API calls on every cursor movement
 ---@type BufferState
 local buffer_state = {
@@ -152,23 +168,10 @@ local function update_buffer_state()
 	buffer_state.buffer_path = buffer_path
 
 	-- Combined check: should we skip idle completions for this buffer?
-	local cfg = config.get()
-	local should_skip_filetype = is_ignored_filetype(buffer_state.filetype, cfg.behavior.ignore_filetypes)
-	local should_skip_path = false
-	if buffer_path ~= "" then
-		if #cfg.behavior.ignore_paths > 0 then
-			should_skip_path = matches_ignore_paths(buffer_path, cfg.behavior.ignore_paths)
-		end
-		if not should_skip_path and cfg.behavior.ignore_gitignored then
-			should_skip_path = is_gitignored(buffer_path)
-		end
-	end
-
 	buffer_state.should_skip = buffer_state.is_floating_window
 		or not buffer_state.is_modifiable
 		or buffer_state.is_readonly
-		or should_skip_filetype
-		or should_skip_path
+		or buffer.is_ignored(current_buf)
 end
 
 ---@return boolean

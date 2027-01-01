@@ -1,5 +1,5 @@
 -- Answers to the context requests of the server about its current document
--- (docs/protocol.md).
+-- (docs/protocol.md), empty while the server does not have its latest text.
 
 local document = require("cursortab.document")
 local treesitter = require("cursortab.treesitter")
@@ -9,7 +9,7 @@ local context = {}
 -- Diagnostics of the current document, when a language server is attached.
 ---@return table[]
 local function diagnostics()
-	local buf = document.opened()
+	local buf = document.synced()
 	if not buf or #vim.lsp.get_clients({ bufnr = buf }) == 0 then
 		return {}
 	end
@@ -33,7 +33,7 @@ end
 ---@param params {line: integer, col: integer, max_siblings: integer}
 ---@return table|nil
 local function symbols(params)
-	local buf = document.opened()
+	local buf = document.synced()
 	local found = buf and treesitter.get_context(buf, params.line + 1, params.col, params.max_siblings)
 	if not found then
 		return nil
@@ -51,7 +51,7 @@ end
 context.handlers = {
 	["context/diagnostics"] = diagnostics,
 	["context/scopes"] = function(params)
-		local buf = document.opened()
+		local buf = document.synced()
 		return buf and treesitter.cursor_scopes(buf, params.line + 1, params.col) or {}
 	end,
 	["context/symbols"] = symbols,

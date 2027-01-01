@@ -1,5 +1,4 @@
 local bridge = require("cursortab.bridge")
-local buffer = require("cursortab.buffer")
 local config = require("cursortab.config")
 local context = require("cursortab.context")
 local display = require("cursortab.display")
@@ -56,14 +55,14 @@ local handlers = vim.tbl_extend(
 
 ---Toggle cursortab functionality on/off
 function M.toggle()
-	local enabled = not server.is_enabled()
-	server.set_enabled(enabled)
-
-	if enabled then
-		vim.notify("Cursortab enabled", vim.log.levels.INFO)
-	else
-		vim.notify("Cursortab disabled", vim.log.levels.INFO)
+	if server.is_enabled() then
 		events.clear_all_completions()
+		server.set_enabled(false)
+		document.reset()
+		vim.notify("Cursortab disabled", vim.log.levels.INFO)
+	else
+		server.set_enabled(true)
+		vim.notify("Cursortab enabled", vim.log.levels.INFO)
 	end
 end
 
@@ -161,9 +160,7 @@ function M.setup(user_config)
 	-- A new server gets the current document.
 	server.set_connect_handler(function()
 		document.reset()
-		if not buffer.should_skip() and server.is_enabled() then
-			document.ensure_open()
-		end
+		document.ensure_open()
 	end)
 	-- A server that exits leaves no completion or engine state behind.
 	server.set_disconnect_handler(function()

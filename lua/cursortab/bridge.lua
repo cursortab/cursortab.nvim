@@ -30,7 +30,7 @@ end
 ---@param done fun(edits: table|nil, err: string|nil)
 function M.copilot_nes(focus, done)
 	local client = find_copilot()
-	local bufnr = document.opened()
+	local bufnr = document.synced()
 	if not client or bufnr ~= vim.api.nvim_get_current_buf() then
 		done(nil)
 		return

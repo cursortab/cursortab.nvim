@@ -518,6 +518,7 @@ end)
 test("the server has the text of the buffer after every kind of edit", { lazy = false }, function(t)
 	local function check(edit)
 		local diff = t.lua([[
+			require("cursortab.events").send_event("cursor_moved")
 			local buf = vim.api.nvim_get_current_buf()
 			local doc = _G.server_doc
 			if type(doc) ~= "table" then
@@ -560,6 +561,113 @@ test("the server has the text of the buffer after every kind of edit", { lazy = 
 	check("nvim_buf_set_text")
 	t.lua([[vim.api.nvim_buf_set_lines(0, -1, -1, false, { "tail" })]])
 	check("nvim_buf_set_lines")
+	t.lua([[
+		math.randomseed(1)
+		for _ = 1, 300 do
+			local count = vim.api.nvim_buf_line_count(0)
+			local first = math.random(0, count)
+			local lines = {}
+			for i = 1, math.random(0, 3) do
+				lines[i] = tostring(math.random(100))
+			end
+			vim.api.nvim_buf_set_lines(0, first, math.min(count, first + math.random(0, 4)), false, lines)
+			if math.random(20) == 1 then
+				vim.cmd("silent undo")
+			end
+			if math.random(8) == 1 then
+				require("cursortab.events").send_event("cursor_moved")
+			end
+		end
+	]])
+	check("edits at random places")
+end)
+
+test("the changes before an event are sent as one", {}, function(t)
+	t.lua([[vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.split(("a\n"):rep(99) .. "a", "\n"))]])
+	t.keys(":%s/a/b/<CR>")
+	t.messages()
+	t.keys("u")
+	local _, changes = t.messages():gsub("document/change", "")
+	t.eq(1, changes, "document/change messages after an undo of 100 lines")
+end)
+
+-- All document text sent to the server while body runs and another file is
+-- edited after it.
+local function text_sent(t, body)
+	t.keys("ix<Esc>")
+	t.lua([[
+		_G.texts = {}
+		local server = require("cursortab.server")
+		local notify = server.notify
+		server.notify = function(method, params)
+			if method ~= "event" then
+				table.insert(_G.texts, vim.json.encode(params))
+			end
+			return notify(method, params)
+		end
+	]])
+	body()
+	t.lua("vim.cmd('silent! write'); vim.cmd.edit(vim.fn.tempname() .. '.lua')")
+	t.keys("ihello<Esc>")
+	return t.lua("return table.concat(_G.texts, '\\n')")
+end
+
+test("text typed while disabled stays in the editor", {}, function(t)
+	local sent = text_sent(t, function()
+		t.lua("require('cursortab').toggle()")
+		t.keys("osecret<Esc>")
+		t.lua("vim.cmd('silent write'); vim.cmd.edit(vim.fn.tempname() .. '.lua'); require('cursortab').toggle()")
+	end)
+	t.eq(true, sent:find("hello", 1, true) ~= nil, "text of the next file sent")
+	t.eq(nil, sent:find("secret", 1, true), "secret sent")
+end)
+
+test("text typed after a file gets an ignored name stays in the editor", {}, function(t)
+	local sent = text_sent(t, function()
+		t.lua("local dir = vim.fn.tempname(); vim.fn.mkdir(dir); vim.cmd('silent saveas ' .. dir .. '/.env')")
+		t.keys("osecret<Esc>")
+	end)
+	t.eq(true, sent:find("hello", 1, true) ~= nil, "text of the next file sent")
+	t.eq(nil, sent:find("secret", 1, true), "secret sent")
+end)
+
+test("text typed after an unnamed buffer is written to an ignored name stays in the editor", {}, function(t)
+	local sent = text_sent(t, function()
+		t.lua([[
+			vim.cmd.enew()
+			vim.bo.filetype = "sh"
+			vim.wait(20)
+			local dir = vim.fn.tempname()
+			vim.fn.mkdir(dir)
+			vim.cmd("silent write " .. dir .. "/.env")
+		]])
+		t.keys("osecret<Esc>")
+	end)
+	t.eq(true, sent:find("hello", 1, true) ~= nil, "text of the next file sent")
+	t.eq(nil, sent:find("secret", 1, true), "secret sent")
+end)
+
+test("context is answered only from text the server has", { lazy = false }, function(t)
+	local function scopes()
+		return t.lua([[
+			local treesitter = require("cursortab.treesitter")
+			treesitter.cursor_scopes = function() return { "answered" } end
+			return _G.handlers["context/scopes"]({ line = 0, col = 0 })
+		]])
+	end
+	t.eq({ "answered" }, scopes(), "scopes of the open document")
+	t.eq(
+		{},
+		t.lua([[
+			vim.api.nvim_buf_set_lines(0, 0, 1, false, { "changed" })
+			return _G.handlers["context/scopes"]({ line = 0, col = 0 })
+		]]),
+		"scopes before the change is sent"
+	)
+	t.lua("vim.wait(20); require('cursortab.events').send_event('cursor_moved')")
+	t.eq({ "answered" }, scopes(), "scopes once it is sent")
+	t.lua("vim.cmd('silent file ' .. vim.fn.tempname() .. '/.env')")
+	t.eq({}, scopes(), "scopes of an ignored file")
 end)
 
 test("a file reloaded from disk is synced with its new text", { lazy = false }, function(t)
@@ -581,6 +689,20 @@ test("a file reloaded from disk is synced with its new text", { lazy = false }, 
 	]])
 	t.eq("changed on disk", t.line(), "line after the reload")
 	t.eq("changed on disk", t.lua("return _G.synced"), "text synced")
+end)
+
+test("a document opens again once an unnamed buffer gets a name", { lazy = false }, function(t)
+	t.lua("vim.cmd.enew(); vim.bo.filetype = 'lua'")
+	t.keys("ix<Esc>")
+	local name = t.lua([[
+		_G.opened = {}
+		_G.name = vim.fn.tempname() .. ".lua"
+		vim.cmd("silent write " .. _G.name)
+		return vim.fs.basename(_G.name)
+	]])
+	t.keys("ay<Esc>")
+	local last = t.lua("return _G.opened[#_G.opened]")
+	t.eq(name, last and last:match("^(.-) in"), "name of the document opened")
 end)
 
 if failures > 0 then

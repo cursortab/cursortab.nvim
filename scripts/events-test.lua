@@ -562,6 +562,27 @@ test("the server has the text of the buffer after every kind of edit", { lazy = 
 	check("nvim_buf_set_lines")
 end)
 
+test("a file reloaded from disk is synced with its new text", { lazy = false }, function(t)
+	t.lua([[
+		vim.o.autoread = true
+		local server = require("cursortab.server")
+		local notify = server.notify
+		server.notify = function(method, params)
+			notify(method, params)
+			if params.type == "file_synced" then
+				_G.synced = _G.server_doc.lines[1]
+			end
+			return true
+		end
+		vim.fn.writefile({ "changed on disk" }, vim.api.nvim_buf_get_name(0))
+		vim.uv.fs_utime(vim.api.nvim_buf_get_name(0), os.time() + 9, os.time() + 9)
+		vim.cmd.checktime()
+		vim.wait(20)
+	]])
+	t.eq("changed on disk", t.line(), "line after the reload")
+	t.eq("changed on disk", t.lua("return _G.synced"), "text synced")
+end)
+
 if failures > 0 then
 	print(failures .. " events tests failed")
 	vim.cmd("cquit 1")

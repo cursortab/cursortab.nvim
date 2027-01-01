@@ -247,12 +247,23 @@ local function setup_autocommands()
 	-- The current buffer now equals its file (written, or read by :edit or
 	-- autoread): reset the diff history baseline. The server only knows the
 	-- current buffer, so a hidden buffer written by :wall keeps its baseline.
-	vim.api.nvim_create_autocmd({ "BufWritePost", "BufReadPost" }, {
-		callback = function(args)
-			if args.buf ~= vim.api.nvim_get_current_buf() or buffer.should_skip() then
-				return
-			end
+	---@param buf integer
+	local function on_synced(buf)
+		if buf == vim.api.nvim_get_current_buf() then
 			events.send_event("file_synced")
+		end
+	end
+	vim.api.nvim_create_autocmd("BufWritePost", {
+		callback = function(args)
+			on_synced(args.buf)
+		end,
+	})
+	-- A reload reports the new text after BufReadPost.
+	vim.api.nvim_create_autocmd("BufReadPost", {
+		callback = function(args)
+			vim.schedule(function()
+				on_synced(args.buf)
+			end)
 		end,
 	})
 

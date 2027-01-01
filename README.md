@@ -106,8 +106,8 @@ better ([details](CONTRIBUTING.md#scoring)).
 | Target               | Type       |    Score | p50 (ms) | p90 (ms) |
 | -------------------- | ---------- | -------: | -------: | -------: |
 | zeta-2               | zeta-2     | **0.63** |      451 |      655 |
+| zeta-2.1             | zeta-2.1   |     0.61 |      433 |      751 |
 | zeta                 | zeta       |     0.59 |      534 |     1052 |
-| zeta-2.1             | zeta-2.1   |     0.57 |      433 |      751 |
 | mercuryapi           | mercuryapi |     0.54 |      343 |      707 |
 | sweep-next-edit-7B   | sweep      |     0.36 |      373 |      749 |
 | sweep-next-edit-1.5B | sweep      |     0.33 |       82 |      179 |

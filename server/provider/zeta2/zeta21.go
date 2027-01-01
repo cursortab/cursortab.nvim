@@ -346,6 +346,8 @@ func relativeCursorByte(lines []string, startLine, cursorLine, cursorCol int) in
 
 var zeta21NumberedMarkerPattern = regexp.MustCompile(`<\|marker_(\d+)\|>`)
 
+var zeta21InnerMarkerPattern = regexp.MustCompile(`<\|marker_\d+\|>(?:\r?\n)?`)
+
 type zeta21MarkerHit struct {
 	number int
 	start  int
@@ -390,12 +392,14 @@ func parseZeta21Result(ctx *provider.RequestState, result *openai.CompletionResu
 
 func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21MarkerSpan, bool) {
 	matches := zeta21NumberedMarkerPattern.FindAllStringSubmatchIndex(output, -1)
-	if len(matches) != 2 {
+	if len(matches) < 2 {
 		return zeta21MarkerSpan{}, false
 	}
 
-	hits := make([]zeta21MarkerHit, 0, len(matches))
-	for _, match := range matches {
+	// The model can repeat the markers inside the span it rewrites. Only the
+	// first and the last bound the span, as in Zed's apply_marker_span_v0318.
+	hits := make([]zeta21MarkerHit, 0, 2)
+	for _, match := range [][]int{matches[0], matches[len(matches)-1]} {
 		number, err := strconv.Atoi(output[match[2]:match[3]])
 		if err != nil || number < 1 {
 			return zeta21MarkerSpan{}, false
@@ -418,7 +422,7 @@ func decodeZeta21MarkerSpan(ctx *provider.RequestState, output string) (zeta21Ma
 		return zeta21MarkerSpan{}, false
 	}
 
-	replacement := output[hits[0].end:hits[1].start]
+	replacement := zeta21InnerMarkerPattern.ReplaceAllString(output[hits[0].end:hits[1].start], "")
 	if hits[0].number == hits[1].number {
 		if strings.TrimSpace(replacement) != "" {
 			return zeta21MarkerSpan{}, false

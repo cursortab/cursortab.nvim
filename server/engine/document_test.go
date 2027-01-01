@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"cursortab/assert"
+	"cursortab/protocol"
 )
 
 func TestFirstEditInNewDocumentTriggersCompletion(t *testing.T) {
@@ -61,6 +62,16 @@ func TestLostDocumentIsIgnoredUntilOpened(t *testing.T) {
 	h.buf.switchDocument = true
 	h.send("trigger_completion")
 	assert.Equal(t, 1, prov.calls(), "next document")
+}
+
+func TestChangeOfLostDocumentAsksForItOnce(t *testing.T) {
+	h := newHarness(t, newMockBuffer("one"), newMockProvider())
+	h.eng.Lose()
+	for version := range 2 {
+		h.eng.Change(protocol.DocumentChange{Doc: "other", Version: version})
+	}
+	h.settle()
+	assert.Equal(t, 1, h.buf.Resyncs(), "resyncs asked")
 }
 
 func TestNewDocumentAtSamePathStartsFreshHistory(t *testing.T) {

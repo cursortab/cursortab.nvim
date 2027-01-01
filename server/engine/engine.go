@@ -309,7 +309,8 @@ func (e *Engine) Change(c protocol.DocumentChange) {
 }
 
 // Lose queues the loss of the current document: the frontend sent text the
-// engine cannot take. Until the next Open, changes and events are dropped.
+// engine cannot take. Until the next Open, changes and events are dropped;
+// the first change asks for a resync.
 func (e *Engine) Lose() {
 	e.send(Event{Type: eventLose})
 }

@@ -28,7 +28,7 @@ the frontend one at a time, in the order they came. Each side answers a request
 it does not know with the error `-32601` and ignores a notification it does not
 know. Text is UTF-8: byte columns would not match in a document with invalid
 bytes, so the server drops it and gives no completions until the next
-`document/open`.
+`document/open`. It asks for one when the document changes again.
 
 `doc` is a string. Fields this page calls optional are left out when empty;
 others are always present.

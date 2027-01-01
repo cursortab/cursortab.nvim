@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -25,6 +26,8 @@ type document struct {
 	// stale marks a document whose text the engine does not have (see lose).
 	// Its changes and events are dropped until the frontend opens it again.
 	stale bool
+	// resyncing is set once the frontend was asked for a stale document.
+	resyncing bool
 
 	row      int // 1-indexed
 	col      int // 0-indexed byte column
@@ -92,22 +95,27 @@ func (e *Engine) open(d protocol.Document) {
 		e.history.Observe(path, lines)
 	}
 	e.doc.version, e.doc.lines, e.doc.stale = d.Version, lines, false
+	e.doc.resyncing = false
 	e.doc.path, e.doc.workspace, e.doc.language = path, d.Workspace, d.Language
 }
 
 // change applies a change of the current document. The event that comes with
 // it follows: until then, it can be the accept of a shown completion, or
 // typing that follows it. Without one, it makes all completion work stale. A
-// change the engine cannot apply, as for text it does not have, asks for a
-// resync.
+// change the engine cannot apply asks for a resync, and so does one of a lost
+// document, whose text may be valid again.
 func (e *Engine) change(c protocol.DocumentChange) {
+	if e.doc.stale && !e.doc.resyncing {
+		e.resync(c.Doc, errors.New("the document was lost"))
+		return
+	}
 	if c.Doc != e.doc.id || e.doc.stale {
 		logger.Debug("dropped a change of document %q", c.Doc)
 		return
 	}
 	lines, err := protocol.ApplyEdits(e.doc.lines, c.Changes)
 	if err != nil {
-		e.resync(err)
+		e.resync(c.Doc, err)
 		return
 	}
 	if e.display.completion == nil {
@@ -118,20 +126,21 @@ func (e *Engine) change(c protocol.DocumentChange) {
 }
 
 // lose drops the completion work and the current document, until the frontend
-// opens one.
+// opens one. Its next change asks for it.
 func (e *Engine) lose() {
 	e.reject(metrics.EventDiscarded)
 	e.idleTimer.stop()
 	e.textChangeTimer.stop()
-	e.doc.stale = true
+	e.doc.stale, e.doc.resyncing = true, false
 }
 
-// resync asks the frontend for the document, which the engine lost track of
-// for err.
-func (e *Engine) resync(err error) {
-	logger.Warn("resync of document %q: %v", e.doc.id, err)
+// resync asks the frontend for its document doc, which the engine does not
+// have for err.
+func (e *Engine) resync(doc string, err error) {
+	logger.Warn("resync of document %q: %v", doc, err)
 	e.lose()
-	e.editor.Resync(e.doc.id)
+	e.doc.resyncing = true
+	e.editor.Resync(doc)
 }
 
 // observe takes the editor state of an event, and reports whether the event
@@ -143,7 +152,7 @@ func (e *Engine) observe(state protocol.State) bool {
 		return false
 	}
 	if state.Version != e.doc.version {
-		e.resync(fmt.Errorf("event at version %d, document at %d", state.Version, e.doc.version))
+		e.resync(e.doc.id, fmt.Errorf("event at version %d, document at %d", state.Version, e.doc.version))
 		return false
 	}
 	e.doc.row, e.doc.col = state.Cursor.Line+1, state.Cursor.Col

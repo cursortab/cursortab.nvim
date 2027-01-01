@@ -202,6 +202,7 @@ end
 ---@param signal integer
 ---@param stderr string[]
 local function on_server_exit(code, signal, stderr)
+	local started = session ~= nil
 	client = nil
 	pid = nil
 	session = nil
@@ -223,6 +224,7 @@ local function on_server_exit(code, signal, stderr)
 	local message = "the server "
 		.. exit_reason(code, signal)
 		.. (tail ~= "" and (":\n" .. tail) or "")
+		.. (started and "" or "\nIf the plugin was updated, rebuild the server: cd server && go build")
 		.. "\nSee the log: "
 		.. server.log_path()
 	if schedule_crash_restart() then

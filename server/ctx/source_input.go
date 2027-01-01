@@ -1,6 +1,10 @@
 package ctx
 
-import "cursortab/types"
+import (
+	"context"
+
+	"cursortab/types"
+)
 
 type fileContextNeeds struct {
 	RecentFileLines         bool
@@ -36,8 +40,9 @@ type ContextSourceInput struct {
 }
 
 type bufferContextReader interface {
-	Diagnostics() *types.Diagnostics
-	TreesitterSymbols(row int, col int, maxSiblings int) *types.TreesitterContext
+	Diagnostics(context.Context) []*types.Diagnostic
+	Related(context.Context) []*types.RelatedFile
+	Symbols(ctx context.Context, row, col, maxSiblings int) *types.TreesitterContext
 }
 
 type FileContextSnapshot struct {

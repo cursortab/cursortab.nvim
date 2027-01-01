@@ -1,13 +1,5 @@
 package types
 
-// EngineStatus is the editor-facing state and request activity snapshot.
-// Pending includes foreground requests, prefetch, and streams until completion
-// or cancellation, even when no suggestion is being displayed.
-type EngineStatus struct {
-	State   string `msgpack:"state"`
-	Pending bool   `msgpack:"pending"`
-}
-
 // Completion represents a code completion with line range and content
 type Completion struct {
 	StartLine  int // 1-indexed
@@ -162,6 +154,13 @@ type RecentBufferSnapshot struct {
 	TimestampMs int64    // Unix epoch milliseconds when file was last accessed
 }
 
+// RelatedFile is text the frontend relates to the current document. Path
+// names it for the model; it need not exist.
+type RelatedFile struct {
+	Path  string
+	Lines []string
+}
+
 // UserActionType represents the type of user action
 type UserActionType string
 
@@ -217,12 +216,11 @@ type ProviderConfig struct {
 	Temperature       float64         // Sampling temperature
 	ContextSize       int             // Max tokens of the current file around the cursor
 	MaxTokens         int             // Max tokens to generate
+	MaxPromptBytes    int             // Sweep: entire serialized prompt; 0 for no limit
 	TopK              int             // Top-k sampling (used by some providers)
 	TopP              float64         // Top-p sampling (0 leaves the provider default)
 	CompletionPath    string          // API endpoint path (e.g., "/v1/completions")
 	FIMTokens         *FIMTokenConfig // nil = prompt+suffix mode; non-nil = tokenized FIM
 	CompletionTimeout int             // Timeout for completion requests in milliseconds
 	Version           string          // Plugin version for metrics/telemetry
-	EditorVersion     string          // Editor version (e.g., "0.10.0")
-	EditorOS          string          // Operating system name (e.g., "Darwin")
 }

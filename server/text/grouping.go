@@ -23,6 +23,7 @@ const (
 )
 
 // Group is a run of consecutive changes of the same type, rendered together.
+// It is also the wire format of the changes a frontend renders.
 type Group struct {
 	Type      GroupType
 	StartLine int      // 1-indexed, relative to stage content
@@ -36,8 +37,8 @@ type Group struct {
 
 	// Character-level rendering hints (single-line only)
 	RenderHint RenderHint
-	ColStart   int // For character-level changes
-	ColEnd     int // For character-level changes
+	ColStart   int // For character-level changes, 0-indexed bytes
+	ColEnd     int // For character-level changes, exclusive
 }
 
 // GroupChanges groups consecutive same-type changes for efficient rendering.

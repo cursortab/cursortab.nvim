@@ -2,45 +2,26 @@ package copilot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"cursortab/assert"
-	"cursortab/buffer"
 	"cursortab/ctx"
 	"cursortab/types"
 )
 
-type mockLSPBuffer struct {
-	client      *buffer.CopilotClientInfo
-	clientErr   error
-	didFocusErr error
-
-	didFocus    int
-	nesRequests []int64
-	handler     func(reqID int64, editsJSON string, errMsg string)
+// mockLSP answers each request with edits and err, and records whether it
+// asked for the focus.
+type mockLSP struct {
+	edits json.RawMessage
+	err   error
+	focus []bool
 }
 
-func (m *mockLSPBuffer) GetCopilotClient() (*buffer.CopilotClientInfo, error) {
-	return m.client, m.clientErr
-}
-
-func (m *mockLSPBuffer) SendCopilotDidFocus() error {
-	m.didFocus++
-	return m.didFocusErr
-}
-
-func (m *mockLSPBuffer) SendCopilotNESRequest(reqID int64) error {
-	m.nesRequests = append(m.nesRequests, reqID)
-	if m.handler != nil {
-		m.handler(reqID, "[]", "")
-	}
-	return nil
-}
-
-func (m *mockLSPBuffer) RegisterCopilotHandler(handler func(reqID int64, editsJSON string, errMsg string)) error {
-	m.handler = handler
-	return nil
+func (m *mockLSP) NextEdits(_ context.Context, focus bool) (json.RawMessage, error) {
+	m.focus = append(m.focus, focus)
+	return m.edits, m.err
 }
 
 func makeCurrent(lines []string) ctx.CurrentSnapshot {
@@ -167,94 +148,71 @@ func TestConvertEdits(t *testing.T) {
 	}
 }
 
-func TestCall_DidFocusErrorReturnsError(t *testing.T) {
-	buf := &mockLSPBuffer{
-		client:      &buffer.CopilotClientInfo{ID: 1},
-		didFocusErr: errors.New("focus failed"),
+func TestCallFocusesOnlyANewFile(t *testing.T) {
+	lsp := &mockLSP{edits: json.RawMessage("[]")}
+	p := NewProvider(lsp)
+
+	for _, path := range []string{"x.go", "x.go", "y.go"} {
+		_, err := p.Call(context.Background(), copilotRequest{path: path})
+		assert.NoError(t, err, "call "+path)
 	}
-	p := NewProvider(buf)
 
-	_, err := p.Call(context.Background(), copilotRequest{path: "x.go"})
-
-	assert.Error(t, err, "didFocus failure")
-	assert.Contains(t, err.Error(), "didFocus", "error names didFocus")
-	assert.Equal(t, 0, len(buf.nesRequests), "NES request not sent")
-	assert.Equal(t, "", p.lastFocusedPath, "focus cache unchanged")
+	assert.Equal(t, []bool{true, false, true}, lsp.focus, "focus asked")
 }
 
-func TestCall_DidFocusOnlySentForANewFile(t *testing.T) {
-	buf := &mockLSPBuffer{
-		client: &buffer.CopilotClientInfo{ID: 1},
-	}
-	p := NewProvider(buf)
-	req := copilotRequest{path: "x.go"}
+// Without a client, nothing answered for the file: the next request asks
+// for the focus again.
+func TestCallWithoutClientKeepsTheFocusToAsk(t *testing.T) {
+	lsp := &mockLSP{}
+	p := NewProvider(lsp)
 
-	_, err := p.Call(context.Background(), req)
-	assert.NoError(t, err, "first call")
+	edits, err := p.Call(context.Background(), copilotRequest{path: "x.go"})
+	assert.NoError(t, err, "call without a client")
+	assert.Nil(t, edits, "edits without a client")
 
-	_, err = p.Call(context.Background(), req)
-	assert.NoError(t, err, "second call")
+	lsp.edits = json.RawMessage("[]")
+	_, err = p.Call(context.Background(), copilotRequest{path: "x.go"})
+	assert.NoError(t, err, "call with a client")
 
-	assert.Equal(t, 1, buf.didFocus, "focus sent once")
-	assert.Equal(t, 2, len(buf.nesRequests), "NES request sent for each call")
-	assert.Equal(t, "x.go", p.lastFocusedPath, "focus cache updated")
+	assert.Equal(t, []bool{true, true}, lsp.focus, "focus asked")
 }
 
-// A buffer without a name has no document for Copilot to complete.
-func TestCompleteSkipsBufferWithoutName(t *testing.T) {
-	buf := &mockLSPBuffer{client: &buffer.CopilotClientInfo{ID: 1}}
-	p := NewProvider(buf)
-
-	resp, err := p.Complete(context.Background(), ctx.CompletionInput{Current: makeCurrent([]string{"x := 1"})})
-
-	assert.NoError(t, err, "complete")
-	assert.Nil(t, resp.Completion, "completion")
-	assert.Equal(t, 0, buf.didFocus, "didFocus sent")
-	assert.Equal(t, 0, len(buf.nesRequests), "NES requests sent")
-}
-
-func TestHandleNESResponse(t *testing.T) {
+func TestCallAnswers(t *testing.T) {
 	tests := []struct {
 		name      string
-		reqID     int64
-		editsJSON string
-		errMsg    string
+		edits     string
+		err       error
 		wantEdits []copilotEdit
 		wantErr   string
 	}{
-		{"edits for the pending request", 1, `[{"text":"hello world","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}}]`, "", []copilotEdit{{Text: "hello world", Range: editRange(0, 0, 0, 5)}}, ""},
-		{"error message", 1, "[]", "some error occurred", nil, "some error occurred"},
-		{"invalid JSON", 1, "invalid json", "", nil, "failed to parse"},
+		{"edits", `[{"text":"hello world","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}}]`, nil, []copilotEdit{{Text: "hello world", Range: editRange(0, 0, 0, 5)}}, ""},
+		{"error", "", errors.New("some error occurred"), nil, "some error occurred"},
+		{"invalid JSON", "invalid json", nil, nil, "parse edits"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := &Provider{pendingResult: make(chan *copilotResult, 1), pendingReqID: 1}
+			p := NewProvider(&mockLSP{edits: json.RawMessage(tt.edits), err: tt.err})
 
-			p.HandleNESResponse(tt.reqID, tt.editsJSON, tt.errMsg)
+			edits, err := p.Call(context.Background(), copilotRequest{path: "x.go"})
 
-			select {
-			case result := <-p.pendingResult:
-				assert.Equal(t, tt.wantEdits, result.Edits, "edits")
-				if tt.wantErr == "" {
-					assert.NoError(t, result.Error, "error")
-				} else if assert.Error(t, result.Error, "error"); result.Error != nil {
-					assert.Contains(t, result.Error.Error(), tt.wantErr, "error message")
-				}
-			default:
-				t.Fatal("expected result on channel")
+			assert.Equal(t, tt.wantEdits, edits, "edits")
+			if tt.wantErr == "" {
+				assert.NoError(t, err, "error")
+			} else if assert.Error(t, err, "error"); err != nil {
+				assert.Contains(t, err.Error(), tt.wantErr, "error message")
 			}
 		})
 	}
 }
 
-func TestHandleNESResponse_IgnoresStaleResponse(t *testing.T) {
-	p := &Provider{pendingResult: make(chan *copilotResult, 1), pendingReqID: 5}
+// A buffer without a name has no document for Copilot to complete.
+func TestCompleteSkipsBufferWithoutName(t *testing.T) {
+	lsp := &mockLSP{edits: json.RawMessage("[]")}
+	p := NewProvider(lsp)
 
-	p.HandleNESResponse(3, `[{"text":"stale"}]`, "")
+	resp, err := p.Complete(context.Background(), ctx.CompletionInput{Current: makeCurrent([]string{"x := 1"})})
 
-	select {
-	case <-p.pendingResult:
-		t.Fatal("stale response should be ignored")
-	default:
-	}
+	assert.NoError(t, err, "complete")
+	assert.Nil(t, resp.Completion, "completion")
+	assert.Equal(t, 0, len(lsp.focus), "requests sent")
 }

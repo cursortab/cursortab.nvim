@@ -3,6 +3,7 @@ package sweep
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"cursortab/client/openai"
 	sourcectx "cursortab/ctx"
 	"cursortab/engine"
+	"cursortab/logger"
 	"cursortab/provider"
 	"cursortab/types"
 )
@@ -42,12 +44,22 @@ func NewProvider(config *types.ProviderConfig) *Provider {
 	}
 }
 
+var errPromptTooLarge = errors.New("sweep: edit exceeds prompt budget")
+
 func (p *Provider) Complete(ctx context.Context, input sourcectx.CompletionInput) (*types.CompletionResponse, error) {
-	return provider.StartBatch(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
+	response, err := provider.StartBatch(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
+	if errors.Is(err, errPromptTooLarge) {
+		return provider.EmptyResponse(), nil
+	}
+	return response, err
 }
 
 func (p *Provider) StreamCompletion(ctx context.Context, input sourcectx.CompletionInput) (engine.CompletionStream, error) {
-	return p.OpenAI.StartStream(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
+	stream, err := p.OpenAI.StartStream(ctx, input, provider.Budget{Window: p.ProviderConfig().ContextSize}, p)
+	if errors.Is(err, errPromptTooLarge) {
+		return nil, nil
+	}
+	return stream, err
 }
 
 func (p *Provider) Build(ctx *provider.RequestState) (*openai.CompletionRequest, error) {
@@ -67,54 +79,7 @@ func (p *Provider) Build(ctx *provider.RequestState) (*openai.CompletionRequest,
 		promptBuilder.WriteString(current.File.Path)
 		promptBuilder.WriteString("\n")
 
-		req := p.Request(promptBuilder.String(), stopTokens)
-		p.LogRequest(req, ctx.Window.MaxLines)
-		return req, nil
-	}
-
-	// Broad file context (initial_file) - ~300 lines around cursor
-	initialFile := getBroadFileContext(current)
-	if initialFile != "" {
-		promptBuilder.WriteString("<|file_sep|>")
-		promptBuilder.WriteString(current.File.Path)
-		promptBuilder.WriteString("\n")
-		promptBuilder.WriteString(initialFile)
-		promptBuilder.WriteString("\n")
-	}
-
-	// Cross-file context (retrieval chunks from recent files)
-	if recent, ok := sourcectx.Find[sourcectx.RecentFiles](input.Materials); ok {
-		if section := formatRetrievalSection(recent.Files); section != "" {
-			promptBuilder.WriteString(section)
-		}
-	}
-
-	// Treesitter context
-	if treesitter, ok := sourcectx.Find[sourcectx.Treesitter](input.Materials); ok {
-		if section := formatTreesitterSection(treesitter.Data); section != "" {
-			promptBuilder.WriteString(section)
-		}
-	}
-
-	// Diagnostics context
-	if diagnostics, ok := sourcectx.Find[sourcectx.Diagnostics](input.Materials); ok {
-		if section := formatDiagnosticsSection(diagnostics.Data); section != "" {
-			promptBuilder.WriteString(section)
-		}
-	}
-
-	// Diff history section (recent_changes)
-	if editHistory, ok := sourcectx.Find[sourcectx.EditHistory](input.Materials); ok {
-		if diffSection := formatDiffHistoryOriginalUpdated(editHistory.Files, "<|file_sep|>%s.diff\n"); diffSection != "" {
-			promptBuilder.WriteString(diffSection)
-		}
-	}
-
-	// Git diff context
-	if gitDiff, ok := sourcectx.Find[sourcectx.GitDiff](input.Materials); ok {
-		if section := formatGitDiffSection(gitDiff.Data); section != "" {
-			promptBuilder.WriteString(section)
-		}
+		return p.request(ctx, promptBuilder.String())
 	}
 
 	cursorLineInWindow := ctx.Window.CursorLine
@@ -155,7 +120,20 @@ func (p *Provider) Build(ctx *provider.RequestState) (*openai.CompletionRequest,
 	prefill := computePrefillForContext(ctx, codeBlock, relativeCursor)
 	promptBuilder.WriteString(prefill)
 
-	req := p.Request(promptBuilder.String(), stopTokens)
+	return p.request(ctx, promptBuilder.String())
+}
+
+func (p *Provider) request(ctx *provider.RequestState, edit string) (*openai.CompletionRequest, error) {
+	limit := p.ProviderConfig().MaxPromptBytes
+	if limit > 0 && len(edit) > limit {
+		logger.Info("sweep: prompt budget exceeded, skipping edit (%d > %d bytes)", len(edit), limit)
+		return nil, errPromptTooLarge
+	}
+	prompt := edit
+	if len(ctx.Input.Current.File.Lines) > 0 {
+		prompt = formatContext(ctx.Input, limit, len(edit)) + edit
+	}
+	req := p.Request(prompt, stopTokens)
 	p.LogRequest(req, ctx.Window.MaxLines)
 	return req, nil
 }
@@ -353,23 +331,49 @@ func formatDiagnosticsSection(diag *types.Diagnostics) string {
 	return b.String()
 }
 
-func formatRetrievalSection(snapshots []*types.RecentBufferSnapshot) string {
-	if len(snapshots) == 0 {
-		return ""
+// Reserve the exact edit including prefill. Admit only complete sections in
+// priority order, then serialize in Sweep's training order.
+func formatContext(input sourcectx.CompletionInput, limit, used int) string {
+	dropped := 0
+	take := func(section string) string {
+		if limit > 0 && len(section) > limit-used {
+			dropped++
+			return ""
+		}
+		used += len(section)
+		return section
 	}
 
-	var b strings.Builder
-	b.WriteString("<|file_sep|>context/retrieval\n")
-
-	for _, snapshot := range snapshots {
-		b.WriteString("<|file_sep|>")
-		b.WriteString(snapshot.FilePath)
-		b.WriteString("\n")
-		b.WriteString(strings.Join(snapshot.Lines, "\n"))
-		b.WriteString("\n")
+	var context strings.Builder
+	if recent, ok := sourcectx.Find[sourcectx.RecentFiles](input.Materials); ok {
+		for _, file := range recent.Files {
+			section := "<|file_sep|>" + file.FilePath + "\n" + strings.Join(file.Lines, "\n") + "\n"
+			if context.Len() == 0 {
+				section = "<|file_sep|>context/retrieval\n" + section
+			}
+			context.WriteString(take(section))
+		}
 	}
-
-	return b.String()
+	if syntax, ok := sourcectx.Find[sourcectx.Treesitter](input.Materials); ok {
+		context.WriteString(take(formatTreesitterSection(syntax.Data)))
+	}
+	if diagnostics, ok := sourcectx.Find[sourcectx.Diagnostics](input.Materials); ok {
+		context.WriteString(take(formatDiagnosticsSection(diagnostics.Data)))
+	}
+	if edits, ok := sourcectx.Find[sourcectx.EditHistory](input.Materials); ok {
+		context.WriteString(take(formatDiffHistoryOriginalUpdated(edits.Files, "<|file_sep|>%s.diff\n")))
+	}
+	if diff, ok := sourcectx.Find[sourcectx.GitDiff](input.Materials); ok {
+		context.WriteString(take(formatGitDiffSection(diff.Data)))
+	}
+	var broad string
+	if initial := getBroadFileContext(input.Current); initial != "" {
+		broad = take("<|file_sep|>" + input.Current.File.Path + "\n" + initial + "\n")
+	}
+	if dropped > 0 {
+		logger.Info("sweep: prompt budget dropped %d sections (%d/%d bytes)", dropped, used, limit)
+	}
+	return broad + context.String()
 }
 
 func formatDiffHistoryOriginalUpdated(history []*types.FileDiffHistory, headerTemplate string) string {
@@ -434,8 +438,10 @@ func parseCompletion(ctx *provider.RequestState, completionText string, endLineI
 
 	newLines := strings.Split(completionText, "\n")
 
+	// The text rewrites the window up to its last line that is not blank: both
+	// lose their trailing blank lines above.
 	if endLineInc == 0 {
-		endLineInc = min(windowStart+len(newLines), windowEnd)
+		endLineInc = windowStart + strings.Count(oldText, "\n") + 1
 	}
 
 	return provider.BuildCompletion(ctx, windowStart+1, endLineInc, newLines)

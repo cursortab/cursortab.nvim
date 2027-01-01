@@ -16,6 +16,7 @@ end
 local state_dir = vim.fn.tempname()
 require("cursortab").setup({
 	state_dir = state_dir,
+	log_level = "debug",
 	provider = { type = "sweep", url = "http://127.0.0.1:1" },
 	behavior = { ignore_gitignored = false },
 })
@@ -69,6 +70,16 @@ test("a restart drops the old session at once and starts a new one", function()
 	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
 end)
 
+test("a restart replaces a server that hangs", function()
+	local old = session_pid()
+	vim.uv.kill(old, "sigstop")
+	server.restart()
+	wait_for("the new session", function()
+		return session_pid() and session_pid() ~= old
+	end)
+	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
+end)
+
 test("a crash is reported, and the server starts again on its own", function()
 	local old = session_pid()
 	vim.uv.kill(old, "sigkill")
@@ -113,36 +124,24 @@ test("crashes in a row leave the server stopped until a restart", function()
 	assert(server.status().exit_error == nil, "exit error after the restart")
 end)
 
-test("an accept pending when the server exits is dropped", function()
-	vim.api.nvim_buf_set_lines(0, 0, -1, false, { "local x = 1" })
-	local render = require("cursortab").on_completion_ready({
-		bufnr = vim.api.nvim_get_current_buf(),
-		tick = require("cursortab.buffer").text_tick(),
-		id = 7,
-		startLine = 1,
-		cursor_line = 1,
-		cursor_col = 14,
-		groups = { {
-			type = "modification",
-			start_line = 1,
-			end_line = 1,
-			buffer_line = 1,
-			lines = { "local x = 1 + 2" },
-			old_lines = { "local x = 1" },
-			render_hint = "append_chars",
-			col_start = 11,
-			col_end = 15,
-		} },
-	})
-	assert(render.shown, "completion shown")
-	assert(require("cursortab").accept(), "accept sent")
-	assert(require("cursortab").is_completing(), "completing while the accept is pending")
-	vim.uv.kill(session_pid(), "sigkill")
-	wait_for("the exit", function()
-		return not server.status().running
+test("the session follows the document", function()
+	local events = require("cursortab.events")
+	vim.api.nvim_buf_set_lines(0, 0, -1, false, { "local x = 1", "local y = 2" })
+	assert(events.send_event("cursor_moved"), "event sent")
+	vim.api.nvim_buf_set_text(0, 0, 11, 0, 11, { " + 1" })
+	vim.api.nvim_buf_set_lines(0, 1, 2, false, {})
+	assert(events.send_event("text_changed"), "event sent")
+	local state
+	server.sync(function(s)
+		state = s
 	end)
-	assert(not require("cursortab").is_completing(), "completing after the exit")
-	notes = {}
+	wait_for("the sync", function()
+		return state ~= nil
+	end)
+	local log = table.concat(vim.fn.readfile(server.log_path()), "\n")
+	assert(not log:find("resync", 1, true), "the server lost track of the document:\n" .. log)
+	assert(log:find("handle event: text_changed", 1, true), "the server dropped the event:\n" .. log)
+	assert(#notes == 0, "notifications: " .. vim.inspect(notes))
 end)
 
 vim.fn.delete(state_dir, "rf")

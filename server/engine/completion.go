@@ -6,6 +6,7 @@ import (
 
 	"cursortab/logger"
 	"cursortab/metrics"
+	"cursortab/protocol"
 	"cursortab/text"
 	"cursortab/types"
 	"cursortab/utils"
@@ -13,9 +14,6 @@ import (
 
 // handleCompletionReady shows the answer of the request.
 func (e *Engine) handleCompletionReady(response *types.CompletionResponse) {
-	if !e.syncBuffer() {
-		return
-	}
 	if response == nil {
 		response = &types.CompletionResponse{}
 	}
@@ -60,7 +58,7 @@ const (
 // o.
 func (e *Engine) processCompletion(response *types.CompletionResponse, o origin) completionOutcome {
 	defer logger.Trace("engine.processCompletion")()
-	completion, lines := response.Completion, e.buffer.Lines()
+	completion, lines := response.Completion, e.doc.lines
 	if completion == nil || !hasChanges(lines, completion) {
 		return completionNoChanges
 	}
@@ -90,17 +88,15 @@ func (e *Engine) processCompletion(response *types.CompletionResponse, o origin)
 // createStages returns the stages that replace originalLines, which start at
 // startLine, by newLines; none when they are equal.
 func (e *Engine) createStages(startLine int, originalLines, newLines []string) []*text.Stage {
-	_, viewportBottom := e.buffer.ViewportBounds()
 	result := text.CreateStages(&text.StagingParams{
 		Diff:               text.ComputeDiff(text.JoinLines(originalLines), text.JoinLines(newLines)),
-		CursorRow:          e.buffer.Row(),
-		CursorCol:          e.buffer.Col(),
-		ViewportBottom:     viewportBottom,
+		CursorRow:          e.doc.row,
+		CursorCol:          e.doc.col,
+		ViewportBottom:     e.doc.viewport.Bottom,
 		BaseLineOffset:     startLine,
 		ProximityThreshold: e.config.CursorPrediction.ProximityThreshold,
 		MaxLines:           e.config.MaxVisibleLines,
-		AvailableWidth:     e.buffer.AvailableWidth(),
-		FilePath:           e.buffer.Path(),
+		FilePath:           e.doc.path,
 		NewLines:           newLines,
 		OldLines:           originalLines,
 	})
@@ -114,8 +110,7 @@ func (e *Engine) createStages(startLine int, originalLines, newLines []string) [
 // out of reach.
 func (e *Engine) showStage() {
 	stage := e.staged.stages[e.staged.current]
-	viewportTop, viewportBottom := e.buffer.ViewportBounds()
-	if text.StageNeedsNavigation(stage, e.buffer.Row(), viewportTop, viewportBottom, e.config.CursorPrediction.ProximityThreshold) {
+	if text.StageNeedsNavigation(stage, e.doc.row, e.doc.viewport.Top, e.doc.viewport.Bottom, e.config.CursorPrediction.ProximityThreshold) {
 		e.showCursorTarget(&types.CursorPredictionTarget{LineNumber: int32(stage.BufferStart)}, e.rejectedCompletionForStage(stage))
 		return
 	}
@@ -127,68 +122,88 @@ func (e *Engine) showCurrentStage() {
 	stage := e.staged.stages[e.staged.current]
 	e.cursorTarget = stage.CursorTarget
 	e.state = stateHasCompletion
-	// Partial accept mutates the displayed groups, so display a copy and keep
-	// the stage intact.
-	if !e.displayStage(stage, text.CopyGroups(stage.Groups)) {
-		return
-	}
+	e.displayStage(stage, stage.Groups)
 	e.recordMetricsShown(e.pendingMetricsInfo)
 	e.pendingMetricsInfo = nil
 }
 
-// displayStage renders stage with groups and reports whether the editor
-// shows it. A completion rendered again in place, after typing or a partial
-// accept, keeps its display id: an accept the user sent for it still applies
-// what they saw. When the editor cannot show it, the engine drops all work
-// and goes idle.
-func (e *Engine) displayStage(stage *text.Stage, groups []*text.Group) bool {
-	id := e.display.id
+// displayStage shows stage with groups. A completion shown again in place,
+// after typing or a partial accept, keeps its display id: the user still
+// accepts what they saw.
+func (e *Engine) displayStage(stage *text.Stage, groups []*text.Group) {
+	id := e.display.show.ID
 	if e.display.completion == nil {
-		e.lastDisplayID++
-		id = e.lastDisplayID
+		id = e.nextDisplayID()
 	}
 	completion := &types.Completion{
 		StartLine:  stage.BufferStart,
 		EndLineInc: stage.BufferEnd,
 		Lines:      stage.Lines,
 	}
-	batch, shown := e.buffer.PrepareCompletion(id, stage.BufferStart, stage.BufferEnd, stage.Lines, groups)
-	if !shown {
-		e.dropUnshown()
-		return false
-	}
-	lines := e.buffer.Lines()
-	e.display = displayedCompletion{
-		id:              id,
-		tick:            e.buffer.Tick(),
+	lines := e.doc.lines
+	display := displayedCompletion{
+		lines:           lines,
 		completion:      completion,
-		batch:           batch,
 		originalLines:   slices.Clone(text.LineRange(lines, stage.BufferStart, stage.BufferEnd)),
 		linesAfter:      len(lines) - stage.BufferEnd,
-		groups:          groups,
 		rejectCandidate: e.rejectedCompletionFor(completion),
 	}
-	return true
+	show := e.newShow(id, protocol.KindCompletion, acceptEdit(lines, stage.BufferStart, stage.BufferEnd, stage.Lines))
+	show.Groups = wireGroups(groups)
+	if g := firstChange(groups); g != nil {
+		if step, ok := partialStep(g, lines); ok {
+			display.partial = &step
+			partial := partialAcceptEdit(step, lines)
+			show.Partial = &partial
+		}
+	}
+	display.show = show
+	e.display = display
+	e.sendShow()
 }
 
 // showCursorTarget shows target in place of any displayed completion.
 // candidate is what Esc caches as rejected. A target past the end of the
-// buffer, as for lines appended to it, points at its last line. When the
-// editor cannot show it, the engine drops all work and goes idle.
+// document, as for lines appended to it, points at its last line.
 func (e *Engine) showCursorTarget(target *types.CursorPredictionTarget, candidate *rejectedCompletion) {
 	shown := *target
-	shown.LineNumber = int32(max(1, min(int(target.LineNumber), len(e.buffer.Lines()))))
-	e.lastDisplayID++
-	if !e.buffer.ShowCursorTarget(e.lastDisplayID, int(shown.LineNumber)) {
-		e.dropUnshown()
-		return
-	}
+	shown.LineNumber = int32(max(1, min(int(target.LineNumber), len(e.doc.lines))))
 	e.cursorTarget = &shown
 	e.state = stateHasCursorTarget
-	e.display = displayedCompletion{id: e.lastDisplayID, tick: e.buffer.Tick(), rejectCandidate: candidate}
+	show := e.newShow(e.nextDisplayID(), protocol.KindTarget, jumpEdit(e.doc.lines, int(shown.LineNumber)))
+	e.display = displayedCompletion{show: show, lines: e.doc.lines, rejectCandidate: candidate}
+	e.sendShow()
 }
 
-// dropUnshown cancels all in-flight work and goes idle after the editor
+func (e *Engine) nextDisplayID() int {
+	e.lastDisplayID++
+	return e.lastDisplayID
+}
+
+// newShow returns the message that shows display id of kind, made for the
+// document as it is, which accept accepts.
+func (e *Engine) newShow(id int, kind string, accept protocol.Edit) protocol.Show {
+	return protocol.Show{Doc: e.doc.id, Version: e.doc.version, ID: id, Kind: kind, Accept: accept}
+}
+
+// wireGroups returns groups as the protocol sends them.
+func wireGroups(groups []*text.Group) []protocol.Group {
+	wire := make([]protocol.Group, len(groups))
+	for i, g := range groups {
+		wire[i] = protocol.Group{
+			Type:       string(g.Type),
+			Line:       g.BufferLine - 1,
+			Lines:      g.Lines,
+			OldLines:   g.OldLines,
+			RenderHint: string(g.RenderHint),
+			ColStart:   g.ColStart,
+			ColEnd:     g.ColEnd,
+		}
+	}
+	return wire
+}
+
+// dropUnshown cancels all in-flight work and goes idle after the frontend
 // could not show a display. A completion shown before ends as ignored.
 func (e *Engine) dropUnshown() {
 	e.cancelRequest()
@@ -200,7 +215,7 @@ func (e *Engine) dropUnshown() {
 // goes idle otherwise.
 func (e *Engine) showTargetOrIdle(target *types.CursorPredictionTarget) {
 	if target == nil || target.LineNumber < 1 || !e.config.CursorPrediction.Enabled ||
-		utils.Abs(int(target.LineNumber)-e.buffer.Row()) <= e.config.CursorPrediction.ProximityThreshold {
+		utils.Abs(int(target.LineNumber)-e.doc.row) <= e.config.CursorPrediction.ProximityThreshold {
 		e.toIdle(metrics.EventIgnored)
 		return
 	}
@@ -210,10 +225,6 @@ func (e *Engine) showTargetOrIdle(target *types.CursorPredictionTarget) {
 // handleTextChange keeps the displayed completion while the user types it,
 // and rejects it when the typing diverges.
 func (e *Engine) handleTextChange() {
-	if !e.syncBuffer() {
-		e.startTextChangeTimer()
-		return
-	}
 	if !e.typingFollowsCompletion() {
 		e.rejectAndRemember(metrics.EventTypedOver)
 		e.startTextChangeTimer()
@@ -250,11 +261,11 @@ func (e *Engine) typingFollowsCompletion() bool {
 	return progress
 }
 
-// typedRange returns the buffer lines that now stand in the displayed
+// typedRange returns the document lines that now stand in the displayed
 // completion's range. Typing changes only the range, so it is what lies
 // between the lines before the range and the lines that followed it.
 func (e *Engine) typedRange() ([]string, bool) {
-	lines := e.buffer.Lines()
+	lines := e.doc.lines
 	start, end := e.display.completion.StartLine-1, len(lines)-e.display.linesAfter
 	if start < 0 || end < start {
 		return nil, false

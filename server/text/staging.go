@@ -5,7 +5,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"cursortab/types"
 )
@@ -102,7 +101,6 @@ type StagingParams struct {
 	BaseLineOffset     int // Where the diff range starts in the buffer (1-indexed)
 	ProximityThreshold int // Max gap between changes to be in same stage
 	MaxLines           int // Max lines per stage (0 to disable)
-	AvailableWidth     int // Window text width for stacked-vs-side-by-side decision
 	FilePath           string
 	NewLines           []string // New content lines for extracting stage content
 	OldLines           []string // Old content lines for extracting old content in groups
@@ -153,8 +151,8 @@ func CreateStages(p *StagingParams) *StagingResult {
 		return builders[i].startLine < builders[j].startLine
 	})
 
-	// Step 4: Finalize builders into stages (content, cursor targets, stacked hints)
-	allStages := finalizeStages(builders, p.NewLines, p.OldLines, p.FilePath, p.BaseLineOffset, diff, p.CursorRow, p.CursorCol, p.AvailableWidth)
+	// Step 4: Finalize builders into stages (content, cursor targets)
+	allStages := finalizeStages(builders, p.NewLines, p.OldLines, p.FilePath, p.BaseLineOffset, diff, p.CursorRow, p.CursorCol)
 
 	return &StagingResult{Stages: allStages}
 }
@@ -337,7 +335,7 @@ func insertionPoint(change LineChange, mapping *LineMapping, fallback int) int {
 // finalizeStages turns each stage builder into a finalized Stage.
 // It extracts content, remaps changes to relative line numbers, computes groups,
 // and sets cursor targets based on sort order.
-func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []string, filePath string, baseLineOffset int, diff *DiffResult, cursorRow, cursorCol int, availableWidth int) []*Stage {
+func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []string, filePath string, baseLineOffset int, diff *DiffResult, cursorRow, cursorCol int) []*Stage {
 	stages := make([]*Stage, len(builders))
 	for i, b := range builders {
 		isLastStage := i == len(builders)-1
@@ -472,11 +470,6 @@ func finalizeStages(builders []*stageBuilder, newLines []string, oldLines []stri
 			}
 		}
 
-		// Set stacked render hint for multi-line modification groups
-		if availableWidth > 0 {
-			setStackedHints(groups, availableWidth)
-		}
-
 		stages[i] = &Stage{
 			BufferStart:  b.bufferStart,
 			BufferEnd:    b.bufferEnd,
@@ -498,32 +491,6 @@ func keptAfter(mapping *LineMapping, oldIdx, newLine int, oldLines, newLines []s
 		return false
 	}
 	return newLines[newLine] == oldLines[oldIdx]
-}
-
-// setStackedHints sets RenderHint="stacked" on modification groups when
-// side-by-side rendering won't fit the available width.
-func setStackedHints(groups []*Group, availableWidth int) {
-	for _, g := range groups {
-		if g.Type != GroupModification || g.RenderHint != HintNone {
-			continue
-		}
-
-		maxOldWidth := 0
-		for _, line := range g.OldLines {
-			if w := utf8.RuneCountInString(line); w > maxOldWidth {
-				maxOldWidth = w
-			}
-		}
-		maxNewWidth := 0
-		for _, line := range g.Lines {
-			if w := utf8.RuneCountInString(line); w > maxNewWidth {
-				maxNewWidth = w
-			}
-		}
-		if maxOldWidth+2+maxNewWidth > availableWidth {
-			g.RenderHint = "stacked"
-		}
-	}
 }
 
 // LineRange returns lines startLine..endLineInc, 1-indexed and inclusive,

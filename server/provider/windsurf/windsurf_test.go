@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"cursortab/assert"
-	"cursortab/buffer"
 	"cursortab/ctx"
 	"cursortab/types"
 )
@@ -193,7 +192,7 @@ func TestResolveLanguage(t *testing.T) {
 }
 
 func TestBuildWindsurfRequestResolvesPathsInWorkspace(t *testing.T) {
-	info := &buffer.WindsurfInfo{APIKey: "key"}
+	info := &Info{APIKey: "key"}
 	current := makeCurrent([]string{"package main"}, 1, 0)
 
 	current.File.Path = "cmd/main.go"
@@ -208,9 +207,9 @@ func TestBuildWindsurfRequestResolvesPathsInWorkspace(t *testing.T) {
 
 type countingInfoProvider struct{ calls int }
 
-func (c *countingInfoProvider) GetWindsurfInfo() (*buffer.WindsurfInfo, error) {
+func (c *countingInfoProvider) GetWindsurfInfo() (*Info, error) {
 	c.calls++
-	return &buffer.WindsurfInfo{APIKey: "key"}, nil
+	return &Info{APIKey: "key"}, nil
 }
 
 // A buffer without a name has no document for Windsurf to complete.
@@ -230,7 +229,7 @@ func TestBuildWindsurfRequestKeepsURLBufferNames(t *testing.T) {
 	current := makeCurrent([]string{"package main"}, 1, 0)
 	current.File.Path = "fugitive:///test/.git//0/main.go"
 
-	req := buildWindsurfRequest(&buffer.WindsurfInfo{APIKey: "key"}, current, 1)
+	req := buildWindsurfRequest(&Info{APIKey: "key"}, current, 1)
 
 	assert.Equal(t, "fugitive:///test/.git//0/main.go", req.Document.AbsoluteURI, "document URI")
 }

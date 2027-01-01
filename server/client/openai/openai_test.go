@@ -191,9 +191,7 @@ func TestDoLineStream_StopToken(t *testing.T) {
 		Stop:   []string{"<STOP>"},
 	}, 0)
 
-	var lines []string
-	for line := range stream.LinesChan() {
-		lines = append(lines, line)
+	for range stream.LinesChan() {
 	}
 
 	result := <-stream.DoneChan()

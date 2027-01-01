@@ -43,7 +43,6 @@ type fixtureParams struct {
 	CursorCol      int
 	ViewportTop    int
 	ViewportBottom int
-	AvailableWidth int
 }
 
 // parseTxtarFixture parses a txtar archive into its fixture components.
@@ -53,7 +52,6 @@ func parseTxtarFixture(ar *txtar.Archive) (params fixtureParams, oldBytes, newBy
 	params.CursorCol, _ = strconv.Atoi(hdr["cursorCol"])
 	params.ViewportTop, _ = strconv.Atoi(hdr["viewportTop"])
 	params.ViewportBottom, _ = strconv.Atoi(hdr["viewportBottom"])
-	params.AvailableWidth, _ = strconv.Atoi(hdr["availableWidth"])
 
 	var expectedDSL string
 	for _, f := range ar.Files {
@@ -76,9 +74,6 @@ func parseTxtarFixture(ar *txtar.Archive) (params fixtureParams, oldBytes, newBy
 func writeTxtarFixture(path string, params fixtureParams, oldBytes, newBytes []byte, expected []map[string]any) error {
 	header := fmt.Sprintf("cursorRow: %d\ncursorCol: %d\nviewportTop: %d\nviewportBottom: %d\n",
 		params.CursorRow, params.CursorCol, params.ViewportTop, params.ViewportBottom)
-	if params.AvailableWidth > 0 {
-		header += fmt.Sprintf("availableWidth: %d\n", params.AvailableWidth)
-	}
 
 	dsl := formatExpected(expected)
 
@@ -242,25 +237,72 @@ func createStages(f fixture, threshold, maxLines int) *StagingResult {
 		BaseLineOffset:     1,
 		ProximityThreshold: threshold,
 		MaxLines:           maxLines,
-		AvailableWidth:     f.Params.AvailableWidth,
 		NewLines:           f.NewLines,
 		OldLines:           f.OldLines,
 		FilePath:           "test.txt",
 	})
 }
 
-func luaStages(result *StagingResult) []map[string]any {
-	var lua []map[string]any
-	if result != nil {
-		for _, stage := range result.Stages {
-			lua = append(lua, ToLuaFormat(stage, stage.BufferStart))
+// stageView is what a fixture records of a stage: where it starts, the
+// cursor once it is accepted, relative to the stage, and the groups a
+// frontend renders, with the fields of their JSON.
+func stageView(stage *Stage) map[string]any {
+	cursorLine, cursorCol := stage.CursorLine, stage.CursorCol
+	if cursorLine <= 0 {
+		cursorLine, cursorCol = cursorFromGroups(stage.Groups, stage.Lines)
+	}
+	var groups []map[string]any
+	for _, g := range stage.Groups {
+		group := map[string]any{
+			"type":        string(g.Type),
+			"start_line":  g.StartLine,
+			"end_line":    g.EndLine,
+			"buffer_line": g.BufferLine,
+			"lines":       g.Lines,
+			"old_lines":   g.OldLines,
+		}
+		if g.RenderHint != HintNone {
+			group["render_hint"] = string(g.RenderHint)
+			group["col_start"] = g.ColStart
+			group["col_end"] = g.ColEnd
+		}
+		groups = append(groups, group)
+	}
+	return map[string]any{
+		"startLine":   stage.BufferStart,
+		"groups":      groups,
+		"cursor_line": cursorLine,
+		"cursor_col":  cursorCol,
+	}
+}
+
+// cursorFromGroups returns the end of the last line a non-deletion group
+// ends on, (-1, -1) without one.
+func cursorFromGroups(groups []*Group, lines []string) (int, int) {
+	targetLine := -1
+	for _, g := range groups {
+		if g.Type != GroupDeletion && g.EndLine > targetLine {
+			targetLine = g.EndLine
 		}
 	}
-	return lua
+	if targetLine <= 0 || targetLine > len(lines) {
+		return -1, -1
+	}
+	return targetLine, len(lines[targetLine-1])
+}
+
+func stageViews(result *StagingResult) []map[string]any {
+	var views []map[string]any
+	if result != nil {
+		for _, stage := range result.Stages {
+			views = append(views, stageView(stage))
+		}
+	}
+	return views
 }
 
 func runBatchPipeline(f fixture) []map[string]any {
-	return luaStages(createStages(f, proximityThreshold, 0))
+	return stageViews(createStages(f, proximityThreshold, 0))
 }
 
 // --- Tests ---
@@ -298,19 +340,19 @@ func TestIncrementalPipeline(t *testing.T) {
 						f.OldLines, 1, threshold, maxLines,
 						f.Params.ViewportBottom,
 						f.Params.CursorRow, f.Params.CursorCol,
-						"test.txt", f.Params.AvailableWidth,
+						"test.txt",
 					)
 					var streamed []string
 					for _, line := range f.NewLines {
 						if stage := builder.AddLine(line); stage != nil {
-							streamed = append(streamed, toJSON(t, ToLuaFormat(stage, stage.BufferStart)))
+							streamed = append(streamed, toJSON(t, stageView(stage)))
 						}
 					}
 
-					final := luaStages(builder.Finalize())
+					final := stageViews(builder.Finalize())
 					assert.LessOrEqual(t, len(streamed), 1, label+": stages shown while streaming")
 					if len(streamed) == 0 {
-						assert.Equal(t, toJSON(t, luaStages(createStages(f, threshold, maxLines))), toJSON(t, final), label+": final stages match batch")
+						assert.Equal(t, toJSON(t, stageViews(createStages(f, threshold, maxLines))), toJSON(t, final), label+": final stages match batch")
 					}
 					finalJSON := make([]string, len(final))
 					for i, stage := range final {

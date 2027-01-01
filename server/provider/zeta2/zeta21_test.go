@@ -61,6 +61,10 @@ func TestZeta21Parse(t *testing.T) {
 	firstBlock := append([]string{"new value"}, forty[5:20]...)
 	twoBlocks := slices.Concat(firstBlock, replaced)
 
+	spaced := slices.Concat(numberedLines(7), []string{""}, numberedLines(7))
+	spacedEdit := slices.Concat([]string{"new value"}, numberedLines(7)[1:], []string{"", "new value"}, numberedLines(7)[1:])
+	spacedWant := &types.CompletionResponse{Completion: &types.Completion{StartLine: 1, EndLineInc: 15, Lines: spacedEdit}}
+
 	sixty := numberedLines(60)
 	trimmed := stateForLines(sixty, 30)
 	trimmed.Window = provider.RequestWindow{Lines: sixty[10:50], Start: 10, CursorLine: 19}
@@ -86,6 +90,18 @@ func TestZeta21Parse(t *testing.T) {
 			state:  stateForLines(forty, 20),
 			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(firstBlock, "\n") + "\n<|marker_2|>\n" + strings.Join(replaced, "\n") + "\n<|marker_3|>"},
 			want:   &types.CompletionResponse{Completion: &types.Completion{StartLine: 5, EndLineInc: 35, Lines: twoBlocks}},
+		},
+		{
+			name:   "keeps the blank line that the model omits before an inner marker",
+			state:  stateForLines(spaced, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(spacedEdit[:7], "\n") + "\n<|marker_2|>\n" + strings.Join(spacedEdit[8:], "\n") + "\n<|marker_3|>"},
+			want:   spacedWant,
+		},
+		{
+			name:   "keeps a single blank line when the model writes it before an inner marker",
+			state:  stateForLines(spaced, 1),
+			result: openai.CompletionResult{Text: "<|marker_1|>\n" + strings.Join(spacedEdit[:8], "\n") + "\n<|marker_2|>\n" + strings.Join(spacedEdit[8:], "\n") + "\n<|marker_3|>"},
+			want:   spacedWant,
 		},
 		{
 			name:   "strips an inner marker that ends in CRLF",
